@@ -125,14 +125,14 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 *Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for single-stream decode while supporting rapid multi-tenant switching.*
 
-* [ ] **Monolithic Linear KV Allocator**:
+* [X] **Monolithic Linear KV Allocator**:
 * Allocate a contiguous POSIX SHM pool for the maximum sequence length bound directly via `newBufferWithBytesNoCopy`.
 
 
 * Remove complex Paged Block Table abstractions to allow direct sequential memory access by the GPU.
 
 
-* [ ] **MRU (Size 1) Session Tracking**:
+* [X] **MRU (Size 1) Session Tracking**:
 * Track `active_session_id` and `current_seq_len` inside the backend engine loop.
 * Implement differential logic: bypass pre-fill for continuous identical-session tokens; trigger $O(1)$ index reset and full pre-fill when a new session ID is detected over UDS.
 

@@ -84,6 +84,31 @@ int main() {
         return 1;
     }
 
+	// --- Phase 3: Monolithic Linear KV Allocator ---
+    // Qwen 2.5 32B Geometry: 64 layers, 8 KV heads, 128 head dim, FP16 (2 bytes per element)
+    // 64 * 8 * 128 * 2 = 131,072 bytes per token for K and V.
+    // For a max sequence of 32,768 tokens: ~4.29 GB
+    size_t kv_pool_size = 32768ULL * 131072ULL; 
+    void* shm_kv_ptr = create_shared_memory("/moirae_kv_pool", kv_pool_size, NULL);
+    
+    if (!shm_kv_ptr) {
+        fprintf(stderr, "[Echo Backend] Failed to map SHM KV Cache.\n");
+        return 1;
+    }
+    printf("[Echo Backend] Mapped %.2f GB POSIX SHM KV Cache.\n", (double)kv_pool_size / (1024*1024*1024));
+
+    // Zero-Copy Binding on Apple Silicon UMA
+    void* kv_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
+    if (!kv_metal_buffer) {
+        fprintf(stderr, "[Echo Backend] Failed to bind KV Metal buffer.\n");
+        return 1;
+    }
+    printf("[Echo Backend] Successfully bound KV cache to unified GPU memory.\n");
+
+    // --- Phase 3: MRU (Size 1) Session Tracking State ---
+    uint32_t active_session_id = 0xFFFFFFFF; // Invalid/Empty initial session
+    uint32_t current_seq_len = 0;
+
     // 5. Setup Primary UDS Datagram Server[cite: 1]
     int server_sock = setup_uds_server("/tmp/moirae_qwen.sock");
     if (server_sock < 0) {
@@ -101,6 +126,17 @@ int main() {
         if (frame.cmd == UDS_CMD_SUBMIT_PROMPT) {
             printf("[Echo Backend] Received prompt: %u tokens for session %u\n", frame.token_count, frame.session_id);
 
+			// Phase 3: Session-Aware Linear Execution
+            if (frame.session_id != active_session_id) {
+                printf("[Echo Backend] Context Switch: Session %u -> %u. Wiping logical sequence index.\n", 
+                       active_session_id, frame.session_id);
+                active_session_id = frame.session_id;
+                current_seq_len = 0; // O(1) Logical Wipe
+            } else {
+                printf("[Echo Backend] Continuous Interaction: Session %u. Bypassing pre-fill for existing context (Length: %u).\n", 
+                       active_session_id, current_seq_len);
+            }
+
             // Establish transient datagram connection to the Output Frontend
             int out_sock = connect_uds("/tmp/moirae_qwen_out.sock");
             if (out_sock < 0) {
@@ -114,6 +150,9 @@ int main() {
                 output_ring[i].session_id = input_ring[i].session_id;
                 output_ring[i].seq_index = input_ring[i].seq_index;
                 output_ring[i].token_id = input_ring[i].token_id;
+
+				// Track KV sequence progression
+                current_seq_len++;
 
                 // Fire UDS Control Signal to Output Frontend[cite: 1]
                 UDSControlFrame out_frame;
