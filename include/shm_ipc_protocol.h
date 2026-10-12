@@ -37,4 +37,23 @@ typedef struct __attribute__((packed)) {
     uint64_t total_size;
 } AOTVocabHeader;
 
+// AOT Weight Header (32 bytes)
+typedef struct __attribute__((packed)) {
+    char magic[4];          // "AOTW"
+    uint32_t version;       // 1
+    uint32_t num_tensors;   // Number of tensors
+    uint32_t padding;       // Alignment padding
+    uint64_t total_size;    // Total aligned size of the binary
+    uint64_t reserved;
+} AOTWeightHeader;
+
+// Tensor Metadata Entry (64 bytes)[cite: 1]
+typedef struct __attribute__((packed)) {
+    char name[40];          // Null-terminated tensor name
+    uint32_t ggml_type;     // GGML type enum
+    uint32_t rank;          // Number of dimensions
+    uint64_t offset;        // Absolute byte offset in the mapped file
+    uint64_t size_bytes;    // Size of the tensor data
+} AOTTensorEntry;
+
 #endif //[cite: 1]

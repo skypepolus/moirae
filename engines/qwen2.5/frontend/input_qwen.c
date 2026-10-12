@@ -51,16 +51,24 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
             uint8_t target_byte = (uint8_t)text[text_idx + current_match_len];
             AOTTrieEdge* edges = (AOTTrieEdge*)(trie_base + current_node->children_offset);
             
-            // Linear scan of edges (could be binary search since python sorts them)
-            int found = 0;
-            for (int i = 0; i < current_node->num_children; i++) {
-                if (edges[i].byte_val == target_byte) {
-                    current_node = (AOTTrieNode*)(trie_base + edges[i].child_node_offset);
-                    current_match_len++;
-                    found = 1;
-                    break;
-                }
-            }
+			// Binary search of sorted edges
+			int found = 0;
+			int left = 0;
+			int right = current_node->num_children - 1;
+
+			while (left <= right) {
+				int mid = left + (right - left) / 2;
+				if (edges[mid].byte_val == target_byte) {
+					current_node = (AOTTrieNode*)(trie_base + edges[mid].child_node_offset);
+					current_match_len++;
+					found = 1;
+					break;
+				} else if (edges[mid].byte_val < target_byte) {
+					left = mid + 1;
+				} else {
+					right = mid - 1;
+				}
+			}
 
             if (!found) break;
         }

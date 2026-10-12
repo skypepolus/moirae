@@ -96,7 +96,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 *Goal: Achieve microsecond model load times using 16 KB page-aligned read-only binaries.*
 
-* [ ] **AOT Quantization & Layout Compiler**:
+* [X] **AOT Quantization & Layout Compiler**:
 * Build Python compiler to convert Qwen 2.5 32B weights into 8-bit quantized tensors.
 
 
@@ -108,7 +108,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* [ ] **C Model Mapper**:
+* [X] **C Model Mapper**:
 * Implement C parser using struct pointer casts directly against the mapped file header.
 
 

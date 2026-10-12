@@ -2,7 +2,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <string.h> // Add this line
 #include "shm_ipc_protocol.h"
+#include "metal_bridge.h"
 
 // External declarations from shared utilities
 void* create_shared_memory(const char* name, size_t size, int* fd_out);
@@ -10,9 +12,69 @@ int setup_uds_server(const char* socket_path);
 int server_receive_frame(int sock, UDSControlFrame* frame);
 int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
+void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 
 int main() {
-    // 1. Map Zero-Copy SHM Ring Buffers
+    // 1. Initialize Metal Compute Device
+    if (metal_init() < 0) {
+        return 1;
+    }
+
+	// 2. Map 34.8 GB AOT Weights File (Zero Host Allocation)
+    const char* home_dir = getenv("HOME");
+    if (!home_dir) {
+        fprintf(stderr, "[Echo Backend] Fatal: HOME environment variable not set.\n");
+        return 1;
+    }
+
+    char weights_path[512];
+    snprintf(weights_path, sizeof(weights_path), 
+             "%s/Models/compiled/moirae/Qwen2.5-Coder-32B-Instruct/qwen_weights_aot.bin", 
+             home_dir);
+
+    size_t weights_size = 0;
+    void* weights_map = map_readonly_aot_file(weights_path, &weights_size);
+    
+    if (!weights_map) {
+        fprintf(stderr, "[Echo Backend] Failed to mmap AOT weights.\n");
+        return 1;
+    }
+
+    // --- NEW: Parse AOTW Header and Metadata ---
+    AOTWeightHeader* weight_header = (AOTWeightHeader*)weights_map;
+    
+    // Verify Magic Bytes
+    if (strncmp(weight_header->magic, "AOTW", 4) != 0) {
+        fprintf(stderr, "[Echo Backend] Invalid AOT weights format: Magic 'AOTW' not found.\n");
+        return 1;
+    }
+
+    printf("[Echo Backend] Mapped %.2f GB AOT Weights (Version %u, %u tensors)\n", 
+           (double)weight_header->total_size / (1024*1024*1024), 
+           weight_header->version, 
+           weight_header->num_tensors);
+
+    // Get pointer to the start of the tensor metadata array
+    AOTTensorEntry* tensor_metadata = (AOTTensorEntry*)((uint8_t*)weights_map + sizeof(AOTWeightHeader));
+
+    // Optional: Print the first tensor to verify correct pointer arithmetic
+    if (weight_header->num_tensors > 0) {
+        printf("[Echo Backend] First Tensor: %s (Type: %u, Offset: 0x%llx)\n", 
+               tensor_metadata[0].name, 
+               tensor_metadata[0].ggml_type, 
+               tensor_metadata[0].offset);
+    }
+    // -------------------------------------------
+
+    // 3. Bind to Metal GPU Buffer (Zero-Copy)[cite: 1]
+    void* mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size);
+    if (!mtl_weights_buffer) {
+        fprintf(stderr, "[Echo Backend] Failed to bind Metal buffer.\n");
+        return 1;
+    }
+    printf("[Echo Backend] Successfully bound weights to unified GPU memory.\n");
+
+    // 4. Map Zero-Copy SHM Ring Buffers[cite: 1]
     size_t ring_buffer_size = 8192 * sizeof(SHMTokenSlot);
     SHMTokenSlot* input_ring = (SHMTokenSlot*)create_shared_memory("/moirae_input_ring", ring_buffer_size, NULL);
     SHMTokenSlot* output_ring = (SHMTokenSlot*)create_shared_memory("/moirae_output_ring", ring_buffer_size, NULL);
@@ -22,7 +84,7 @@ int main() {
         return 1;
     }
 
-    // 2. Setup Primary UDS Datagram Server[cite: 1]
+    // 5. Setup Primary UDS Datagram Server[cite: 1]
     int server_sock = setup_uds_server("/tmp/moirae_qwen.sock");
     if (server_sock < 0) {
         fprintf(stderr, "[Echo Backend] Failed to bind UDS socket.\n");
@@ -31,7 +93,7 @@ int main() {
 
     printf("[Echo Backend] Active. Listening for POD control frames on /tmp/moirae_qwen.sock...\n");
 
-    // 3. Main Execution Loop
+    // 6. Main Execution Loop
     while (1) {
         UDSControlFrame frame;
         if (server_receive_frame(server_sock, &frame) <= 0) continue;
