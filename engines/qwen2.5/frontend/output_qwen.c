@@ -1,0 +1,66 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <unistd.h>
+#include "shm_ipc_protocol.h"
+
+// External declarations
+void* map_readonly_aot_file(const char* filepath, size_t* out_size);
+void* create_shared_memory(const char* name, size_t size, int* fd_out);
+int setup_uds_server(const char* socket_path);
+int server_receive_frame(int sock, UDSControlFrame* frame);
+
+int main() {
+    // 1. Map the SAME AOT Vocabulary File
+    const char* vocab_path = "build/qwen2.5/qwen_vocab_aot.bin";
+    size_t vocab_size = 0;
+    void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
+    if (!vocab_map) {
+        fprintf(stderr, "[Output Frontend] Failed to map AOT vocab.\n");
+        return 1;
+    }
+
+    AOTVocabHeader* header = (AOTVocabHeader*)vocab_map;
+    
+    // O(1) String lookup pointers[cite: 1]
+    uint32_t* offset_table = (uint32_t*)((uint8_t*)vocab_map + header->off_offset_table);
+    char* string_pool = (char*)((uint8_t*)vocab_map + header->off_string_pool);
+
+    // 2. Map SHM Output Ring Buffer[cite: 1]
+    size_t ring_buffer_size = 8192 * sizeof(SHMTokenSlot);
+    SHMTokenSlot* output_ring = (SHMTokenSlot*)create_shared_memory("/moirae_output_ring", ring_buffer_size, NULL);
+    if (!output_ring) {
+        fprintf(stderr, "[Output Frontend] Failed to map SHM output ring.\n");
+        return 1;
+    }
+
+    // 3. Setup UDS Datagram Server for Output Signals[cite: 1]
+    int server_sock = setup_uds_server("/tmp/moirae_qwen_out.sock");
+    if (server_sock < 0) return 1;
+
+    printf("[Output Frontend] Active. Waiting for token stream...\n");
+
+    // 4. Main Detokenization Loop
+    while (1) {
+        UDSControlFrame frame;
+        if (server_receive_frame(server_sock, &frame) <= 0) continue;
+
+        if (frame.cmd == UDS_CMD_ECHO_TOKEN) {
+            uint32_t shm_offset = frame.shm_offset;
+            uint32_t token_id = output_ring[shm_offset].token_id;
+            
+            if (token_id < header->vocab_size) {
+                // Direct memory offset lookup for zero-allocation detokenization[cite: 1]
+                uint32_t str_offset = offset_table[token_id];
+                const char* token_str = string_pool + str_offset;
+                
+                // Stream to stdout
+                printf("%s", token_str);
+                fflush(stdout); // Flush immediately for streaming effect[cite: 1]
+            }
+        }
+    }
+
+    close(server_sock);
+    return 0;
+}

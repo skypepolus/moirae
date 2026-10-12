@@ -43,7 +43,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 *Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, and zero-allocation AOT tokenization before introducing model execution.*
 
-* [ ] **AOT Vocabulary Generator**:
+* [X] **AOT Vocabulary Generator**:
 * Script in Python to process `tokenizer.json` for Qwen 2.5 ($152,064$ tokens).
 
 
@@ -52,7 +52,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* [ ] **Input Frontend Process**:
+* [X] **Input Frontend Process**:
 * Implement `mmap` wrapper for `qwen_vocab_aot.bin`.
 
 
@@ -64,7 +64,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* [ ] **Echo Backend Engine**:
+* [X] **Echo Backend Engine**:
 * Receive `UDSControlFrame` over UDS in $< 3\ \mu\text{s}$.
 
 
@@ -76,7 +76,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* [ ] **Output Frontend Process**:
+* [X] **Output Frontend Process**:
 * Receive output signal from UDS.
 
 
