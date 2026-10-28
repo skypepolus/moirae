@@ -2,16 +2,29 @@
 #define METAL_BRIDGE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Initializes the default Metal device
-int metal_init(void);
-
-// Binds a pre-mapped 16 KB aligned host memory pointer directly to a Metal buffer
+// Device & Memory Lifecycle
+int   metal_init(void);
+int   metal_build_pipelines(const char* metallib_path);
 void* metal_bind_buffer_no_copy(void* host_ptr, size_t length);
+void* metal_allocate_buffer(size_t length);
+
+// Kernel Dispatches
+void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weight_buf, float eps, uint32_t dim);
+void metal_dispatch_rope(void* q_buf, void* k_buf, uint32_t pos, uint32_t H_q, uint32_t H_kv, float theta_base);
+void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len);
+void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N);
+void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
+void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
+void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
+
+// Execution Synchronization
+void metal_commit_and_wait(void);
 
 #ifdef __cplusplus
 }

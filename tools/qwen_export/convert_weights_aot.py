@@ -60,7 +60,7 @@ def main():
         
         # 2. Write Tensor Metadata
         for t in layout:
-            name_bytes = t["name"].encode('utf-8')[:40].ljust(40, b'\0')
+            name_bytes = t["name"].encode('utf-8')[:39].ljust(40, b'\0')
             entry = struct.pack("<40sIIQQ", 
                 name_bytes,
                 t["ggml_type"],
@@ -84,6 +84,12 @@ def main():
                     f_out.write(b'\0' * pad_len)
                     
                 f_out.write(data)
+
+            # Pad trailing bytes to ensure total file size is a multiple of 16 KB
+            final_pos = f_out.tell()
+            trailing_pad = total_aligned_size - final_pos
+            if trailing_pad > 0:
+                f_out.write(b'\0' * trailing_pad)
 
     print(f"Successfully exported memory-mapped weights to {args.output}")
 
