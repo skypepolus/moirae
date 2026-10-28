@@ -111,13 +111,20 @@ def main():
     with open(args.input, 'r', encoding='utf-8') as f:
         tokenizer_data = json.load(f)
 
-    # Extract vocabulary (Hugging Face format)
     raw_vocab = tokenizer_data.get("model", {}).get("vocab", {})
     if not raw_vocab:
         print("Error: Could not find 'model.vocab' in tokenizer.json")
         sys.exit(1)
 
-    print(f"Loaded {len(raw_vocab)} tokens. Processing byte mappings...")
+    # Ingest special tokens from added_tokens (e.g., <|im_end|>, <|endoftext|>)
+    added_tokens = tokenizer_data.get("added_tokens", [])
+    for item in added_tokens:
+        tok_content = item.get("content")
+        tok_id = item.get("id")
+        if tok_content is not None and tok_id is not None:
+            raw_vocab[tok_content] = tok_id
+
+    print(f"Loaded {len(raw_vocab)} total tokens (including special tokens). Processing byte mappings...")
     
     # Convert string tokens to raw bytes (Qwen uses BPE byte fallback)
     # Note: Proper Qwen decoding requires handling the specific BPE byte mapping.

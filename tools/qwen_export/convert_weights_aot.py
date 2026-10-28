@@ -26,16 +26,13 @@ def main():
     tensors = reader.tensors
     print(f"Found {len(tensors)} tensors. Calculating aligned layout...")
 
-    # AOT Weight Header (32 bytes per tensor metadata)
-    # Magic(4), Version(4), NumTensors(4), Padding(4), TotalSize(8), Reserved(8) = 32 bytes
     HEADER_SIZE = 32
-    TENSOR_ENTRY_SIZE = 64 # Fixed size string + layout info
+    TENSOR_ENTRY_SIZE = 64
     
     metadata_size = HEADER_SIZE + (len(tensors) * TENSOR_ENTRY_SIZE)
     current_offset = align_offset(metadata_size, PAGE_SIZE_BYTES)
     
     layout = []
-    
     for tensor in tensors:
         size_bytes = tensor.n_bytes
         layout.append({
@@ -53,12 +50,12 @@ def main():
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     
     with open(args.output, 'wb') as f_out:
-        # 1. Write Header
+        # 1. Write Header (32 bytes)
         header = struct.pack("<4sIIIQQ", 
             b"AOTW", 1, len(tensors), 0, total_aligned_size, 0)
         f_out.write(header)
         
-        # 2. Write Tensor Metadata
+        # 2. Write Tensor Metadata (64 bytes each, guaranteed null-terminated)
         for t in layout:
             name_bytes = t["name"].encode('utf-8')[:39].ljust(40, b'\0')
             entry = struct.pack("<40sIIQQ", 
@@ -70,14 +67,14 @@ def main():
             )
             f_out.write(entry)
             
-        # 3. Stream Tensor Data with Padding
+        # 3. Stream Tensor Data with Exact 16 KB Alignment
         print("Streaming tensor data with 16 KB alignment...")
         with open(args.input, 'rb') as f_in:
             for t, orig_tensor in zip(layout, tensors):
                 f_in.seek(orig_tensor.data_offset)
                 data = f_in.read(t["size"])
                 
-                # Write padding up to the aligned offset
+                # Write padding up to the tensor offset
                 current_file_pos = f_out.tell()
                 pad_len = t["offset"] - current_file_pos
                 if pad_len > 0:
@@ -85,7 +82,7 @@ def main():
                     
                 f_out.write(data)
 
-            # Pad trailing bytes to ensure total file size is a multiple of 16 KB
+            # Pad trailing bytes to ensure total file size is an exact multiple of 16 KB
             final_pos = f_out.tell()
             trailing_pad = total_aligned_size - final_pos
             if trailing_pad > 0:

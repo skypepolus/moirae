@@ -10,6 +10,7 @@ static id<MTLComputeCommandEncoder> active_encoder = nil;
 // Pre-compiled Pipeline States
 static id<MTLComputePipelineState> pso_rmsnorm = nil;
 static id<MTLComputePipelineState> pso_rope = nil;
+static id<MTLComputePipelineState> pso_kv_append = nil;
 static id<MTLComputePipelineState> pso_gqa_decode = nil;
 static id<MTLComputePipelineState> pso_gemv_q8 = nil;
 static id<MTLComputePipelineState> pso_swiglu = nil;
@@ -22,6 +23,9 @@ static void ensure_encoder(void) {
     }
     if (!active_encoder) {
         active_encoder = [active_cmd_buf computeCommandEncoder];
+    } else {
+        // Enforce Read-After-Write ordering between dependent kernels
+        [active_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 }
 
@@ -49,13 +53,15 @@ int metal_build_pipelines(const char* metallib_path) {
 
     pso_rmsnorm      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rmsnorm"] error:&error];
     pso_rope         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rope"] error:&error];
+    pso_kv_append    = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_kv_cache_append"] error:&error];
     pso_gqa_decode   = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_linear_gqa_decode"] error:&error];
     pso_gemv_q8      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_q8_0"] error:&error];
     pso_swiglu       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_swiglu"] error:&error];
     pso_residual_add = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_residual_add"] error:&error];
     pso_argmax       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_argmax"] error:&error];
 
-    if (!pso_rmsnorm || !pso_rope || !pso_gqa_decode || !pso_gemv_q8 || !pso_swiglu || !pso_residual_add || !pso_argmax) {
+    if (!pso_rmsnorm || !pso_rope || !pso_kv_append || !pso_gqa_decode || 
+        !pso_gemv_q8 || !pso_swiglu || !pso_residual_add || !pso_argmax) {
         NSLog(@"[Metal Bridge] Pipeline compilation failed: %@", error.localizedDescription);
         return -1;
     }
@@ -78,12 +84,17 @@ void* metal_allocate_buffer(size_t length) {
     return (__bridge_retained void*)buffer;
 }
 
-void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weight_buf, float eps, uint32_t dim) {
+void* metal_buffer_contents(void* buffer) {
+    if (!buffer) return NULL;
+    return [(__bridge id<MTLBuffer>)buffer contents];
+}
+
+void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_rmsnorm];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weight_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
     [active_encoder setBytes:&eps length:sizeof(float) atIndex:3];
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:4];
     [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
@@ -108,6 +119,22 @@ void metal_dispatch_rope(void* q_buf, void* k_buf, uint32_t pos, uint32_t H_q, u
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
+void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_kv_append];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:6];
+
+    MTLSize tg = MTLSizeMake(1, 128, 1);
+    MTLSize grid = MTLSizeMake(H_kv, 128, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_gqa_decode];
@@ -117,7 +144,7 @@ void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uin
     [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
-    [active_encoder setThreadgroupMemoryLength:(seq_len + 8) * sizeof(float) atIndex:0];
+    [active_encoder setThreadgroupMemoryLength:8 * sizeof(float) atIndex:0];
 
     MTLSize tg = MTLSizeMake(128, 1, 1);
     MTLSize tg_count = MTLSizeMake(40, 1, 1);
@@ -138,22 +165,12 @@ void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_gemv_offset(
-    void* y, 
-    void* x, 
-    void* weights_metal_buf, 
-    uint64_t w_offset, 
-    uint32_t K, 
-    uint32_t N
-) {
+void metal_dispatch_gemv_offset(void* y, void* x, void* weights_metal_buf, uint64_t w_offset, uint32_t K, uint32_t N) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_gemv_q8];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:1];
-    
-    // Bind base weights buffer using the 16 KB-aligned byte offset
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
-    
     [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
 
