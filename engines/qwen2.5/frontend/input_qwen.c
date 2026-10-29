@@ -32,6 +32,23 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
     int text_len = strlen(text);
 
     while (text_idx < text_len && token_count < max_tokens) {
+		// High-priority match for control tokens
+        if (strncmp(text + text_idx, "<|im_start|>", 12) == 0) {
+            token_out[token_count++] = 151644;
+            text_idx += 12;
+            continue;
+        }
+        if (strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
+            token_out[token_count++] = 151645;
+            text_idx += 10;
+            continue;
+        }
+        if (strncmp(text + text_idx, "<|endoftext|>", 13) == 0) {
+            token_out[token_count++] = 151643;
+            text_idx += 13;
+            continue;
+        }
+
         AOTTrieNode* current_node = (AOTTrieNode*)trie_base;
         int longest_match_len = 0;
         int32_t best_token_id = -1;
@@ -92,7 +109,15 @@ int main(int argc, char** argv) {
     }
     const char* prompt = argv[2];
 
-    // 1. Map AOT Vocabulary File[cite: 1]
+    // Format prompt using Qwen ChatML standard template
+    char formatted_prompt[16384];
+    snprintf(formatted_prompt, sizeof(formatted_prompt),
+             "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+             "<|im_start|>user\n%s<|im_end|>\n"
+             "<|im_start|>assistant\n",
+             prompt);
+
+    // 1. Map AOT Vocabulary File
     const char* vocab_path = "build/qwen2.5/qwen_vocab_aot.bin";
     size_t vocab_size = 0;
     void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
@@ -101,27 +126,26 @@ int main(int argc, char** argv) {
     AOTVocabHeader* header = (AOTVocabHeader*)vocab_map;
     uint8_t* trie_base = (uint8_t*)vocab_map + header->off_trie;
 
-    // 2. Map SHM Input Ring Buffer[cite: 1]
-    // Max 8192 tokens per batch for Phase 1
+    // 2. Map SHM Input Ring Buffer
     size_t ring_buffer_size = 8192 * sizeof(SHMTokenSlot);
     SHMTokenSlot* input_ring = (SHMTokenSlot*)create_shared_memory("/moirae_input_ring", ring_buffer_size, NULL);
     if (!input_ring) return 1;
 
-    // 3. Tokenize Prompt[cite: 1]
+    // 3. Tokenize Formatted Prompt
     uint32_t token_ids[8192];
-    int token_count = greedy_tokenize(prompt, trie_base, token_ids, 8192);
+    int token_count = greedy_tokenize(formatted_prompt, trie_base, token_ids, 8192);
     
     printf("[Input Frontend] Tokenized %d tokens.\n", token_count);
 
-    // 4. Write to SHM[cite: 1]
-    uint32_t session_id = 1001; // Hardcoded for Echo test
+    // 4. Write to SHM
+    uint32_t session_id = 1001;
     for (int i = 0; i < token_count; i++) {
         input_ring[i].session_id = session_id;
         input_ring[i].seq_index = i;
         input_ring[i].token_id = token_ids[i];
     }
 
-    // 5. Connect and Signal Backend[cite: 1]
+    // 5. Connect and Signal Backend
     int uds_sock = connect_uds("/tmp/moirae_qwen.sock");
     if (uds_sock < 0) return 1;
 

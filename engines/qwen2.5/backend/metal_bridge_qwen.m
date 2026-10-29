@@ -17,6 +17,9 @@ static id<MTLComputePipelineState> pso_swiglu = nil;
 static id<MTLComputePipelineState> pso_residual_add = nil;
 static id<MTLComputePipelineState> pso_argmax = nil;
 
+static id<MTLComputePipelineState> pso_bias_add_f32 = nil;
+static id<MTLComputePipelineState> pso_bias_add_f16 = nil;
+
 static void ensure_encoder(void) {
     if (!active_cmd_buf) {
         active_cmd_buf = [command_queue commandBuffer];
@@ -59,6 +62,9 @@ int metal_build_pipelines(const char* metallib_path) {
     pso_swiglu       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_swiglu"] error:&error];
     pso_residual_add = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_residual_add"] error:&error];
     pso_argmax       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_argmax"] error:&error];
+
+	pso_bias_add_f32 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f32"] error:&error];
+    pso_bias_add_f16 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f16"] error:&error];
 
     if (!pso_rmsnorm || !pso_rope || !pso_kv_append || !pso_gqa_decode || 
         !pso_gemv_q8 || !pso_swiglu || !pso_residual_add || !pso_argmax) {
@@ -216,6 +222,19 @@ void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size) {
     MTLSize tg = MTLSizeMake(256, 1, 1);
     MTLSize tg_count = MTLSizeMake(1, 1, 1);
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_bias_add(void* x, void* weights_metal_buf, uint64_t b_offset, uint32_t dim, uint32_t ggml_type) {
+    ensure_encoder();
+    id<MTLComputePipelineState> pso = (ggml_type == 0) ? pso_bias_add_f32 : pso_bias_add_f16;
+    [active_encoder setComputePipelineState:pso];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:b_offset atIndex:1];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:2];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
 void metal_commit_and_wait(void) {

@@ -26,6 +26,8 @@ void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
 void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
 void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
 
+void metal_dispatch_bias_add(void* x, void* weights_metal_buf, uint64_t b_offset, uint32_t dim, uint32_t ggml_type);
+
 // Execution Synchronization
 void metal_commit_and_wait(void);
 

@@ -8,7 +8,7 @@ using namespace metal;
 kernel void qwen_rmsnorm(
     device half*                 out          [[buffer(0)]],
     device const half*           in           [[buffer(1)]],
-    device const half*           weight       [[buffer(2)]],
+    device const float*          weight       [[buffer(2)]], // GGUF norm weights are F32
     constant float&              eps          [[buffer(3)]],
     constant uint&               dim          [[buffer(4)]],
     uint                         tid          [[thread_position_in_threadgroup]],
@@ -42,7 +42,7 @@ kernel void qwen_rmsnorm(
 
     float rms_scale = shared_sum[0];
     for (uint i = tid; i < dim; i += tg_size) {
-        out[i] = half(float(in[i]) * rms_scale * float(weight[i]));
+        out[i] = half(float(in[i]) * rms_scale * weight[i]);
     }
 }
 
@@ -218,4 +218,28 @@ kernel void qwen_residual_add(
 ) {
     if (gid >= dim) return;
     a[gid] = half(float(a[gid]) + float(b[gid]));
+}
+
+// ==============================================================================
+// 7. QKV Bias Addition Operators
+// ==============================================================================
+
+kernel void qwen_bias_add_f32(
+    device half*                 x            [[buffer(0)]],
+    device const float*          bias         [[buffer(1)]],
+    constant uint&               dim          [[buffer(2)]],
+    uint                         gid          [[thread_position_in_grid]]
+) {
+    if (gid >= dim) return;
+    x[gid] = half(float(x[gid]) + bias[gid]);
+}
+
+kernel void qwen_bias_add_f16(
+    device half*                 x            [[buffer(0)]],
+    device const half*           bias         [[buffer(1)]],
+    constant uint&               dim          [[buffer(2)]],
+    uint                         gid          [[thread_position_in_grid]]
+) {
+    if (gid >= dim) return;
+    x[gid] = half(float(x[gid]) + float(bias[gid]));
 }
