@@ -143,7 +143,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 *Goal: Implement high-throughput inference kernels written in Metal Shading Language (MSL) optimized for linear memory.*
 
-* [ ] **Core Operator Kernels**:
+* [X] **Core Operator Kernels**:
 * Fused RMSNorm and Rotary Position Embeddings (RoPE) MSL kernels.
 
 
@@ -152,14 +152,14 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* [ ] **Linear Grouped-Query Attention (GQA)**:
+* [X] **Linear Grouped-Query Attention (GQA)**:
 * MSL compute shader reading sequentially from the monolithic zero-copy KV SHM buffer.
 * Optimized GQA 5:1 kernel for Qwen 2.5 32B geometry, removing indirect physical page pointer resolution overhead.
 
 
 
 
-* [ ] **C Metal Command Encoder**:
+* [X] **C Metal Command Encoder**:
 * Construct dynamic Metal command buffers in pure C using the `objc_msgSend` runtime interface.
 
 

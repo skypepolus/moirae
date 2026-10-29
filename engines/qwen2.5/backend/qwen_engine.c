@@ -6,6 +6,14 @@
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
 #include "qwen_weights.h"
+#include <sys/time.h>
+
+static double get_time_sec(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return tv.tv_sec + tv.tv_usec * 1e-6;
+}
+
 
 // External declarations from shared utilities
 void* create_shared_memory(const char* name, size_t size, int* fd_out);
@@ -265,6 +273,9 @@ int main(void) {
             uint32_t generated_tokens = 0;
             const uint32_t MAX_GEN_TOKENS = 512;
 
+			// Inside the execution block before while (next_token != ...):
+			double decode_start = get_time_sec();
+
             while (next_token != EOS_ENDOFTEXT && next_token != EOS_IM_END && generated_tokens < MAX_GEN_TOKENS) {
                 output_ring[generated_tokens].session_id = active_session_id;
                 output_ring[generated_tokens].seq_index  = current_seq_len;
@@ -325,8 +336,16 @@ int main(void) {
                 generated_tokens++;
             }
 
+			// After while loop finishes:
+			double decode_end = get_time_sec();
+			double elapsed = decode_end - decode_start;
+			double tok_per_sec = (generated_tokens > 0) ? (generated_tokens / elapsed) : 0.0;
+			double bw_gb_s = tok_per_sec * 32.43; // GB/s read from DRAM per second
+
             close(out_sock);
-            printf("[Backend] Generation complete (%u tokens generated).\n", generated_tokens);
+
+			printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | ~%.1f GB/s DRAM BW)\n",
+				   generated_tokens, elapsed, tok_per_sec, bw_gb_s);
         }
     }
 

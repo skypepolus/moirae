@@ -49,6 +49,23 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
             continue;
         }
 
+		// Scan ahead for exact special token delimiters before checking the trie
+		if ((size_t)(text_len - text_idx) >= 10 && strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
+			token_out[token_count++] = 151645;
+			text_idx += 10;
+			continue;
+		}
+		if ((size_t)(text_len - text_idx) >= 12 && strncmp(text + text_idx, "<|im_start|>", 12) == 0) {
+			token_out[token_count++] = 151644;
+			text_idx += 12;
+			continue;
+		}
+		if ((size_t)(text_len - text_idx) >= 13 && strncmp(text + text_idx, "<|endoftext|>", 13) == 0) {
+			token_out[token_count++] = 151643;
+			text_idx += 13;
+			continue;
+		}
+
         AOTTrieNode* current_node = (AOTTrieNode*)trie_base;
         int longest_match_len = 0;
         int32_t best_token_id = -1;
