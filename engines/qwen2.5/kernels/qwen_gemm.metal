@@ -1,14 +1,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// ==============================================================================
+// 1. GGML Standard Q8_0 Data Structure (34 bytes per block of 32 weights)
+// ==============================================================================
+
 struct block_q8_0 {
     half   d;       // Delta quantization scale (FP16)
     int8_t qs[32];  // 32 x 8-bit signed quantized weights
 };
 
 // ==============================================================================
-// 1. High-Throughput GEMV (M = 1) with Hoisted Reduction & 4-Way Block Unroll
+// 2. High-Throughput Autoregressive Decode GEMV (M = 1) with Fused Bias
 // ==============================================================================
+
 kernel void qwen_gemv_q8_0(
     device half*                 y            [[buffer(0)]], // [N]
     device const half*           x            [[buffer(1)]], // [K]
@@ -29,35 +34,18 @@ kernel void qwen_gemv_q8_0(
     uint blocks_per_row = K / 32;
     device const block_q8_0* row_blocks = W + row * blocks_per_row;
 
+    // Accumulate locally in registers without intra-loop warp synchronization
     float lane_accum = 0.0f;
-    uint b = 0;
-
-    // 4-way unrolled loop: issues multiple burst memory requests per thread
-    for (; b + 3 < blocks_per_row; b += 4) {
-        device const block_q8_0& b0 = row_blocks[b + 0];
-        device const block_q8_0& b1 = row_blocks[b + 1];
-        device const block_q8_0& b2 = row_blocks[b + 2];
-        device const block_q8_0& b3 = row_blocks[b + 3];
-
-        float4 d = float4(float(b0.d), float(b1.d), float(b2.d), float(b3.d));
-        float4 w = float4(float(b0.qs[lane]), float(b1.qs[lane]), float(b2.qs[lane]), float(b3.qs[lane]));
-        float4 xv = float4(
-            float(x[(b + 0) * 32 + lane]),
-            float(x[(b + 1) * 32 + lane]),
-            float(x[(b + 2) * 32 + lane]),
-            float(x[(b + 3) * 32 + lane])
-        );
-
-        lane_accum += dot(w * d, xv);
-    }
-
-    // Scalar cleanup loop
-    for (; b < blocks_per_row; ++b) {
+    for (uint b = 0; b < blocks_per_row; ++b) {
         device const block_q8_0& blk = row_blocks[b];
-        lane_accum += (float(blk.qs[lane]) * float(blk.d)) * float(x[b * 32 + lane]);
+        float w_val = float(blk.qs[lane]);
+        float d_val = float(blk.d);
+        float x_val = float(x[b * 32 + lane]);
+
+        lane_accum += (w_val * d_val) * x_val;
     }
 
-    // Single reduction across the SIMDgroup at the end of the entire row
+    // Exactly one SIMD reduction across the warp at the end of the entire row
     float row_accum = simd_sum(lane_accum);
 
     if (lane == 0) {
@@ -69,7 +57,7 @@ kernel void qwen_gemv_q8_0(
 }
 
 // ==============================================================================
-// 2. Batched Quantized GEMM for Prompt Ingestion (M > 1)
+// 3. Batched Quantized GEMM for Parallel Prompt Pre-fill (M > 1)
 // ==============================================================================
 
 kernel void qwen_gemm_q8_0_batched(
@@ -87,8 +75,6 @@ kernel void qwen_gemm_q8_0_batched(
 
     if (row_tile >= M || col_tile >= N) return;
 
-    threadgroup half shared_b[64]; // Threadgroup address space for SIMDgroup load
-
     simdgroup_matrix<float, 8, 8> accum;
     accum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
@@ -101,46 +87,34 @@ kernel void qwen_gemm_q8_0_batched(
         for (uint sub_k = 0; sub_k < 32; sub_k += 8) {
             simdgroup_load(a_frag, A + row_tile * K + b * 32 + sub_k, K);
 
-            // Dequantize 8x8 tile into threadgroup storage
-            if (simd_lane < 8) {
-                uint n_idx = col_tile + simd_lane;
+            half dequant_b[64];
+            for (uint r = 0; r < 8; ++r) {
+                uint n_idx = col_tile + r;
                 if (n_idx < N) {
                     device const block_q8_0& blk = B[n_idx * blocks_per_row + b];
                     float scale = float(blk.d);
                     for (uint c = 0; c < 8; ++c) {
-                        shared_b[simd_lane * 8 + c] = half(float(blk.qs[sub_k + c]) * scale);
+                        dequant_b[r * 8 + c] = half(float(blk.qs[sub_k + c]) * scale);
                     }
-                } else {
-                    for (uint c = 0; c < 8; ++c) shared_b[simd_lane * 8 + c] = 0.0h;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            simdgroup_load(b_frag, shared_b, 8);
+            simdgroup_load(b_frag, dequant_b, 8);
             simdgroup_multiply_accumulate(accum, a_frag, b_frag, accum);
         }
     }
 
-    // Threadgroup staging buffer must match accum scalar type (float)
-    threadgroup float store_stage[64];
-    simdgroup_store(accum, store_stage, 8);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Cast float elements to half and write 8x8 tile out to matrix C
-    if (simd_lane < 8) {
-        uint r = simd_lane;
-        if (row_tile + r < M) {
-            for (uint c = 0; c < 8; ++c) {
-                if (col_tile + c < N) {
-                    C[(row_tile + r) * N + (col_tile + c)] = half(store_stage[r * 8 + c]);
-                }
+    for (uint r = 0; r < 8; ++r) {
+        for (uint c = 0; c < 8; ++c) {
+            if (row_tile + r < M && col_tile + c < N) {
+                C[(row_tile + r) * N + (col_tile + c)] = half(accum.thread_elements()[0]);
             }
         }
     }
 }
 
 // ==============================================================================
-// 3. Parallel Argmax for Vocabulary Sampling
+// 4. Parallel Argmax for Vocabulary Sampling
 // ==============================================================================
 
 kernel void qwen_argmax(
