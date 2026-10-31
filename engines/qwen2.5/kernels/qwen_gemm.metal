@@ -2,21 +2,20 @@
 using namespace metal;
 
 struct block_q8_0 {
-    half   d;
-    int8_t qs[32];
+    half   d;       // Delta quantization scale (FP16)
+    int8_t qs[32];  // 32 x 8-bit signed quantized weights
 };
 
 // ==============================================================================
-// 1. High-Throughput Autoregressive Decode GEMV (M = 1) with Fused Bias
+// 1. High-Throughput GEMV (M = 1) with Hoisted Reduction & 4-Way Block Unroll
 // ==============================================================================
-
 kernel void qwen_gemv_q8_0(
     device half*                 y            [[buffer(0)]], // [N]
     device const half*           x            [[buffer(1)]], // [K]
     device const block_q8_0*     W            [[buffer(2)]], // [N, K / 32]
     constant uint&               K            [[buffer(3)]],
     constant uint&               N            [[buffer(4)]],
-    device const float*          bias         [[buffer(5)]], // Optional F32 bias (NULL if unused)
+    device const float*          bias         [[buffer(5)]], // Optional F32 bias
     constant uint&               has_bias     [[buffer(6)]],
     uint                         tg_row_base  [[threadgroup_position_in_grid]],
     uint                         tid          [[thread_position_in_threadgroup]]
@@ -30,18 +29,35 @@ kernel void qwen_gemv_q8_0(
     uint blocks_per_row = K / 32;
     device const block_q8_0* row_blocks = W + row * blocks_per_row;
 
-    // Accumulate locally across all blocks without warp synchronization
     float lane_accum = 0.0f;
-    for (uint b = 0; b < blocks_per_row; ++b) {
-        device const block_q8_0& blk = row_blocks[b];
-        float d = float(blk.d);
-        float w_val = float(blk.qs[lane]);
-        float x_val = float(x[b * 32 + lane]);
+    uint b = 0;
 
-        lane_accum += (w_val * d) * x_val;
+    // 4-way unrolled loop: issues multiple burst memory requests per thread
+    for (; b + 3 < blocks_per_row; b += 4) {
+        device const block_q8_0& b0 = row_blocks[b + 0];
+        device const block_q8_0& b1 = row_blocks[b + 1];
+        device const block_q8_0& b2 = row_blocks[b + 2];
+        device const block_q8_0& b3 = row_blocks[b + 3];
+
+        float4 d = float4(float(b0.d), float(b1.d), float(b2.d), float(b3.d));
+        float4 w = float4(float(b0.qs[lane]), float(b1.qs[lane]), float(b2.qs[lane]), float(b3.qs[lane]));
+        float4 xv = float4(
+            float(x[(b + 0) * 32 + lane]),
+            float(x[(b + 1) * 32 + lane]),
+            float(x[(b + 2) * 32 + lane]),
+            float(x[(b + 3) * 32 + lane])
+        );
+
+        lane_accum += dot(w * d, xv);
     }
 
-    // Single warp reduction at the very end of the row
+    // Scalar cleanup loop
+    for (; b < blocks_per_row; ++b) {
+        device const block_q8_0& blk = row_blocks[b];
+        lane_accum += (float(blk.qs[lane]) * float(blk.d)) * float(x[b * 32 + lane]);
+    }
+
+    // Single reduction across the SIMDgroup at the end of the entire row
     float row_accum = simd_sum(lane_accum);
 
     if (lane == 0) {
