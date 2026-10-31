@@ -171,7 +171,16 @@ void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_gemv_offset(void* y, void* x, void* weights_metal_buf, uint64_t w_offset, uint32_t K, uint32_t N) {
+void metal_dispatch_gemv_offset(
+    void* y, 
+    void* x, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    uint32_t K, 
+    uint32_t N,
+    uint64_t bias_offset,
+    uint32_t has_bias
+) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_gemv_q8];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
@@ -179,6 +188,13 @@ void metal_dispatch_gemv_offset(void* y, void* x, void* weights_metal_buf, uint6
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
     [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+    
+    if (has_bias) {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:bias_offset atIndex:5];
+    } else {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:5]; // dummy buffer
+    }
+    [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:6];
 
     MTLSize tg = MTLSizeMake(128, 1, 1);
     MTLSize tg_count = MTLSizeMake((N + 3) / 4, 1, 1);

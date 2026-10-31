@@ -7,15 +7,17 @@ struct block_q8_0 {
 };
 
 // ==============================================================================
-// 1. High-Throughput Autoregressive Decode GEMV (M = 1)
+// 1. High-Throughput Autoregressive Decode GEMV (M = 1) with Fused Bias
 // ==============================================================================
 
 kernel void qwen_gemv_q8_0(
-    device half*                 y            [[buffer(0)]],
-    device const half*           x            [[buffer(1)]],
-    device const block_q8_0*     W            [[buffer(2)]],
+    device half*                 y            [[buffer(0)]], // [N]
+    device const half*           x            [[buffer(1)]], // [K]
+    device const block_q8_0*     W            [[buffer(2)]], // [N, K / 32]
     constant uint&               K            [[buffer(3)]],
     constant uint&               N            [[buffer(4)]],
+    device const float*          bias         [[buffer(5)]], // Optional F32 bias (NULL if unused)
+    constant uint&               has_bias     [[buffer(6)]],
     uint                         tg_row_base  [[threadgroup_position_in_grid]],
     uint                         tid          [[thread_position_in_threadgroup]]
 ) {
@@ -28,23 +30,24 @@ kernel void qwen_gemv_q8_0(
     uint blocks_per_row = K / 32;
     device const block_q8_0* row_blocks = W + row * blocks_per_row;
 
-    float row_accum = 0.0f;
-
+    // Accumulate locally across all blocks without warp synchronization
+    float lane_accum = 0.0f;
     for (uint b = 0; b < blocks_per_row; ++b) {
         device const block_q8_0& blk = row_blocks[b];
         float d = float(blk.d);
-
         float w_val = float(blk.qs[lane]);
         float x_val = float(x[b * 32 + lane]);
 
-        float partial_dot = simd_sum(w_val * x_val);
-
-        if (lane == 0) {
-            row_accum += partial_dot * d;
-        }
+        lane_accum += (w_val * d) * x_val;
     }
 
+    // Single warp reduction at the very end of the row
+    float row_accum = simd_sum(lane_accum);
+
     if (lane == 0) {
+        if (has_bias) {
+            row_accum += bias[row];
+        }
         y[row] = half(row_accum);
     }
 }

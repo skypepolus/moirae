@@ -75,6 +75,95 @@ static void embed_token(uint16_t* dst, const void* weights_map, const TensorRef*
     }
 }
 
+typedef struct {
+    void* hidden_state;
+    void* norm_out;
+    void* q_buf;
+    void* k_buf;
+    void* v_buf;
+    void* attn_out;
+    void* proj_out;
+    void* gate_buf;
+    void* up_buf;
+    void* mlp_inter;
+    void* down_buf;
+    void* mtl_weights_buffer;
+    void* kv_metal_buffer;
+    const QwenModelWeights* model_weights;
+} QwenForwardState;
+
+static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len) {
+    for (uint32_t l = 0; l < 64; l++) {
+        const QwenLayerWeights* lw = &s->model_weights->layers[l];
+
+        // 1. Attention Block
+		// Pre-Attention RMSNorm
+        metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer, lw->attn_norm.offset, 1e-6f, 5120);
+
+		// Q, K, V Projections with Fused Biases (Zero DRAM round-trips)
+        metal_dispatch_gemv_offset(s->q_buf, s->norm_out, s->mtl_weights_buffer, lw->wq.offset, 5120, 5120,
+                                   lw->bq.offset, lw->bq.size_bytes > 0 ? 1 : 0);
+        metal_dispatch_gemv_offset(s->k_buf, s->norm_out, s->mtl_weights_buffer, lw->wk.offset, 5120, 1024,
+                                   lw->bk.offset, lw->bk.size_bytes > 0 ? 1 : 0);
+        metal_dispatch_gemv_offset(s->v_buf, s->norm_out, s->mtl_weights_buffer, lw->wv.offset, 5120, 1024,
+                                   lw->bv.offset, lw->bv.size_bytes > 0 ? 1 : 0);
+
+		// RoPE and Monolithic KV Ingestion
+        metal_dispatch_rope(s->q_buf, s->k_buf, current_seq_len, 40, 8, 1000000.0f);
+        metal_dispatch_kv_append(s->kv_metal_buffer, s->k_buf, s->v_buf, l, current_seq_len, 32768, 8);
+
+		// Attention and Output Projection
+        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, 32768);
+        metal_dispatch_gemv_offset(s->proj_out, s->attn_out, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 0, 0);
+        metal_dispatch_residual_add(s->hidden_state, s->proj_out, 5120);
+
+        // 2. Feed-Forward MLP Block (SwiGLU)
+        metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer, lw->mlp_norm.offset, 1e-6f, 5120);
+        metal_dispatch_gemv_offset(s->gate_buf, s->norm_out, s->mtl_weights_buffer, lw->w_gate.offset, 5120, 27648, 0, 0);
+        metal_dispatch_gemv_offset(s->up_buf,   s->norm_out, s->mtl_weights_buffer, lw->w_up.offset,   5120, 27648, 0, 0);
+        metal_dispatch_swiglu(s->mlp_inter, s->gate_buf, s->up_buf, 27648);
+        metal_dispatch_gemv_offset(s->down_buf, s->mlp_inter, s->mtl_weights_buffer, lw->w_down.offset, 27648, 5120, 0, 0);
+        metal_dispatch_residual_add(s->hidden_state, s->down_buf, 5120);
+    }
+}
+
+static uint32_t sample_next_token(
+    QwenForwardState* s, 
+    void* logits, 
+    void* out_token_id
+) {
+    // 1. Final Layer Normalization
+    metal_dispatch_rmsnorm(
+        s->norm_out, 
+        s->hidden_state, 
+        s->mtl_weights_buffer, 
+        s->model_weights->output_norm.offset, 
+        1e-6f, 
+        5120
+    );
+
+    // 2. Unquantized/Quantized Projection to Vocabulary Logits [5120 -> 152064]
+    metal_dispatch_gemv_offset(
+        logits, 
+        s->norm_out, 
+        s->mtl_weights_buffer, 
+        s->model_weights->lm_head.offset, 
+        5120, 
+        152064, 
+        0, 
+        0
+    );
+
+    // 3. Parallel Argmax Reduction across 152,064 Logits
+    metal_dispatch_argmax(out_token_id, logits, 152064);
+
+    // 4. Commit Command Buffer & Wait for GPU Completion
+    metal_commit_and_wait();
+
+    // 5. Read Sampled Token ID Directly from Unified Host Memory
+    return *(uint32_t*)metal_buffer_contents(out_token_id);
+}
+
 int main(void) {
     // 1. Initialize Metal Compute Device
     if (metal_init() < 0) {
@@ -109,8 +198,9 @@ int main(void) {
         return 1;
     }
 
-    void* mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size);
-    if (!mtl_weights_buffer) {
+    QwenForwardState fstate;	
+    fstate.mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size);
+    if (!fstate.mtl_weights_buffer) {
         fprintf(stderr, "[Backend] Failed to bind weights Metal buffer.\n");
         return 1;
     }
@@ -121,6 +211,7 @@ int main(void) {
         fprintf(stderr, "[Backend] Failed to parse model weight topology.\n");
         return 1;
     }
+	fstate.model_weights = &model_weights;
 
     printf("[Backend] Layer 0  Attn Q Offset: 0x%llx (Aligned: %s)\n",
            model_weights.layers[0].wq.offset,
@@ -146,25 +237,25 @@ int main(void) {
         return 1;
     }
 
-    void* kv_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
-    if (!kv_metal_buffer) {
+    fstate.kv_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
+    if (!fstate.kv_metal_buffer) {
         fprintf(stderr, "[Backend] Failed to bind KV Metal buffer.\n");
         return 1;
     }
     printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
 
     // 5. Allocate Dynamic Activation Buffers in Metal Device Memory
-    void* hidden_state = metal_allocate_buffer(5120 * sizeof(uint16_t));
-    void* norm_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-    void* q_buf        = metal_allocate_buffer(5120 * sizeof(uint16_t));  // 40 * 128
-    void* k_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));  // 8 * 128
-    void* v_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));  // 8 * 128
-    void* attn_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-    void* proj_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-    void* gate_buf     = metal_allocate_buffer(27648 * sizeof(uint16_t));
-    void* up_buf       = metal_allocate_buffer(27648 * sizeof(uint16_t));
-    void* mlp_inter    = metal_allocate_buffer(27648 * sizeof(uint16_t));
-    void* down_buf     = metal_allocate_buffer(5120 * sizeof(uint16_t));
+    fstate.hidden_state = metal_allocate_buffer(5120 * sizeof(uint16_t));
+    fstate.norm_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
+    fstate.q_buf        = metal_allocate_buffer(5120 * sizeof(uint16_t));  // 40 * 128
+    fstate.k_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));  // 8 * 128
+    fstate.v_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));  // 8 * 128
+    fstate.attn_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
+    fstate.proj_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
+    fstate.gate_buf     = metal_allocate_buffer(27648 * sizeof(uint16_t));
+    fstate.up_buf       = metal_allocate_buffer(27648 * sizeof(uint16_t));
+    fstate.mlp_inter    = metal_allocate_buffer(27648 * sizeof(uint16_t));
+    fstate.down_buf     = metal_allocate_buffer(5120 * sizeof(uint16_t));
     void* logits       = metal_allocate_buffer(152064 * sizeof(uint16_t));
     void* out_token_id = metal_allocate_buffer(sizeof(uint32_t));
 
@@ -210,60 +301,23 @@ int main(void) {
             // =====================================================================
             // PRE-FILL PHASE
             // =====================================================================
+            uint32_t next_token = 0;
+
             for (uint32_t i = 0; i < prompt_tokens; i++) {
                 uint32_t prompt_token_id = input_ring[frame.shm_offset + i].token_id;
+                embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, prompt_token_id);
 
-                embed_token((uint16_t*)metal_buffer_contents(hidden_state), weights_map, &model_weights.token_embd, prompt_token_id);
-
-                for (uint32_t l = 0; l < 64; l++) {
-                    metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.layers[l].attn_norm.offset, 1e-6f, 5120);
-
-                    // Q Projection & Optional Bias
-                    metal_dispatch_gemv_offset(q_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wq.offset, 5120, 5120);
-                    if (model_weights.layers[l].bq.size_bytes > 0) {
-                        metal_dispatch_bias_add(q_buf, mtl_weights_buffer, model_weights.layers[l].bq.offset, 5120, model_weights.layers[l].bq.ggml_type);
-                    }
-
-                    // K Projection & Optional Bias
-                    metal_dispatch_gemv_offset(k_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wk.offset, 5120, 1024);
-                    if (model_weights.layers[l].bk.size_bytes > 0) {
-                        metal_dispatch_bias_add(k_buf, mtl_weights_buffer, model_weights.layers[l].bk.offset, 1024, model_weights.layers[l].bk.ggml_type);
-                    }
-
-                    // V Projection & Optional Bias
-                    metal_dispatch_gemv_offset(v_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wv.offset, 5120, 1024);
-                    if (model_weights.layers[l].bv.size_bytes > 0) {
-                        metal_dispatch_bias_add(v_buf, mtl_weights_buffer, model_weights.layers[l].bv.offset, 1024, model_weights.layers[l].bv.ggml_type);
-                    }
-
-                    metal_dispatch_rope(q_buf, k_buf, current_seq_len, 40, 8, 1000000.0f);
-
-                    metal_dispatch_kv_append(kv_metal_buffer, k_buf, v_buf, l, current_seq_len, 32768, 8);
-
-                    metal_dispatch_linear_gqa(attn_out, q_buf, kv_metal_buffer, l, current_seq_len + 1, 32768);
-                    metal_dispatch_gemv_offset(proj_out, attn_out, mtl_weights_buffer, model_weights.layers[l].wo.offset, 5120, 5120);
-                    metal_dispatch_residual_add(hidden_state, proj_out, 5120);
-
-                    metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.layers[l].mlp_norm.offset, 1e-6f, 5120);
-                    metal_dispatch_gemv_offset(gate_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].w_gate.offset, 5120, 27648);
-                    metal_dispatch_gemv_offset(up_buf,   norm_out, mtl_weights_buffer, model_weights.layers[l].w_up.offset,   5120, 27648);
-                    metal_dispatch_swiglu(mlp_inter, gate_buf, up_buf, 27648);
-                    metal_dispatch_gemv_offset(down_buf, mlp_inter, mtl_weights_buffer, model_weights.layers[l].w_down.offset, 27648, 5120);
-                    metal_dispatch_residual_add(hidden_state, down_buf, 5120);
-                }
+				forward_transformer_layers(&fstate, current_seq_len);
 
                 // If this is the last prompt token, compute logits and sample token 0
-                if (i == prompt_tokens - 1) {
-                    metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.output_norm.offset, 1e-6f, 5120);
-                    metal_dispatch_gemv_offset(logits, norm_out, mtl_weights_buffer, model_weights.lm_head.offset, 5120, 152064);
-                    metal_dispatch_argmax(out_token_id, logits, 152064);
+				if (i == prompt_tokens - 1) {
+                    // Sample first output token from the last prompt position
+                    next_token = sample_next_token(&fstate, logits, out_token_id);
+                } else {
+                    metal_commit_and_wait();
                 }
-
-                metal_commit_and_wait();
                 current_seq_len++;
             }
-
-            uint32_t next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
 
             // =====================================================================
             // AUTOREGRESSIVE DECODE PHASE (M = 1)
@@ -289,49 +343,15 @@ int main(void) {
                 };
                 send_control_frame(out_sock, &out_frame);
 
-                embed_token((uint16_t*)metal_buffer_contents(hidden_state), weights_map, &model_weights.token_embd, next_token);
+				// Embed next token
+                embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, next_token);
 
-                for (uint32_t l = 0; l < 64; l++) {
-                    metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.layers[l].attn_norm.offset, 1e-6f, 5120);
+				// Forward 64 layers
+				forward_transformer_layers(&fstate, current_seq_len);
 
-                    metal_dispatch_gemv_offset(q_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wq.offset, 5120, 5120);
-                    if (model_weights.layers[l].bq.size_bytes > 0) {
-                        metal_dispatch_bias_add(q_buf, mtl_weights_buffer, model_weights.layers[l].bq.offset, 5120, model_weights.layers[l].bq.ggml_type);
-                    }
+				// Predict subsequent token
+                next_token = sample_next_token(&fstate, logits, out_token_id);
 
-                    metal_dispatch_gemv_offset(k_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wk.offset, 5120, 1024);
-                    if (model_weights.layers[l].bk.size_bytes > 0) {
-                        metal_dispatch_bias_add(k_buf, mtl_weights_buffer, model_weights.layers[l].bk.offset, 1024, model_weights.layers[l].bk.ggml_type);
-                    }
-
-                    metal_dispatch_gemv_offset(v_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].wv.offset, 5120, 1024);
-                    if (model_weights.layers[l].bv.size_bytes > 0) {
-                        metal_dispatch_bias_add(v_buf, mtl_weights_buffer, model_weights.layers[l].bv.offset, 1024, model_weights.layers[l].bv.ggml_type);
-                    }
-
-                    metal_dispatch_rope(q_buf, k_buf, current_seq_len, 40, 8, 1000000.0f);
-
-                    metal_dispatch_kv_append(kv_metal_buffer, k_buf, v_buf, l, current_seq_len, 32768, 8);
-
-                    metal_dispatch_linear_gqa(attn_out, q_buf, kv_metal_buffer, l, current_seq_len + 1, 32768);
-                    metal_dispatch_gemv_offset(proj_out, attn_out, mtl_weights_buffer, model_weights.layers[l].wo.offset, 5120, 5120);
-                    metal_dispatch_residual_add(hidden_state, proj_out, 5120);
-
-                    metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.layers[l].mlp_norm.offset, 1e-6f, 5120);
-                    metal_dispatch_gemv_offset(gate_buf, norm_out, mtl_weights_buffer, model_weights.layers[l].w_gate.offset, 5120, 27648);
-                    metal_dispatch_gemv_offset(up_buf,   norm_out, mtl_weights_buffer, model_weights.layers[l].w_up.offset,   5120, 27648);
-                    metal_dispatch_swiglu(mlp_inter, gate_buf, up_buf, 27648);
-                    metal_dispatch_gemv_offset(down_buf, mlp_inter, mtl_weights_buffer, model_weights.layers[l].w_down.offset, 27648, 5120);
-                    metal_dispatch_residual_add(hidden_state, down_buf, 5120);
-                }
-
-                metal_dispatch_rmsnorm(norm_out, hidden_state, mtl_weights_buffer, model_weights.output_norm.offset, 1e-6f, 5120);
-                metal_dispatch_gemv_offset(logits, norm_out, mtl_weights_buffer, model_weights.lm_head.offset, 5120, 152064);
-                metal_dispatch_argmax(out_token_id, logits, 152064);
-
-                metal_commit_and_wait();
-
-                next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
                 current_seq_len++;
                 generated_tokens++;
             }
@@ -342,10 +362,10 @@ int main(void) {
 			double tok_per_sec = (generated_tokens > 0) ? (generated_tokens / elapsed) : 0.0;
 			double bw_gb_s = tok_per_sec * 32.43; // GB/s read from DRAM per second
 
-            close(out_sock);
-
 			printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | ~%.1f GB/s DRAM BW)\n",
 				   generated_tokens, elapsed, tok_per_sec, bw_gb_s);
+
+            close(out_sock);
         }
     }
 

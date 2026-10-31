@@ -21,7 +21,7 @@ void metal_dispatch_rope(void* q_buf, void* k_buf, uint32_t pos, uint32_t H_q, u
 void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv);
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len);
 void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N);
-void metal_dispatch_gemv_offset(void* y, void* x, void* weights_metal_buf, uint64_t w_offset, uint32_t K, uint32_t N);
+void metal_dispatch_gemv_offset(void* y, void* x, void* weights_metal_buf, uint64_t w_offset, uint32_t K, uint32_t N, uint64_t bias_offset, uint32_t has_bias);
 void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
 void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
 void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
