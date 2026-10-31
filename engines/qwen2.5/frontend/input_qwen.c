@@ -32,32 +32,15 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
     int text_len = strlen(text);
 
     while (text_idx < text_len && token_count < max_tokens) {
-		// High-priority match for control tokens
-        if (strncmp(text + text_idx, "<|im_start|>", 12) == 0) {
-            token_out[token_count++] = 151644;
-            text_idx += 12;
-            continue;
-        }
-        if (strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
-            token_out[token_count++] = 151645;
-            text_idx += 10;
-            continue;
-        }
-        if (strncmp(text + text_idx, "<|endoftext|>", 13) == 0) {
-            token_out[token_count++] = 151643;
-            text_idx += 13;
-            continue;
-        }
-
-		// Scan ahead for exact special token delimiters before checking the trie
-		if ((size_t)(text_len - text_idx) >= 10 && strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
-			token_out[token_count++] = 151645;
-			text_idx += 10;
-			continue;
-		}
+		// 1. Scan ahead for exact special token delimiters
 		if ((size_t)(text_len - text_idx) >= 12 && strncmp(text + text_idx, "<|im_start|>", 12) == 0) {
 			token_out[token_count++] = 151644;
 			text_idx += 12;
+			continue;
+		}
+		if ((size_t)(text_len - text_idx) >= 10 && strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
+			token_out[token_count++] = 151645;
+			text_idx += 10;
 			continue;
 		}
 		if ((size_t)(text_len - text_idx) >= 13 && strncmp(text + text_idx, "<|endoftext|>", 13) == 0) {
@@ -65,13 +48,13 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
 			text_idx += 13;
 			continue;
 		}
-
+		// 2. Trie lookup: halt exploration if extending would cross into a special token delimiter
+        // Traverse down the trie as long as bytes match
         AOTTrieNode* current_node = (AOTTrieNode*)trie_base;
         int longest_match_len = 0;
         int32_t best_token_id = -1;
         int current_match_len = 0;
 
-        // Traverse down the trie as long as bytes match
         while (1) {
             if (current_node->token_id != -1) {
                 best_token_id = current_node->token_id;
@@ -81,6 +64,11 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
             if (text_idx + current_match_len >= text_len || current_node->num_children == 0) {
                 break;
             }
+
+			// Never bleed into an upcoming special token boundary
+			if (current_match_len > 0 && strncmp(text + text_idx + current_match_len, "<|", 2) == 0) {
+				break;
+			}
 
             uint8_t target_byte = (uint8_t)text[text_idx + current_match_len];
             AOTTrieEdge* edges = (AOTTrieEdge*)(trie_base + current_node->children_offset);

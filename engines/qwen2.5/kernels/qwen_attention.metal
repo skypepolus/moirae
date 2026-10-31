@@ -243,3 +243,46 @@ kernel void qwen_bias_add_f16(
     if (gid >= dim) return;
     x[gid] = half(float(x[gid]) + float(bias[gid]));
 }
+
+kernel void qwen_fused_residual_rmsnorm(
+    device half*                 residual     [[buffer(0)]],
+    device half*                 out          [[buffer(1)]],
+    device const half*           in           [[buffer(2)]],
+    device const float*          weight       [[buffer(3)]],
+    constant float&              eps          [[buffer(4)]],
+    constant uint&               dim          [[buffer(5)]],
+    uint                         tid          [[thread_position_in_threadgroup]],
+    uint                         tg_size      [[threads_per_threadgroup]],
+    threadgroup float*           shared_sum   [[threadgroup(0)]]
+) {
+    float local_sum_sq = 0.0f;
+    for (uint i = tid; i < dim; i += tg_size) {
+        float val = float(residual[i]) + float(in[i]);
+        residual[i] = half(val);
+        local_sum_sq += val * val;
+    }
+
+    local_sum_sq = simd_sum(local_sum_sq);
+
+    uint lane = tid % 32;
+    uint simd_id = tid / 32;
+    if (lane == 0) {
+        shared_sum[simd_id] = local_sum_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        float total_sum = 0.0f;
+        uint num_simd = (tg_size + 31) / 32;
+        for (uint s = 0; s < num_simd; ++s) {
+            total_sum += shared_sum[s];
+        }
+        shared_sum[0] = rsqrt((total_sum / float(dim)) + eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rms_scale = shared_sum[0];
+    for (uint i = tid; i < dim; i += tg_size) {
+        out[i] = half(float(residual[i]) * rms_scale * weight[i]);
+    }
+}

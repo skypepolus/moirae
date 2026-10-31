@@ -20,14 +20,21 @@ static id<MTLComputePipelineState> pso_argmax = nil;
 static id<MTLComputePipelineState> pso_bias_add_f32 = nil;
 static id<MTLComputePipelineState> pso_bias_add_f16 = nil;
 
+static id<MTLComputePipelineState> pso_fused_res_rmsnorm = nil;
+
+// Remove memoryBarrierWithScope from ensure_encoder():
 static void ensure_encoder(void) {
     if (!active_cmd_buf) {
         active_cmd_buf = [command_queue commandBuffer];
     }
     if (!active_encoder) {
         active_encoder = [active_cmd_buf computeCommandEncoder];
-    } else {
-        // Enforce Read-After-Write ordering between dependent kernels
+    }
+}
+
+// Add an explicit barrier dispatch:
+void metal_barrier(void) {
+    if (active_encoder) {
         [active_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 }
@@ -65,6 +72,8 @@ int metal_build_pipelines(const char* metallib_path) {
 
 	pso_bias_add_f32 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f32"] error:&error];
     pso_bias_add_f16 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f16"] error:&error];
+
+	pso_fused_res_rmsnorm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_fused_residual_rmsnorm"] error:&error];
 
     if (!pso_rmsnorm || !pso_rope || !pso_kv_append || !pso_gqa_decode || 
         !pso_gemv_q8 || !pso_swiglu || !pso_residual_add || !pso_argmax) {
@@ -250,6 +259,30 @@ void metal_dispatch_bias_add(void* x, void* weights_metal_buf, uint64_t b_offset
 
     MTLSize tg = MTLSizeMake(256, 1, 1);
     MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_fused_residual_rmsnorm(
+    void* residual, 
+    void* out_norm, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_fused_res_rmsnorm];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_norm offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:3];
+    [active_encoder setBytes:&eps length:sizeof(float) atIndex:4];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake(256, 1, 1);
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 

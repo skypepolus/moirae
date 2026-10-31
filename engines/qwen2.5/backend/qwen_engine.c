@@ -93,14 +93,15 @@ typedef struct {
 } QwenForwardState;
 
 static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len) {
+    // 0. Initial Pre-Attention RMSNorm for Layer 0 on fresh token embedding
+    metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer,
+                           s->model_weights->layers[0].attn_norm.offset, 1e-6f, 5120);
+    metal_barrier();
+
     for (uint32_t l = 0; l < 64; l++) {
         const QwenLayerWeights* lw = &s->model_weights->layers[l];
 
-        // 1. Attention Block
-		// Pre-Attention RMSNorm
-        metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer, lw->attn_norm.offset, 1e-6f, 5120);
-
-		// Q, K, V Projections with Fused Biases (Zero DRAM round-trips)
+        // 1. Concurrently dispatch Q, K, V projections (all read norm_out)
         metal_dispatch_gemv_offset(s->q_buf, s->norm_out, s->mtl_weights_buffer, lw->wq.offset, 5120, 5120,
                                    lw->bq.offset, lw->bq.size_bytes > 0 ? 1 : 0);
         metal_dispatch_gemv_offset(s->k_buf, s->norm_out, s->mtl_weights_buffer, lw->wk.offset, 5120, 1024,
@@ -108,59 +109,54 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         metal_dispatch_gemv_offset(s->v_buf, s->norm_out, s->mtl_weights_buffer, lw->wv.offset, 5120, 1024,
                                    lw->bv.offset, lw->bv.size_bytes > 0 ? 1 : 0);
 
-		// RoPE and Monolithic KV Ingestion
+        metal_barrier();
+
         metal_dispatch_rope(s->q_buf, s->k_buf, current_seq_len, 40, 8, 1000000.0f);
         metal_dispatch_kv_append(s->kv_metal_buffer, s->k_buf, s->v_buf, l, current_seq_len, 32768, 8);
 
-		// Attention and Output Projection
-        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, 32768);
-        metal_dispatch_gemv_offset(s->proj_out, s->attn_out, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 0, 0);
-        metal_dispatch_residual_add(s->hidden_state, s->proj_out, 5120);
+        metal_barrier();
 
-        // 2. Feed-Forward MLP Block (SwiGLU)
-        metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer, lw->mlp_norm.offset, 1e-6f, 5120);
+        // 2. Attention and Out Projection
+        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, 32768);
+        metal_barrier();
+
+        metal_dispatch_gemv_offset(s->proj_out, s->attn_out, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 0, 0);
+        metal_barrier();
+
+        // 3. Fused Residual Addition + MLP RMSNorm
+        metal_dispatch_fused_residual_rmsnorm(s->hidden_state, s->norm_out, s->proj_out, s->mtl_weights_buffer,
+                                              lw->mlp_norm.offset, 1e-6f, 5120);
+        metal_barrier();
+
+        // 4. Concurrently dispatch Gate and Up projections (both read norm_out)
         metal_dispatch_gemv_offset(s->gate_buf, s->norm_out, s->mtl_weights_buffer, lw->w_gate.offset, 5120, 27648, 0, 0);
         metal_dispatch_gemv_offset(s->up_buf,   s->norm_out, s->mtl_weights_buffer, lw->w_up.offset,   5120, 27648, 0, 0);
+
+        metal_barrier();
+
         metal_dispatch_swiglu(s->mlp_inter, s->gate_buf, s->up_buf, 27648);
+        metal_barrier();
+
         metal_dispatch_gemv_offset(s->down_buf, s->mlp_inter, s->mtl_weights_buffer, lw->w_down.offset, 27648, 5120, 0, 0);
-        metal_dispatch_residual_add(s->hidden_state, s->down_buf, 5120);
+        metal_barrier();
+
+        // 5. Fused Residual Addition + Next Layer RMSNorm (or Final Output Norm on Layer 63)
+        uint64_t next_norm_offset = (l + 1 < 64) ? s->model_weights->layers[l + 1].attn_norm.offset
+                                                 : s->model_weights->output_norm.offset;
+        metal_dispatch_fused_residual_rmsnorm(s->hidden_state, s->norm_out, s->down_buf, s->mtl_weights_buffer,
+                                              next_norm_offset, 1e-6f, 5120);
+        metal_barrier();
     }
 }
 
-static uint32_t sample_next_token(
-    QwenForwardState* s, 
-    void* logits, 
-    void* out_token_id
-) {
-    // 1. Final Layer Normalization
-    metal_dispatch_rmsnorm(
-        s->norm_out, 
-        s->hidden_state, 
-        s->mtl_weights_buffer, 
-        s->model_weights->output_norm.offset, 
-        1e-6f, 
-        5120
-    );
-
-    // 2. Unquantized/Quantized Projection to Vocabulary Logits [5120 -> 152064]
-    metal_dispatch_gemv_offset(
-        logits, 
-        s->norm_out, 
-        s->mtl_weights_buffer, 
-        s->model_weights->lm_head.offset, 
-        5120, 
-        152064, 
-        0, 
-        0
-    );
-
-    // 3. Parallel Argmax Reduction across 152,064 Logits
+static uint32_t sample_next_token(QwenForwardState* s, void* logits, void* out_token_id) {
+    // s->norm_out was already normalized with output_norm at the end of Layer 63
+    metal_dispatch_gemv_offset(logits, s->norm_out, s->mtl_weights_buffer,
+                               s->model_weights->lm_head.offset, 5120, 152064, 0, 0);
     metal_dispatch_argmax(out_token_id, logits, 152064);
 
-    // 4. Commit Command Buffer & Wait for GPU Completion
     metal_commit_and_wait();
 
-    // 5. Read Sampled Token ID Directly from Unified Host Memory
     return *(uint32_t*)metal_buffer_contents(out_token_id);
 }
 
