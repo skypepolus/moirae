@@ -98,6 +98,15 @@ void* metal_bind_buffer_no_copy(void* host_ptr, size_t length) {
     return (__bridge_retained void*)buffer;
 }
 
+void* metal_static_buffer(void* static_buffer, size_t static_buffer_length) {
+    if (!device) return NULL;
+    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:static_buffer
+								length:static_buffer_length
+								options:MTLResourceStorageModeShared
+								deallocator:nil];
+    return (__bridge_retained void*)buffer;
+}
+
 void* metal_allocate_buffer(size_t length) {
     if (!device) return NULL;
     id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];

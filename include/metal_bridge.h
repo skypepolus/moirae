@@ -12,6 +12,7 @@ extern "C" {
 int   metal_init(void);
 int   metal_build_pipelines(const char* metallib_path);
 void* metal_bind_buffer_no_copy(void* host_ptr, size_t length);
+void* metal_static_buffer(void* buffer, size_t length);
 void* metal_allocate_buffer(size_t length);
 void* metal_buffer_contents(void* buffer);
 
