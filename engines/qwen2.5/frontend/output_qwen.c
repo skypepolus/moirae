@@ -48,16 +48,41 @@ int main() {
         if (frame.cmd == UDS_CMD_ECHO_TOKEN) {
             uint32_t shm_offset = frame.shm_offset;
             uint32_t token_id = output_ring[shm_offset].token_id;
-            
-            if (token_id < header->vocab_size) {
-                // Direct memory offset lookup for zero-allocation detokenization[cite: 1]
-                uint32_t str_offset = offset_table[token_id];
-                const char* token_str = string_pool + str_offset;
-                
-                // Stream to stdout
-                printf("%s", token_str);
-                fflush(stdout); // Flush immediately for streaming effect[cite: 1]
-            }
+			switch(token_id) {
+			case 151643: printf("\033[31m<|%s|>\033[0m", "endoftext"); break;
+			case 151644: printf("\033[31m<|%s|>\033[0m", "im_start"); break;
+			case 151645: printf("\033[31m<|%s|>\033[0m", "im_end"); break;
+			case 151646: printf("\033[31m<|%s|>\033[0m", "object_ref_start"); break;
+			case 151647: printf("\033[31m<|%s|>\033[0m", "object_ref_end"); break;
+			case 151648: printf("\033[31m<|%s|>\033[0m", "box_start"); break;
+			case 151649: printf("\033[31m<|%s|>\033[0m", "box_end"); break;
+			case 151650: printf("\033[31m<|%s|>\033[0m", "quad_start"); break;
+			case 151651: printf("\033[31m<|%s|>\033[0m", "quad_end"); break;
+			case 151652: printf("\033[31m<|%s|>\033[0m", "vision_start"); break;
+			case 151653: printf("\033[31m<|%s|>\033[0m", "vision_end"); break;
+			case 151654: printf("\033[31m<|%s|>\033[0m", "vision_pad"); break;
+			case 151655: printf("\033[31m<|%s|>\033[0m", "image_pad"); break;
+			case 151656: printf("\033[31m<|%s|>\033[0m", "video_pad"); break;
+			case 151657: printf("\033[32m%s\033[0m", "<tool_call>"); break;
+			case 151658: printf("\033[32m%s\033[0m", "</tool_call>"); break;
+			case 151659: printf("\033[31m<|%s|>\033[0m", "fim_prefix"); break;
+			case 151660: printf("\033[31m<|%s|>\033[0m", "fim_middle"); break;
+			case 151661: printf("\033[31m<|%s|>\033[0m", "fim_suffix"); break;
+			case 151662: printf("\033[31m<|%s|>\033[0m", "fim_pad"); break;
+			case 151663: printf("\033[31m<|%s|>\033[0m", "repo_name"); break;
+			case 151664: printf("\033[31m<|%s|>\033[0m", "file_sep"); break;
+			default:
+				if (token_id < header->vocab_size) {
+					// Direct memory offset lookup for zero-allocation detokenization[cite: 1]
+					uint32_t str_offset = offset_table[token_id];
+					const char* token_str = string_pool + str_offset;
+					
+					// Stream to stdout
+					printf("%s", token_str);
+				}
+				break;
+			}
+			fflush(stdout); // Flush immediately for streaming effect[cite: 1]
         }
     }
 

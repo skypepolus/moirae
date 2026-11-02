@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+/* TODO to utilize metal::cooperative_matrix for M5 Neural Accelerator */
+
 // ==============================================================================
 // 1. RMSNorm Operators
 // ==============================================================================

@@ -1,6 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
+/* TODO to utilize metal::cooperative_matrix for M5 Neural Accelerator */
+
 struct block_q8_0 {
     half   d;       // Delta quantization scale (FP16)
     int8_t qs[32];  // 32 x 8-bit signed quantized weights

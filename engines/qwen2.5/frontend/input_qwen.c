@@ -25,30 +25,128 @@ typedef struct __attribute__((packed)) {
     uint32_t child_node_offset; 
 } AOTTrieEdge;
 
+enum {
+	SOH = 0x01,
+	STX = 0x02,
+	ETX = 0x03,
+	SUB = 0x1A,
+	GS = 0x1D,
+	RS = 0x1E,
+	US = 0x1F
+};
+
+uint32_t control_tokenize(const char* text, int text_len) {
+	if('<' == text[0] && '>' == text[text_len - 1]) {
+		text++;
+		text_len -= 2;
+		if('|' == text[0] && '|' == text[text_len - 1]) {
+			text++;
+			text_len -= 2;
+			switch(text_len) {
+			case sizeof("im_end") - 1:
+				return 0 == strncmp(text, "im_end", text_len) ? 151645 : 0;
+			case sizeof("box_end") - 1:
+			#if 0
+			case sizeof("fim_pad") - 1:
+			#endif
+				switch(*text) {
+				case 'b': return 0 == strncmp(text, "box_end", text_len) ? 151649 : 0;
+				case 'f': return 0 == strncmp(text, "fim_pad", text_len) ? 151662 : 0;
+				}
+				return 0;
+			case sizeof("file_sep") - 1:
+			#if 0
+			case sizeof("im_start") - 1:
+			case sizeof("quad_end") - 1:
+			#endif
+				switch(*text) {
+				case 'f': return 0 == strncmp(text, "file_sep", text_len) ? 151664 : 0;
+				case 'i': return 0 == strncmp(text, "im_start", text_len) ? 151644 : 0;
+				case 'q': return 0 == strncmp(text, "quad_end", text_len) ? 151651 : 0;
+				}
+				return 0;
+			case sizeof("box_start") - 1:
+			#if 0			
+			case sizeof("endoftext") - 1:
+			case sizeof("image_pad") - 1:
+			case sizeof("repo_name") - 1:
+			case sizeof("video_pad") - 1:
+			#endif
+				switch(*text) {
+				case 'b': return 0 == strncmp(text, "box_start", text_len) ? 151648 : 0;
+				case 'e': return 0 == strncmp(text, "endoftext", text_len) ? 151643 : 0;
+				case 'i': return 0 == strncmp(text, "image_pad", text_len) ? 151655 : 0;
+				case 'r': return 0 == strncmp(text, "repo_name", text_len) ? 151663 : 0;
+				case 'v': return 0 == strncmp(text, "video_pad", text_len) ? 151656 : 0;
+				}
+				return 0;
+			case sizeof("fim_middle") - 1:
+			#if 0
+			case sizeof("fim_prefix") - 1:
+			case sizeof("fim_suffix") - 1:
+			case sizeof("quad_start") - 1:
+			case sizeof("vision_end") - 1:
+			case sizeof("vision_pad") - 1:
+			#endif
+				switch(*text) {
+				case 'f':
+					if(0 == strncmp(text, "fim_", sizeof("fim_") - 1)) {
+						text += sizeof("fim_") - 1;
+						text_len -= sizeof("fim_") - 1;
+						switch(*text) {
+						case 'm': return 0 == strncmp(text, "middle", text_len) ? 151660 : 0;
+						case 'p': return 0 == strncmp(text, "prefix", text_len) ? 151659 : 0;
+						case 's': return 0 == strncmp(text, "suffix", text_len) ? 151661 : 0;
+						}
+					} 
+					return 0;
+				case 'q': return 0 == strncmp(text, "quad_start", text_len) ? 151650 : 0;
+				case 'v':
+					if(0 == strncmp(text, "vision_", text_len)) {
+						text += sizeof("vision_") - 1;
+						text_len -= sizeof("vision_") - 1;
+						switch(*text) {
+						case 'e': return 0 == strncmp(text, "end", text_len) ? 151653 : 0;
+						case 'p': return 0 == strncmp(text, "pad", text_len) ? 151654 : 0;
+						}
+					}
+					return 0;
+				}
+				return 0;
+			case sizeof("vision_start") - 1: 
+				return 0 == strncmp(text, "vision_start", text_len) ? 151652 : 0;
+			case sizeof("object_ref_end") - 1: 
+				return 0 == strncmp(text, "object_ref_end", text_len) ? 151647 : 0;
+			case sizeof("object_ref_start") - 1:
+				return 0 == strncmp(text, "object_ref_start", text_len) ? 151646 : 0;
+			}
+		} else {
+			text++;
+			text_len -= 2;
+			switch(*text) {
+			case 't': return 0 == strncmp(text, "tool_call", text_len) ? 151657 : 0;
+			case '/': return 0 == strncmp(text, "/tool_call", text_len) ? 151658 : 0;
+			}
+		}
+	}
+	return 0;
+}
+
+uint32_t decimal_tokenize(const char* text, int text_len) {
+	uint32_t token_id = 0;
+	for(int i = 0; i < text_len && '0' <= text[i] && text[i] <= '9'; i++) {
+		token_id *= 10;
+		token_id += text[i] - '0';
+	}
+	return token_id;
+}
+
 // Greedy Prefix Match using the mapped AOT Trie
-int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, uint32_t max_tokens) {
+int greedy_tokenize(const char* text, int text_len, uint8_t* trie_base, uint32_t* token_out, uint32_t max_tokens) {
     uint32_t token_count = 0;
     int text_idx = 0;
-    int text_len = strlen(text);
 
     while (text_idx < text_len && token_count < max_tokens) {
-		// 1. Scan ahead for exact special token delimiters
-		if ((size_t)(text_len - text_idx) >= 12 && strncmp(text + text_idx, "<|im_start|>", 12) == 0) {
-			token_out[token_count++] = 151644;
-			text_idx += 12;
-			continue;
-		}
-		if ((size_t)(text_len - text_idx) >= 10 && strncmp(text + text_idx, "<|im_end|>", 10) == 0) {
-			token_out[token_count++] = 151645;
-			text_idx += 10;
-			continue;
-		}
-		if ((size_t)(text_len - text_idx) >= 13 && strncmp(text + text_idx, "<|endoftext|>", 13) == 0) {
-			token_out[token_count++] = 151643;
-			text_idx += 13;
-			continue;
-		}
-		// 2. Trie lookup: halt exploration if extending would cross into a special token delimiter
         // Traverse down the trie as long as bytes match
         AOTTrieNode* current_node = (AOTTrieNode*)trie_base;
         int longest_match_len = 0;
@@ -64,11 +162,6 @@ int greedy_tokenize(const char* text, uint8_t* trie_base, uint32_t* token_out, u
             if (text_idx + current_match_len >= text_len || current_node->num_children == 0) {
                 break;
             }
-
-			// Never bleed into an upcoming special token boundary
-			if (current_match_len > 0 && strncmp(text + text_idx + current_match_len, "<|", 2) == 0) {
-				break;
-			}
 
             uint8_t target_byte = (uint8_t)text[text_idx + current_match_len];
             AOTTrieEdge* edges = (AOTTrieEdge*)(trie_base + current_node->children_offset);
@@ -114,13 +207,22 @@ int main(int argc, char** argv) {
     }
     const char* prompt = argv[2];
 
-    // Format prompt using Qwen ChatML standard template
+    // Format prompt using Qwen ChatML standard template with ASCII control
     char formatted_prompt[16384];
-    snprintf(formatted_prompt, sizeof(formatted_prompt),
-             "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
-             "<|im_start|>user\n%s<|im_end|>\n"
-             "<|im_start|>assistant\n",
-             prompt);
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+			"\x02"
+				"\x1D" "<|im_start|>" "\x1A" 
+					"\x1E" "system\nYou are a helpful assistant." "\x1A" 
+				"\x1D" "<|im_end|>" "\x1A" 
+				"\x1E" "\n" "\x1A" 
+				"\x1D" "<|im_start|>" "\x1A" 
+					"\x1E" "user\n" "%s" "\x1A" 
+				"\x1D" "<|im_end|>\x1A" 
+				"\x1E" "\n" "\x1A" 
+				"\x1D" "<|im_start|>" "\x1A" 
+					"\x1E" "assistant\n" "\x1A"
+			"\x03",
+			prompt);
 
     // 1. Map AOT Vocabulary File
     const char* vocab_path = "build/qwen2.5/qwen_vocab_aot.bin";
@@ -138,9 +240,65 @@ int main(int argc, char** argv) {
 
     // 3. Tokenize Formatted Prompt
     uint32_t token_ids[8192];
-    int token_count = greedy_tokenize(formatted_prompt, trie_base, token_ids, 8192);
-    
+	char state = SOH;
+	int token_count = 0;
+	int i;
+	for(i = 0; i < formatted_prompt_len && STX != formatted_prompt[i]; i++); 
+	for(int text_len = 0; ETX != state && i < formatted_prompt_len; i++) {
+		char* text;
+		switch(formatted_prompt[i]) {
+		case STX:
+			state = STX;
+			break;
+		case ETX:
+			if(STX == state && 0 < text_len) {
+				text = formatted_prompt + i - text_len;
+				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count, 8192 - token_count);
+			}
+			state = ETX;
+			break;
+		case SUB:
+			text = formatted_prompt + i - text_len;
+			switch(state) {
+			case GS:
+				if(0 < (token_ids[token_count] = control_tokenize(text, text_len))) {
+					token_count++;
+				}
+				break;
+			case RS:
+				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count, 8192 - token_count);
+				break;
+			case US:
+				if(0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {
+					token_count++;
+				}
+				break;
+			}
+			state = STX;
+			text_len = 0;
+			break;
+		case GS: 
+			state = GS; 
+			text_len = 0;
+			break;
+		case RS: 
+			state = RS; 
+			text_len = 0;
+			break;
+		case US: 
+			state = US; 
+			text_len = 0; 
+			break;
+		default: 
+			text_len++; 
+			break;
+		}
+	}
+
     printf("[Input Frontend] Tokenized %d tokens.\n", token_count);
+
+	if(0 >= token_count)
+		return 0;
 
     // 4. Write to SHM
     uint32_t session_id = 1001;

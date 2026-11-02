@@ -2,6 +2,11 @@
 #import <Metal/Metal.h>
 #include "metal_bridge.h"
 
+/* TODO to implement pipelining */
+/* TODO to utilize asynchronous callback and event */
+/* TODO to eliminate dynamic memory allocation */
+/* TODO to utilize ping-pong buffer */
+
 static id<MTLDevice> device = nil;
 static id<MTLCommandQueue> command_queue = nil;
 static id<MTLCommandBuffer> active_cmd_buf = nil;
