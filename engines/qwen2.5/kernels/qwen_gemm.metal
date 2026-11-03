@@ -142,7 +142,42 @@ kernel void qwen_gemm_q8_0_batched(
 }
 
 // ==============================================================================
-// 3. Parallel Argmax for Vocabulary Sampling
+// 3. Fast Embedding Lookup & Dequantization (Q8_0 & F16)
+// ==============================================================================
+
+kernel void qwen_embed_q8_0(
+    device half*                 dst          [[buffer(0)]], // Output hidden state [dim]
+    device const block_q8_0*     weights      [[buffer(1)]], // token_embd table [vocab_size, dim / 32]
+    constant uint&               token_id     [[buffer(2)]],
+    constant uint&               dim          [[buffer(3)]],
+    uint                         idx          [[thread_position_in_grid]]
+) {
+    if (idx >= dim) return;
+
+    uint blocks_per_row = dim / 32;
+    device const block_q8_0* row = weights + (ulong)token_id * blocks_per_row;
+
+    uint b    = idx >> 5;  // Block index (idx / 32)
+    uint lane = idx & 31;  // Element index in block (idx % 32)
+
+    device const block_q8_0& blk = row[b];
+    // Hardware FP16 multiply: scale * int8_t weight
+    dst[idx] = blk.d * half(blk.qs[lane]);
+}
+
+kernel void qwen_embed_f16(
+    device half*                 dst          [[buffer(0)]],
+    device const half*           weights      [[buffer(1)]],
+    constant uint&               token_id     [[buffer(2)]],
+    constant uint&               dim          [[buffer(3)]],
+    uint                         idx          [[thread_position_in_grid]]
+) {
+    if (idx >= dim) return;
+    dst[idx] = weights[(ulong)token_id * dim + idx];
+}
+
+// ==============================================================================
+// 4. Parallel Argmax for Vocabulary Sampling
 // ==============================================================================
 
 kernel void qwen_argmax(

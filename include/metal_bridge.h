@@ -20,6 +20,14 @@ void* metal_buffer_contents(void* buffer);
 void  metal_barrier(void);
 void  metal_commit_and_wait(void);
 
+void metal_dispatch_embed(
+    void* dst_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    uint32_t token_id, 
+    uint32_t dim, 
+    uint32_t ggml_type
+);
 // Kernel Dispatches
 void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim);
 void metal_dispatch_fused_residual_rmsnorm(void* residual, void* out_norm, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim);

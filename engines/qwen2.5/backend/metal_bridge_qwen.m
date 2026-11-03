@@ -12,6 +12,8 @@ static id<MTLCommandQueue> command_queue = nil;
 static id<MTLCommandBuffer> active_cmd_buf = nil;
 static id<MTLComputeCommandEncoder> active_encoder = nil;
 
+static id<MTLComputePipelineState> pso_embed_q8 = nil;
+static id<MTLComputePipelineState> pso_embed_f16 = nil;
 // Pre-compiled Pipeline States
 static id<MTLComputePipelineState> pso_rmsnorm = nil;
 static id<MTLComputePipelineState> pso_rope = nil;
@@ -66,6 +68,14 @@ int metal_build_pipelines(const char* metallib_path) {
         return -1;
     }
 
+	pso_embed_q8  = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_q8_0"] error:&error];
+	pso_embed_f16 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_f16"] error:&error];
+
+	if (!pso_embed_q8 || !pso_embed_f16) {
+		NSLog(@"[Metal Bridge] Failed to create embedding pipelines: %@", error.localizedDescription);
+		return -1;
+	}
+
     pso_rmsnorm      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rmsnorm"] error:&error];
     pso_rope         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rope"] error:&error];
     pso_kv_append    = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_kv_cache_append"] error:&error];
@@ -116,6 +126,27 @@ void* metal_allocate_buffer(size_t length) {
 void* metal_buffer_contents(void* buffer) {
     if (!buffer) return NULL;
     return [(__bridge id<MTLBuffer>)buffer contents];
+}
+
+void metal_dispatch_embed(
+    void* dst_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    uint32_t token_id, 
+    uint32_t dim, 
+    uint32_t ggml_type
+) {
+    ensure_encoder();
+    id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_embed_q8 : pso_embed_f16;
+    [active_encoder setComputePipelineState:pso];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
+    [active_encoder setBytes:&token_id length:sizeof(uint32_t) atIndex:2];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
 void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim) {

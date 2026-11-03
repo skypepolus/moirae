@@ -23,7 +23,7 @@ int server_receive_frame(int sock, UDSControlFrame* frame);
 int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
-
+#if 0
 typedef struct {
     uint16_t d;      // FP16 scale
     int8_t   qs[32]; // 32 quantized weights
@@ -75,7 +75,7 @@ static void embed_token(uint16_t* dst, const void* weights_map, const TensorRef*
         memcpy(dst, row, 5120 * sizeof(uint16_t));
     }
 }
-
+#endif
 typedef struct {
     void* hidden_state;
     void* norm_out;
@@ -315,8 +315,15 @@ int main(void) {
 
             for (uint32_t i = 0; i < prompt_tokens; i++) {
                 uint32_t prompt_token_id = input_ring[frame.shm_offset + i].token_id;
+#if 0
                 embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, prompt_token_id);
-
+#else
+// GPU Embedding Lookup & Dequantization
+				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
+									model_weights.token_embd.offset, prompt_token_id, 5120,
+									model_weights.token_embd.ggml_type);
+				metal_barrier();
+#endif
 				forward_transformer_layers(&fstate, current_seq_len);
 
                 // If this is the last prompt token, compute logits and sample token 0
@@ -352,9 +359,16 @@ int main(void) {
                     .shm_offset  = generated_tokens
                 };
                 send_control_frame(out_sock, &out_frame);
-
+#if 0
 				// Embed next token
                 embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, next_token);
+#else
+				// Embed next token on GPU without touching CPU memory
+				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
+									model_weights.token_embd.offset, next_token, 5120,
+									model_weights.token_embd.ggml_type);
+				metal_barrier();
+#endif
 
 				// Forward 64 layers
 				forward_transformer_layers(&fstate, current_seq_len);
