@@ -23,59 +23,7 @@ int server_receive_frame(int sock, UDSControlFrame* frame);
 int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
-#if 0
-typedef struct {
-    uint16_t d;      // FP16 scale
-    int8_t   qs[32]; // 32 quantized weights
-} Q8_0Block;
 
-static inline float fp16_to_fp32(uint16_t h) {
-    uint32_t sign = (h & 0x8000) << 16;
-    uint32_t exp  = (h & 0x7C00) >> 10;
-    uint32_t mant = (h & 0x03FF) << 13;
-    if (exp == 0x1F) {
-        exp = 0xFF;
-    } else if (exp > 0) {
-        exp += (127 - 15);
-    }
-    uint32_t f = sign | (exp << 23) | mant;
-    float result;
-    memcpy(&result, &f, sizeof(float));
-    return result;
-}
-
-static void embed_token(uint16_t* dst, const void* weights_map, const TensorRef* embd_ref, uint32_t token_id) {
-    const uint8_t* base = (const uint8_t*)weights_map + embd_ref->offset;
-
-    if (embd_ref->ggml_type == 8) { // GGML_TYPE_Q8_0
-        const uint32_t blocks_per_row = 5120 / 32; // 160 blocks
-        const size_t row_bytes = blocks_per_row * sizeof(Q8_0Block); // 5440 bytes
-        const Q8_0Block* row = (const Q8_0Block*)(base + (uint64_t)token_id * row_bytes);
-
-        for (uint32_t b = 0; b < blocks_per_row; b++) {
-            float scale = fp16_to_fp32(row[b].d);
-            for (uint32_t j = 0; j < 32; j++) {
-                float val = (float)row[b].qs[j] * scale;
-                uint32_t f;
-                memcpy(&f, &val, sizeof(float));
-                uint32_t sign = (f >> 16) & 0x8000;
-                int32_t exp = ((f >> 23) & 0xFF) - 127 + 15;
-                uint32_t mant = (f >> 13) & 0x03FF;
-                if (exp <= 0) {
-                    dst[b * 32 + j] = 0;
-                } else if (exp >= 31) {
-                    dst[b * 32 + j] = sign | 0x7C00;
-                } else {
-                    dst[b * 32 + j] = (uint16_t)(sign | (exp << 10) | mant);
-                }
-            }
-        }
-    } else if (embd_ref->ggml_type == 1) { // GGML_TYPE_F16
-        const uint16_t* row = (const uint16_t*)(base + (uint64_t)token_id * 5120 * sizeof(uint16_t));
-        memcpy(dst, row, 5120 * sizeof(uint16_t));
-    }
-}
-#endif
 typedef struct {
     void* hidden_state;
     void* norm_out;
@@ -315,15 +263,16 @@ int main(void) {
 
             for (uint32_t i = 0; i < prompt_tokens; i++) {
                 uint32_t prompt_token_id = input_ring[frame.shm_offset + i].token_id;
-#if 0
-                embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, prompt_token_id);
-#else
-// GPU Embedding Lookup & Dequantization
+
+				// Write prompt token to out_token_id in unified memory
+                *(uint32_t*)metal_buffer_contents(out_token_id) = prompt_token_id;
+
+				// GPU Embedding Lookup & Dequantization directly from out_token_id
 				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
-									model_weights.token_embd.offset, prompt_token_id, 5120,
+									model_weights.token_embd.offset, out_token_id, 5120,
 									model_weights.token_embd.ggml_type);
 				metal_barrier();
-#endif
+
 				forward_transformer_layers(&fstate, current_seq_len);
 
                 // If this is the last prompt token, compute logits and sample token 0
@@ -359,16 +308,12 @@ int main(void) {
                     .shm_offset  = generated_tokens
                 };
                 send_control_frame(out_sock, &out_frame);
-#if 0
-				// Embed next token
-                embed_token((uint16_t*)metal_buffer_contents(fstate.hidden_state), weights_map, &model_weights.token_embd, next_token);
-#else
-				// Embed next token on GPU without touching CPU memory
+
+				// Embed next token directly from the out_token_id GPU buffer
 				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
-									model_weights.token_embd.offset, next_token, 5120,
+									model_weights.token_embd.offset, out_token_id, 5120,
 									model_weights.token_embd.ggml_type);
 				metal_barrier();
-#endif
 
 				// Forward 64 layers
 				forward_transformer_layers(&fstate, current_seq_len);

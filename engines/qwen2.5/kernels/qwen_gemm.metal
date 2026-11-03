@@ -148,17 +148,19 @@ kernel void qwen_gemm_q8_0_batched(
 kernel void qwen_embed_q8_0(
     device half*                 dst          [[buffer(0)]], // Output hidden state [dim]
     device const block_q8_0*     weights      [[buffer(1)]], // token_embd table [vocab_size, dim / 32]
-    constant uint&               token_id     [[buffer(2)]],
+    device const uint*           token_id_buf [[buffer(2)]], // Directly bound to out_token_id buffer
     constant uint&               dim          [[buffer(3)]],
     uint                         idx          [[thread_position_in_grid]]
 ) {
     if (idx >= dim) return;
 
+	// Dereference token ID directly from GPU memory
+	uint token_id = *token_id_buf;	
     uint blocks_per_row = dim / 32;
     device const block_q8_0* row = weights + (ulong)token_id * blocks_per_row;
 
     uint b    = idx >> 5;  // Block index (idx / 32)
-    uint lane = idx & 31;  // Element index in block (idx % 32)
+    uint lane = idx & 31;  // Lane index in block (idx % 32)
 
     device const block_q8_0& blk = row[b];
     // Hardware FP16 multiply: scale * int8_t weight
@@ -168,11 +170,13 @@ kernel void qwen_embed_q8_0(
 kernel void qwen_embed_f16(
     device half*                 dst          [[buffer(0)]],
     device const half*           weights      [[buffer(1)]],
-    constant uint&               token_id     [[buffer(2)]],
+    device const uint*           token_id_buf [[buffer(2)]], // Directly bound to out_token_id buffer
     constant uint&               dim          [[buffer(3)]],
     uint                         idx          [[thread_position_in_grid]]
 ) {
     if (idx >= dim) return;
+
+	uint token_id = *token_id_buf;
     dst[idx] = weights[(ulong)token_id * dim + idx];
 }
 

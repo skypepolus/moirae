@@ -24,7 +24,7 @@ void metal_dispatch_embed(
     void* dst_buf, 
     void* weights_metal_buf, 
     uint64_t w_offset, 
-    uint32_t token_id, 
+    void* token_id_buf, 
     uint32_t dim, 
     uint32_t ggml_type
 );

@@ -132,7 +132,7 @@ void metal_dispatch_embed(
     void* dst_buf, 
     void* weights_metal_buf, 
     uint64_t w_offset, 
-    uint32_t token_id, 
+    void* token_id_buf, 
     uint32_t dim, 
     uint32_t ggml_type
 ) {
@@ -141,7 +141,10 @@ void metal_dispatch_embed(
     [active_encoder setComputePipelineState:pso];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
-    [active_encoder setBytes:&token_id length:sizeof(uint32_t) atIndex:2];
+
+	// Bind out_token_id buffer by reference directly to [[buffer(2)]]
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)token_id_buf offset:0 atIndex:2];
+
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
 
     MTLSize tg = MTLSizeMake(256, 1, 1);
