@@ -143,10 +143,9 @@ int main(void) {
         return 1;
     }
 
-	struct {
-		void* mtl_weights_buffer;
-	} fstate_base = { .mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size) };
-    if (!fstate_base.mtl_weights_buffer) {
+    QwenForwardState fstate;	
+    fstate.mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size);
+    if (!fstate.mtl_weights_buffer) {
         fprintf(stderr, "[Backend] Failed to bind weights Metal buffer.\n");
         return 1;
     }
@@ -157,6 +156,7 @@ int main(void) {
         fprintf(stderr, "[Backend] Failed to parse model weight topology.\n");
         return 1;
     }
+	fstate.model_weights = &model_weights;
 
     printf("[Backend] Layer 0  Attn Q Offset: 0x%llx (Aligned: %s)\n",
            model_weights.layers[0].wq.offset,
@@ -182,13 +182,13 @@ int main(void) {
         return 1;
     }
 
-    void* shm_kv_metal_buf = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
-    if (!shm_kv_metal_buf) {
+    fstate.kv_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
+    if (!fstate.kv_metal_buffer) {
         fprintf(stderr, "[Backend] Failed to bind KV Metal buffer.\n");
         return 1;
     }
     printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
-#if 0
+
     // 5. Allocate Dynamic Activation Buffers in Metal Device Memory
 	alignas(16384) static uint16_t static_hidden_state[5120];
     fstate.hidden_state = metal_static_buffer(static_hidden_state, sizeof(static_hidden_state));
@@ -216,33 +216,7 @@ int main(void) {
     void* logits = metal_static_buffer(static_logits, sizeof(static_logits));
 	alignas(16384) static uint32_t static_out_token_id[1];
     void* out_token_id = metal_static_buffer(static_out_token_id, sizeof(static_out_token_id));
-#else
-// 5. Allocate Dynamic Activation Buffers in Metal Device Memory (Ping-Pong Slots 0 and 1)
-    QwenForwardState fstate[2];
-    void* logits[2];
-    void* out_token_id[2];
 
-    for (int s = 0; s < 2; s++) {
-        fstate[s].hidden_state = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        fstate[s].norm_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        fstate[s].q_buf        = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        fstate[s].k_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));
-        fstate[s].v_buf        = metal_allocate_buffer(1024 * sizeof(uint16_t));
-        fstate[s].attn_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        fstate[s].proj_out     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        fstate[s].gate_buf     = metal_allocate_buffer(27648 * sizeof(uint16_t));
-        fstate[s].up_buf       = metal_allocate_buffer(27648 * sizeof(uint16_t));
-        fstate[s].mlp_inter    = metal_allocate_buffer(27648 * sizeof(uint16_t));
-        fstate[s].down_buf     = metal_allocate_buffer(5120 * sizeof(uint16_t));
-        
-        fstate[s].mtl_weights_buffer = fstate_base.mtl_weights_buffer;
-        fstate[s].kv_metal_buffer    = shm_kv_metal_buf;
-        fstate[s].model_weights      = &model_weights;
-
-        logits[s]       = metal_allocate_buffer(152064 * sizeof(uint16_t));
-        out_token_id[s] = metal_allocate_buffer(sizeof(uint32_t));
-    }
-#endif
     // 6. MRU Session Tracking State
     uint32_t active_session_id = 0xFFFFFFFF;
     uint32_t current_seq_len = 0;
@@ -272,12 +246,11 @@ int main(void) {
             }
             printf("\n");
 
-			if (frame.session_id != active_session_id) {
-				printf("[Backend] Context Switch: Session %u -> %u. Wiping sequence.\n", 
-					active_session_id, frame.session_id);
-				active_session_id = frame.session_id;
-				current_seq_len = 0; 
-				metal_reset_pipeline_events();
+            if (frame.session_id != active_session_id) {
+                printf("[Backend] Context Switch: Session %u -> %u. Wiping sequence.\n", 
+                       active_session_id, frame.session_id);
+                active_session_id = frame.session_id;
+                current_seq_len = 0; 
             } else {
                 printf("[Backend] Continuous Session %u. Reusing existing context (Length: %u).\n", 
                        active_session_id, current_seq_len);
@@ -286,7 +259,6 @@ int main(void) {
             // =====================================================================
             // PRE-FILL PHASE
             // =====================================================================
-#if 0
             uint32_t next_token = 0;
 
             for (uint32_t i = 0; i < prompt_tokens; i++) {
@@ -312,29 +284,7 @@ int main(void) {
                 }
                 current_seq_len++;
             }
-#else
-			uint32_t next_token = 0;
 
-			for (uint32_t i = 0; i < prompt_tokens; i++) {
-				uint32_t prompt_token_id = input_ring[frame.shm_offset + i].token_id;
-				*(uint32_t*)metal_buffer_contents(out_token_id[0]) = prompt_token_id;
-
-				metal_dispatch_embed(fstate[0].hidden_state, fstate[0].mtl_weights_buffer,
-									 model_weights.token_embd.offset, out_token_id[0], 5120,
-									 model_weights.token_embd.ggml_type);
-				metal_barrier();
-
-				forward_transformer_layers(&fstate[0], current_seq_len);
-
-				if (i == prompt_tokens - 1) {
-					next_token = sample_next_token(&fstate[0], logits[0], out_token_id[0]);
-				} else {
-					metal_commit_and_wait();
-				}
-				current_seq_len++;
-			}
-#endif
-#if 0
             // =====================================================================
             // AUTOREGRESSIVE DECODE PHASE (M = 1)
             // =====================================================================
@@ -383,111 +333,7 @@ int main(void) {
 
 			printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | ~%.1f GB/s DRAM BW)\n",
 				   generated_tokens, elapsed, tok_per_sec, bw_gb_s);
-#else
-			// =====================================================================
-			// AUTOREGRESSIVE DECODE PHASE (M = 1) - ASYNC PING-PONG PIPELINE
-			// =====================================================================
-			const uint32_t EOS_ENDOFTEXT = 151643;
-			const uint32_t EOS_IM_END    = 151645;
-			uint32_t generated_tokens = 0;
-			const uint32_t MAX_GEN_TOKENS = 512;
 
-			double decode_start = get_time_sec();
-
-			// 1. Emit the prompt-sampled token (Token 0) if valid
-			if (next_token != EOS_ENDOFTEXT && next_token != EOS_IM_END && generated_tokens < MAX_GEN_TOKENS) {
-				output_ring[generated_tokens].session_id = active_session_id;
-				output_ring[generated_tokens].seq_index  = current_seq_len;
-				output_ring[generated_tokens].token_id   = next_token;
-
-				UDSControlFrame out_frame = {
-					.cmd         = UDS_CMD_ECHO_TOKEN,
-					.session_id  = active_session_id,
-					.token_count = 1,
-					.shm_offset  = generated_tokens
-				};
-				send_control_frame(out_sock, &out_frame);
-				generated_tokens++;
-			}
-
-			if (next_token != EOS_ENDOFTEXT && next_token != EOS_IM_END) {
-				// 2. Prime the pipeline: Encode and commit Token 1 using slot 1 (consuming out_token_id[0])
-				int curr_slot = 1;
-				int prev_slot = 0;
-
-				metal_dispatch_embed(fstate[curr_slot].hidden_state, fstate[curr_slot].mtl_weights_buffer,
-									 model_weights.token_embd.offset, out_token_id[prev_slot], 5120,
-									 model_weights.token_embd.ggml_type);
-				metal_barrier();
-
-				forward_transformer_layers(&fstate[curr_slot], current_seq_len);
-
-				metal_dispatch_gemv_offset(logits[curr_slot], fstate[curr_slot].norm_out, fstate[curr_slot].mtl_weights_buffer,
-										   model_weights.lm_head.offset, 5120, 152064, 0, 0);
-				metal_dispatch_argmax(out_token_id[curr_slot], logits[curr_slot], 152064);
-
-				// Commit Token 1 asynchronously; GPU execution starts immediately
-				metal_commit(curr_slot);
-				current_seq_len++;
-
-				// 3. Steady-State Pipelining
-				while (generated_tokens < MAX_GEN_TOKENS) {
-					prev_slot = curr_slot;
-					curr_slot = 1 - curr_slot;
-
-					// Step A: CPU encodes Token K+1 while the GPU is executing Token K
-					metal_dispatch_embed(fstate[curr_slot].hidden_state, fstate[curr_slot].mtl_weights_buffer,
-										 model_weights.token_embd.offset, out_token_id[prev_slot], 5120,
-										 model_weights.token_embd.ggml_type);
-					metal_barrier();
-
-					forward_transformer_layers(&fstate[curr_slot], current_seq_len);
-
-					metal_dispatch_gemv_offset(logits[curr_slot], fstate[curr_slot].norm_out, fstate[curr_slot].mtl_weights_buffer,
-											   model_weights.lm_head.offset, 5120, 152064, 0, 0);
-					metal_dispatch_argmax(out_token_id[curr_slot], logits[curr_slot], 152064);
-
-					// Step B: Submit Token K+1 to the GPU queue (ordered after Token K by MTLEvent)
-					metal_commit(curr_slot);
-
-					// Step C: Await Token K completion on the host
-					metal_wait(prev_slot);
-
-					// Token K is now complete on host, while GPU immediately transitions to Token K+1
-					next_token = *(uint32_t*)metal_buffer_contents(out_token_id[prev_slot]);
-
-					if (next_token == EOS_ENDOFTEXT || next_token == EOS_IM_END) {
-						// Await speculative Token K+1 to finish GPU execution cleanly before exiting
-						metal_wait(curr_slot);
-						break;
-					}
-
-					// Step D: Transmit Token K over UDS
-					output_ring[generated_tokens].session_id = active_session_id;
-					output_ring[generated_tokens].seq_index  = current_seq_len;
-					output_ring[generated_tokens].token_id   = next_token;
-
-					UDSControlFrame out_frame = {
-						.cmd         = UDS_CMD_ECHO_TOKEN,
-						.session_id  = active_session_id,
-						.token_count = 1,
-						.shm_offset  = generated_tokens
-					};
-					send_control_frame(out_sock, &out_frame);
-
-					current_seq_len++;
-					generated_tokens++;
-				}
-			}
-
-			double decode_end = get_time_sec();
-			double elapsed = decode_end - decode_start;
-			double tok_per_sec = (generated_tokens > 0) ? (generated_tokens / elapsed) : 0.0;
-			double bw_gb_s = tok_per_sec * 32.43;
-
-			printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | ~%.1f GB/s DRAM BW)\n",
-				   generated_tokens, elapsed, tok_per_sec, bw_gb_s);
-#endif
             close(out_sock);
         }
     }

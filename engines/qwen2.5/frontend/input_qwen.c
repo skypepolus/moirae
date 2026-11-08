@@ -50,8 +50,8 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			case sizeof("fim_pad") - 1:
 			#endif
 				switch(*text) {
-				case 'b': return 0 == strncmp(text + 1, "ox_end", text_len - 1) ? 151649 : 0;
-				case 'f': return 0 == strncmp(text + 1, "im_pad", text_len - 1) ? 151662 : 0;
+				case 'b': return 0 == strncmp(text, "box_end", text_len) ? 151649 : 0;
+				case 'f': return 0 == strncmp(text, "fim_pad", text_len) ? 151662 : 0;
 				}
 				return 0;
 			case sizeof("file_sep") - 1:
@@ -60,9 +60,9 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			case sizeof("quad_end") - 1:
 			#endif
 				switch(*text) {
-				case 'f': return 0 == strncmp(text + 1, "ile_sep", text_len - 1) ? 151664 : 0;
-				case 'i': return 0 == strncmp(text + 1, "m_start", text_len - 1) ? 151644 : 0;
-				case 'q': return 0 == strncmp(text + 1, "uad_end", text_len - 1) ? 151651 : 0;
+				case 'f': return 0 == strncmp(text, "file_sep", text_len) ? 151664 : 0;
+				case 'i': return 0 == strncmp(text, "im_start", text_len) ? 151644 : 0;
+				case 'q': return 0 == strncmp(text, "quad_end", text_len) ? 151651 : 0;
 				}
 				return 0;
 			case sizeof("box_start") - 1:
@@ -73,11 +73,11 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			case sizeof("video_pad") - 1:
 			#endif
 				switch(*text) {
-				case 'b': return 0 == strncmp(text + 1, "ox_start", text_len - 1) ? 151648 : 0;
-				case 'e': return 0 == strncmp(text + 1, "ndoftext", text_len - 1) ? 151643 : 0;
-				case 'i': return 0 == strncmp(text + 1, "mage_pad", text_len - 1) ? 151655 : 0;
-				case 'r': return 0 == strncmp(text + 1, "epo_name", text_len - 1) ? 151663 : 0;
-				case 'v': return 0 == strncmp(text + 1, "ideo_pad", text_len - 1) ? 151656 : 0;
+				case 'b': return 0 == strncmp(text, "box_start", text_len) ? 151648 : 0;
+				case 'e': return 0 == strncmp(text, "endoftext", text_len) ? 151643 : 0;
+				case 'i': return 0 == strncmp(text, "image_pad", text_len) ? 151655 : 0;
+				case 'r': return 0 == strncmp(text, "repo_name", text_len) ? 151663 : 0;
+				case 'v': return 0 == strncmp(text, "video_pad", text_len) ? 151656 : 0;
 				}
 				return 0;
 			case sizeof("fim_middle") - 1:
@@ -90,24 +90,24 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			#endif
 				switch(*text) {
 				case 'f':
-					if(0 == strncmp(text + 1, "im_", sizeof("im_") - 1)) {
+					if(0 == strncmp(text, "fim_", sizeof("fim_") - 1)) {
 						text += sizeof("fim_") - 1;
 						text_len -= sizeof("fim_") - 1;
 						switch(*text) {
-						case 'm': return 0 == strncmp(text + 1, "iddle", text_len - 1) ? 151660 : 0;
-						case 'p': return 0 == strncmp(text + 1, "refix", text_len - 1) ? 151659 : 0;
-						case 's': return 0 == strncmp(text + 1, "uffix", text_len - 1) ? 151661 : 0;
+						case 'm': return 0 == strncmp(text, "middle", text_len) ? 151660 : 0;
+						case 'p': return 0 == strncmp(text, "prefix", text_len) ? 151659 : 0;
+						case 's': return 0 == strncmp(text, "suffix", text_len) ? 151661 : 0;
 						}
 					} 
 					return 0;
 				case 'q': return 0 == strncmp(text, "quad_start", text_len) ? 151650 : 0;
 				case 'v':
-					if(0 == strncmp(text + 1, "ision_", sizeof("ision_") - 1)) {
+					if(0 == strncmp(text, "vision_", text_len)) {
 						text += sizeof("vision_") - 1;
 						text_len -= sizeof("vision_") - 1;
 						switch(*text) {
-						case 'e': return 0 == strncmp(text + 1, "nd", text_len - 1) ? 151653 : 0;
-						case 'p': return 0 == strncmp(text + 1, "ad", text_len - 1) ? 151654 : 0;
+						case 'e': return 0 == strncmp(text, "end", text_len) ? 151653 : 0;
+						case 'p': return 0 == strncmp(text, "pad", text_len) ? 151654 : 0;
 						}
 					}
 					return 0;
@@ -124,10 +124,8 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			text++;
 			text_len -= 2;
 			switch(*text) {
-			case sizeof("tool_call") - 1: 
-				return 0 == strncmp(text, "tool_call", text_len) ? 151657 : 0;
-			case sizeof("/tool_call") - 1: 
-				return 0 == strncmp(text, "/tool_call", text_len) ? 151658 : 0;
+			case 't': return 0 == strncmp(text, "tool_call", text_len) ? 151657 : 0;
+			case '/': return 0 == strncmp(text, "/tool_call", text_len) ? 151658 : 0;
 			}
 		}
 	}

@@ -20,11 +20,6 @@ void* metal_buffer_contents(void* buffer);
 void  metal_barrier(void);
 void  metal_commit_and_wait(void);
 
-// Asynchronous Double-Buffered Pipelining
-void  metal_commit(int slot);
-void  metal_wait(int slot);
-void  metal_reset_pipeline_events(void);
-
 void metal_dispatch_embed(
     void* dst_buf, 
     void* weights_metal_buf, 

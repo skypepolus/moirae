@@ -29,21 +29,20 @@ static id<MTLComputePipelineState> pso_bias_add_f16 = nil;
 
 static id<MTLComputePipelineState> pso_fused_res_rmsnorm = nil;
 
-// Pipelining and Event State
-static id<MTLCommandBuffer> in_flight_cmd_bufs[2] = {nil, nil};
-static id<MTLEvent> step_event = nil;
-static uint64_t step_event_value = 0;
-
+// Remove memoryBarrierWithScope from ensure_encoder():
 static void ensure_encoder(void) {
     if (!active_cmd_buf) {
         active_cmd_buf = [command_queue commandBuffer];
-        // Enforce GPU hardware wait on previous token completion
-        if (step_event_value > 0) {
-            [active_cmd_buf encodeWaitForEvent:step_event value:step_event_value];
-        }
     }
     if (!active_encoder) {
         active_encoder = [active_cmd_buf computeCommandEncoder];
+    }
+}
+
+// Add an explicit barrier dispatch:
+void metal_barrier(void) {
+    if (active_encoder) {
+        [active_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 }
 
@@ -54,58 +53,8 @@ int metal_init(void) {
         return -1;
     }
     command_queue = [device newCommandQueue];
-    step_event = [device newEvent];
-    step_event_value = 0;
     NSLog(@"[Metal Bridge] Initialized device: %@", device.name);
     return 0;
-}
-
-void metal_reset_pipeline_events(void) {
-    step_event_value = 0;
-}
-
-// Asynchronous non-blocking commit to a specific pipeline slot
-void metal_commit(int slot) {
-    if (active_encoder) {
-        [active_encoder endEncoding];
-        active_encoder = nil;
-    }
-    if (active_cmd_buf) {
-        step_event_value++;
-        [active_cmd_buf encodeSignalEvent:step_event value:step_event_value];
-        in_flight_cmd_bufs[slot] = active_cmd_buf;
-        [active_cmd_buf commit];
-        active_cmd_buf = nil;
-    }
-}
-
-// Wait for a specific in-flight token slot to finish
-void metal_wait(int slot) {
-    if (in_flight_cmd_bufs[slot]) {
-        [in_flight_cmd_bufs[slot] waitUntilCompleted];
-        in_flight_cmd_bufs[slot] = nil;
-    }
-}
-
-void metal_commit_and_wait(void) {
-    if (active_encoder) {
-        [active_encoder endEncoding];
-        active_encoder = nil;
-    }
-    if (active_cmd_buf) {
-        step_event_value++;
-        [active_cmd_buf encodeSignalEvent:step_event value:step_event_value];
-        [active_cmd_buf commit];
-        [active_cmd_buf waitUntilCompleted];
-        active_cmd_buf = nil;
-    }
-}
-
-// Add an explicit barrier dispatch:
-void metal_barrier(void) {
-    if (active_encoder) {
-        [active_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
 }
 
 int metal_build_pipelines(const char* metallib_path) {
@@ -383,4 +332,16 @@ void metal_dispatch_fused_residual_rmsnorm(
     MTLSize tg = MTLSizeMake(256, 1, 1);
     MTLSize grid = MTLSizeMake(256, 1, 1);
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_commit_and_wait(void) {
+    if (active_encoder) {
+        [active_encoder endEncoding];
+        active_encoder = nil;
+    }
+    if (active_cmd_buf) {
+        [active_cmd_buf commit];
+        [active_cmd_buf waitUntilCompleted];
+        active_cmd_buf = nil;
+    }
 }
