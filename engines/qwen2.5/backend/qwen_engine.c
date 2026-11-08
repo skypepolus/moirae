@@ -191,31 +191,31 @@ int main(void) {
 
     // 5. Allocate Dynamic Activation Buffers in Metal Device Memory
 	alignas(16384) static uint16_t static_hidden_state[5120];
-    fstate.hidden_state = metal_static_buffer(static_hidden_state, sizeof(static_hidden_state));
+    fstate.hidden_state = metal_bind_buffer_no_copy(static_hidden_state, sizeof(static_hidden_state));
 	alignas(16384) static uint16_t static_norm_out[5120];
-    fstate.norm_out = metal_static_buffer(static_norm_out, sizeof(static_norm_out));
+    fstate.norm_out = metal_bind_buffer_no_copy(static_norm_out, sizeof(static_norm_out));
 	alignas(16384) static uint16_t static_q_buf[5120];
-    fstate.q_buf = metal_static_buffer(static_q_buf, sizeof(static_q_buf)); // 40 * 128
+    fstate.q_buf = metal_bind_buffer_no_copy(static_q_buf, sizeof(static_q_buf)); // 40 * 128
 	alignas(16384) static uint16_t static_k_buf[1024];
-    fstate.k_buf = metal_static_buffer(static_k_buf, sizeof(static_k_buf)); // 8 * 128
+    fstate.k_buf = metal_bind_buffer_no_copy(static_k_buf, sizeof(static_k_buf)); // 8 * 128
 	alignas(16384) static uint16_t static_v_buf[1024];
-    fstate.v_buf = metal_static_buffer(static_v_buf, sizeof(static_v_buf)); // 8 * 128
+    fstate.v_buf = metal_bind_buffer_no_copy(static_v_buf, sizeof(static_v_buf)); // 8 * 128
 	alignas(16384) static uint16_t static_attn_out[5120];
-    fstate.attn_out = metal_static_buffer(static_attn_out, sizeof(static_attn_out));
+    fstate.attn_out = metal_bind_buffer_no_copy(static_attn_out, sizeof(static_attn_out));
 	alignas(16384) static uint16_t static_proj_out[5120];
-    fstate.proj_out = metal_static_buffer(static_proj_out, sizeof(static_proj_out));
+    fstate.proj_out = metal_bind_buffer_no_copy(static_proj_out, sizeof(static_proj_out));
 	alignas(16384) static uint16_t static_gate_buf[27648];
-    fstate.gate_buf = metal_static_buffer(static_gate_buf, sizeof(static_gate_buf));
+    fstate.gate_buf = metal_bind_buffer_no_copy(static_gate_buf, sizeof(static_gate_buf));
 	alignas(16384) static uint16_t static_up_buf[27648];
-    fstate.up_buf = metal_static_buffer(static_up_buf, sizeof(static_up_buf));
+    fstate.up_buf = metal_bind_buffer_no_copy(static_up_buf, sizeof(static_up_buf));
 	alignas(16384) static uint16_t static_mlp_inter[27648];
-    fstate.mlp_inter = metal_static_buffer(static_mlp_inter, sizeof(static_mlp_inter));
+    fstate.mlp_inter = metal_bind_buffer_no_copy(static_mlp_inter, sizeof(static_mlp_inter));
 	alignas(16384) static uint16_t static_down_buf[5120];
-    fstate.down_buf = metal_static_buffer(static_down_buf, sizeof(static_down_buf));
+    fstate.down_buf = metal_bind_buffer_no_copy(static_down_buf, sizeof(static_down_buf));
 	alignas(16384) static uint16_t static_logits[152064];
-    void* logits = metal_static_buffer(static_logits, sizeof(static_logits));
+    void* logits = metal_bind_buffer_no_copy(static_logits, sizeof(static_logits));
 	alignas(16384) static uint32_t static_out_token_id[1];
-    void* out_token_id = metal_static_buffer(static_out_token_id, sizeof(static_out_token_id));
+    void* out_token_id = metal_bind_buffer_no_copy(static_out_token_id, sizeof(static_out_token_id));
 
     // 6. MRU Session Tracking State
     uint32_t active_session_id = 0xFFFFFFFF;

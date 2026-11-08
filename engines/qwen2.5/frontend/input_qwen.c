@@ -44,14 +44,14 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			text_len -= 2;
 			switch(text_len) {
 			case sizeof("im_end") - 1:
-				return 0 == strncmp(text, "im_end", text_len) ? 151645 : 0;
+				return 0 == memcmp(text, "im_end", sizeof("im_end") - 1) ? 151645 : 0;
 			case sizeof("box_end") - 1:
 			#if 0
 			case sizeof("fim_pad") - 1:
 			#endif
 				switch(*text) {
-				case 'b': return 0 == strncmp(text, "box_end", text_len) ? 151649 : 0;
-				case 'f': return 0 == strncmp(text, "fim_pad", text_len) ? 151662 : 0;
+				case 'b': return 0 == memcmp(text + 1, "ox_end", sizeof("box_end") - 1 - 1) ? 151649 : 0;
+				case 'f': return 0 == memcmp(text + 1, "im_pad", sizeof("fim_pad") - 1 - 1) ? 151662 : 0;
 				}
 				return 0;
 			case sizeof("file_sep") - 1:
@@ -60,9 +60,9 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			case sizeof("quad_end") - 1:
 			#endif
 				switch(*text) {
-				case 'f': return 0 == strncmp(text, "file_sep", text_len) ? 151664 : 0;
-				case 'i': return 0 == strncmp(text, "im_start", text_len) ? 151644 : 0;
-				case 'q': return 0 == strncmp(text, "quad_end", text_len) ? 151651 : 0;
+				case 'f': return 0 == memcmp(text + 1, "ile_sep", sizeof("file_sep") - 1 - 1) ? 151664 : 0;
+				case 'i': return 0 == memcmp(text + 1, "m_start", sizeof("im_start") - 1 - 1) ? 151644 : 0;
+				case 'q': return 0 == memcmp(text + 1, "uad_end", sizeof("quad_end") - 1 - 1) ? 151651 : 0;
 				}
 				return 0;
 			case sizeof("box_start") - 1:
@@ -73,11 +73,11 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			case sizeof("video_pad") - 1:
 			#endif
 				switch(*text) {
-				case 'b': return 0 == strncmp(text, "box_start", text_len) ? 151648 : 0;
-				case 'e': return 0 == strncmp(text, "endoftext", text_len) ? 151643 : 0;
-				case 'i': return 0 == strncmp(text, "image_pad", text_len) ? 151655 : 0;
-				case 'r': return 0 == strncmp(text, "repo_name", text_len) ? 151663 : 0;
-				case 'v': return 0 == strncmp(text, "video_pad", text_len) ? 151656 : 0;
+				case 'b': return 0 == memcmp(text + 1, "ox_start", sizeof("box_start") - 1 - 1) ? 151648 : 0;
+				case 'e': return 0 == memcmp(text + 1, "ndoftext", sizeof("endoftext") - 1 - 1) ? 151643 : 0;
+				case 'i': return 0 == memcmp(text + 1, "mage_pad", sizeof("image_pad") - 1 - 1) ? 151655 : 0;
+				case 'r': return 0 == memcmp(text + 1, "epo_name", sizeof("repo_name") - 1 - 1) ? 151663 : 0;
+				case 'v': return 0 == memcmp(text + 1, "ideo_pad", sizeof("video_pad") - 1 - 1) ? 151656 : 0;
 				}
 				return 0;
 			case sizeof("fim_middle") - 1:
@@ -90,42 +90,44 @@ uint32_t control_tokenize(const char* text, int text_len) {
 			#endif
 				switch(*text) {
 				case 'f':
-					if(0 == strncmp(text, "fim_", sizeof("fim_") - 1)) {
+					if(0 == memcmp(text, "fim_", sizeof("fim_") - 1)) {
 						text += sizeof("fim_") - 1;
 						text_len -= sizeof("fim_") - 1;
 						switch(*text) {
-						case 'm': return 0 == strncmp(text, "middle", text_len) ? 151660 : 0;
-						case 'p': return 0 == strncmp(text, "prefix", text_len) ? 151659 : 0;
-						case 's': return 0 == strncmp(text, "suffix", text_len) ? 151661 : 0;
+						case 'm': return 0 == memcmp(text + 1, "iddle", sizeof("middle") - 1 - 1) ? 151660 : 0;
+						case 'p': return 0 == memcmp(text + 1, "refix", sizeof("prefix") - 1 - 1) ? 151659 : 0;
+						case 's': return 0 == memcmp(text + 1, "uffix", sizeof("suffix") - 1 - 1) ? 151661 : 0;
 						}
 					} 
 					return 0;
-				case 'q': return 0 == strncmp(text, "quad_start", text_len) ? 151650 : 0;
+				case 'q': return 0 == memcmp(text, "quad_start", sizeof("quad_start") - 1) ? 151650 : 0;
 				case 'v':
-					if(0 == strncmp(text, "vision_", text_len)) {
+					if(0 == memcmp(text, "vision_", sizeof("vision_") - 1)) {
 						text += sizeof("vision_") - 1;
 						text_len -= sizeof("vision_") - 1;
 						switch(*text) {
-						case 'e': return 0 == strncmp(text, "end", text_len) ? 151653 : 0;
-						case 'p': return 0 == strncmp(text, "pad", text_len) ? 151654 : 0;
+						case 'e': return 0 == memcmp(text + 1, "nd", sizeof("end") - 1 - 1) ? 151653 : 0;
+						case 'p': return 0 == memcmp(text + 1, "ad", sizeof("pad") - 1 - 1) ? 151654 : 0;
 						}
 					}
 					return 0;
 				}
 				return 0;
 			case sizeof("vision_start") - 1: 
-				return 0 == strncmp(text, "vision_start", text_len) ? 151652 : 0;
+				return 0 == memcmp(text, "vision_start", sizeof("vision_start") - 1) ? 151652 : 0;
 			case sizeof("object_ref_end") - 1: 
-				return 0 == strncmp(text, "object_ref_end", text_len) ? 151647 : 0;
+				return 0 == memcmp(text, "object_ref_end", sizeof("object_ref_end") - 1) ? 151647 : 0;
 			case sizeof("object_ref_start") - 1:
-				return 0 == strncmp(text, "object_ref_start", text_len) ? 151646 : 0;
+				return 0 == memcmp(text, "object_ref_start", sizeof("object_ref_start") - 1) ? 151646 : 0;
 			}
 		} else {
 			text++;
 			text_len -= 2;
-			switch(*text) {
-			case 't': return 0 == strncmp(text, "tool_call", text_len) ? 151657 : 0;
-			case '/': return 0 == strncmp(text, "/tool_call", text_len) ? 151658 : 0;
+			switch(text_len) {
+			case sizeof("tool_call") - 1:
+				return 0 == memcmp(text, "tool_call", sizeof("tool_call") - 1) ? 151657 : 0;
+			case sizeof("/tool_call") - 1:
+				return 0 == memcmp(text, "/tool_call", sizeof("/tool_call") - 1) ? 151658 : 0;
 			}
 		}
 	}
@@ -211,16 +213,9 @@ int main(int argc, char** argv) {
     char formatted_prompt[16384];
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
 			"\x02"
-				"\x1D" "<|im_start|>" "\x1A" 
-					"\x1E" "system\nYou are a helpful assistant." "\x1A" 
-				"\x1D" "<|im_end|>" "\x1A" 
-				"\x1E" "\n" "\x1A" 
-				"\x1D" "<|im_start|>" "\x1A" 
-					"\x1E" "user\n" "%s" "\x1A" 
-				"\x1D" "<|im_end|>\x1A" 
-				"\x1E" "\n" "\x1A" 
-				"\x1D" "<|im_start|>" "\x1A" 
-					"\x1E" "assistant\n" "\x1A"
+			"\x1D""<|im_start|>""\x1A" "\x1E""system\nYou are a helpful assistant.""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A" 
+			"\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A" 
+			"\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
 			"\x03",
 			prompt);
 
