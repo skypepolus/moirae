@@ -165,7 +165,7 @@ The engine is built bottom-up. Each milestone proves a critical system propertyâ
 
 
 
-* **Milestone Target**: Achieve $> 85\%$ of theoretical DRAM memory bandwidth during single-stream decode ($> 15\text{ tokens/sec}$ for 35 GB weights).
+* **Milestone Target**: Achieve $> 80\%$ of theoretical DRAM memory bandwidth during single-stream decode ($> 7.5\text{ tokens/sec}$ for 61.03 GiB weights).
 
 
 

@@ -121,8 +121,6 @@ uint32_t control_tokenize(const char* text, int text_len) {
 				return 0 == memcmp(text, "object_ref_start", sizeof("object_ref_start") - 1) ? 151646 : 0;
 			}
 		} else {
-			text++;
-			text_len -= 2;
 			switch(text_len) {
 			case sizeof("tool_call") - 1:
 				return 0 == memcmp(text, "tool_call", sizeof("tool_call") - 1) ? 151657 : 0;

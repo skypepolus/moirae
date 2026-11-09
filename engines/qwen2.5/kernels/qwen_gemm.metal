@@ -1,7 +1,74 @@
 #include <metal_stdlib>
 using namespace metal;
 
-/* TODO to utilize metal::cooperative_matrix for M5 Neural Accelerator */
+// ==============================================================================
+// High-Throughput GEMV FP16 (M = 1) with 4-Way half4 Vectorization
+// ==============================================================================
+kernel void qwen_gemv_f16(
+    device half*                 y            [[buffer(0)]], // [N]
+    device const half*           x            [[buffer(1)]], // [K]
+    device const half*           W            [[buffer(2)]], // [N, K]
+    constant uint&               K            [[buffer(3)]],
+    constant uint&               N            [[buffer(4)]],
+    device const float*          bias         [[buffer(5)]], // Optional F32 bias
+    constant uint&               has_bias     [[buffer(6)]],
+    uint                         tg_row_base  [[threadgroup_position_in_grid]],
+    uint                         tid          [[thread_position_in_threadgroup]]
+) {
+    uint simd_id = tid / 32;
+    uint lane    = tid % 32;
+
+    uint row = tg_row_base * 4 + simd_id;
+    if (row >= N) return;
+
+    // 64-bit offset calculation to prevent overflow on large matrices (e.g. lm_head)
+    device const half* row_w = W + (ulong)row * K;
+    device const half4* w_vec = (device const half4*)row_w;
+    device const half4* x_vec = (device const half4*)x;
+
+    uint k_vec_count = K / 4;
+    float lane_accum = 0.0f;
+    uint idx = lane;
+
+    // 4-way loop unroll: 16 FP16 elements loaded concurrently per thread
+    for (; idx + 3 * 32 < k_vec_count; idx += 4 * 32) {
+        half4 w0 = w_vec[idx + 0 * 32];
+        half4 x0 = x_vec[idx + 0 * 32];
+        half4 w1 = w_vec[idx + 1 * 32];
+        half4 x1 = x_vec[idx + 1 * 32];
+        half4 w2 = w_vec[idx + 2 * 32];
+        half4 x2 = x_vec[idx + 2 * 32];
+        half4 w3 = w_vec[idx + 3 * 32];
+        half4 x3 = x_vec[idx + 3 * 32];
+
+        lane_accum += dot(float4(w0), float4(x0));
+        lane_accum += dot(float4(w1), float4(x1));
+        lane_accum += dot(float4(w2), float4(x2));
+        lane_accum += dot(float4(w3), float4(x3));
+    }
+
+    // Residual vector cleanup loop
+    for (; idx < k_vec_count; idx += 32) {
+        half4 w  = w_vec[idx];
+        half4 xv = x_vec[idx];
+        lane_accum += dot(float4(w), float4(xv));
+    }
+
+    // Scalar cleanup if K is not a multiple of 4
+    for (uint k = k_vec_count * 4 + lane; k < K; k += 32) {
+        lane_accum += float(row_w[k]) * float(x[k]);
+    }
+
+    // Intra-warp SIMD reduction across 32 lanes
+    float row_accum = simd_sum(lane_accum);
+
+    if (lane == 0) {
+        if (has_bias) {
+            row_accum += bias[row];
+        }
+        y[row] = half(row_accum);
+    }
+}
 
 struct block_q8_0 {
     half   d;       // Delta quantization scale (FP16)

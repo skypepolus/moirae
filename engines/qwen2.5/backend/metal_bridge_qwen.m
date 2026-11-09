@@ -19,7 +19,11 @@ static id<MTLComputePipelineState> pso_rmsnorm = nil;
 static id<MTLComputePipelineState> pso_rope = nil;
 static id<MTLComputePipelineState> pso_kv_append = nil;
 static id<MTLComputePipelineState> pso_gqa_decode = nil;
+
+// Declare pipeline state
 static id<MTLComputePipelineState> pso_gemv_q8 = nil;
+static id<MTLComputePipelineState> pso_gemv_f16 = nil;
+
 static id<MTLComputePipelineState> pso_swiglu = nil;
 static id<MTLComputePipelineState> pso_residual_add = nil;
 static id<MTLComputePipelineState> pso_argmax = nil;
@@ -80,7 +84,16 @@ int metal_build_pipelines(const char* metallib_path) {
     pso_rope         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rope"] error:&error];
     pso_kv_append    = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_kv_cache_append"] error:&error];
     pso_gqa_decode   = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_linear_gqa_decode"] error:&error];
-    pso_gemv_q8      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_q8_0"] error:&error];
+
+	// Inside metal_build_pipelines():
+	pso_gemv_q8  = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_q8_0"] error:&error];
+	pso_gemv_f16 = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_f16"] error:&error];
+
+	if (!pso_gemv_q8 || !pso_gemv_f16) {
+		NSLog(@"[Metal Bridge] Failed to create GEMV pipelines: %@", error.localizedDescription);
+		return -1;
+	}
+
     pso_swiglu       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_swiglu"] error:&error];
     pso_residual_add = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_residual_add"] error:&error];
     pso_argmax       = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_argmax"] error:&error];
@@ -219,6 +232,7 @@ void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
+// Update dispatch routine:
 void metal_dispatch_gemv_offset(
     void* y, 
     void* x, 
@@ -227,10 +241,12 @@ void metal_dispatch_gemv_offset(
     uint32_t K, 
     uint32_t N,
     uint64_t bias_offset,
-    uint32_t has_bias
+    uint32_t has_bias,
+    uint32_t ggml_type
 ) {
     ensure_encoder();
-    [active_encoder setComputePipelineState:pso_gemv_q8];
+    id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_gemv_q8 : pso_gemv_f16;
+    [active_encoder setComputePipelineState:pso];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:1];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
@@ -240,7 +256,7 @@ void metal_dispatch_gemv_offset(
     if (has_bias) {
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:bias_offset atIndex:5];
     } else {
-        [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:5]; // dummy buffer
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:5];
     }
     [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:6];
 
