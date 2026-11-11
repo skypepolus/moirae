@@ -51,6 +51,82 @@ void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
 void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
 void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
 
+// Batched Kernel Dispatches for Prompt Pre-fill (M > 1)
+void metal_dispatch_embed_batched(
+    void* dst_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    void* prompt_ids_buf, 
+    uint32_t prompt_tokens, 
+    uint32_t dim, 
+    uint32_t ggml_type
+);
+
+void metal_dispatch_rmsnorm_batched(
+    void* out_buf, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim, 
+    uint32_t M
+);
+
+void metal_dispatch_fused_residual_rmsnorm_batched(
+    void* residual, 
+    void* out_norm, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim, 
+    uint32_t M
+);
+
+void metal_dispatch_rope_batched(
+    void* q_buf, 
+    void* k_buf, 
+    uint32_t pos, 
+    uint32_t H_q, 
+    uint32_t H_kv, 
+    float theta_base, 
+    uint32_t M
+);
+
+void metal_dispatch_kv_append_batched(
+    void* kv_pool, 
+    void* k_buf, 
+    void* v_buf, 
+    uint32_t layer_idx, 
+    uint32_t seq_pos, 
+    uint32_t max_seq_len, 
+    uint32_t H_kv, 
+    uint32_t M
+);
+
+void metal_dispatch_causal_gqa_batched(
+    void* attn_out, 
+    void* q_heads, 
+    void* kv_pool, 
+    uint32_t layer_idx, 
+    uint32_t seq_len, 
+    uint32_t max_seq_len, 
+    uint32_t M
+);
+
+void metal_dispatch_gemm_batched(
+    void* C,
+    void* A,
+    void* weights_metal_buf,
+    uint64_t w_offset,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint64_t bias_offset,
+    uint32_t has_bias,
+    uint32_t ggml_type
+);
+
 #ifdef __cplusplus
 }
 #endif

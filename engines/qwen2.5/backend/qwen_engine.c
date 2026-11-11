@@ -24,7 +24,10 @@ int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 
+#define MAX_PREFILL_TOKENS 2048
+
 typedef struct {
+    // Single-token decode buffers
     void* hidden_state;
     void* norm_out;
     void* q_buf;
@@ -36,10 +39,92 @@ typedef struct {
     void* up_buf;
     void* mlp_inter;
     void* down_buf;
+
+    // Batched pre-fill buffers (M <= MAX_PREFILL_TOKENS)
+    void* prompt_ids_buf;
+    void* batched_hidden;
+    void* batched_norm;
+    void* batched_q;
+    void* batched_k;
+    void* batched_v;
+    void* batched_attn_out;
+    void* batched_proj_out;
+    void* batched_gate;
+    void* batched_up;
+    void* batched_mlp_inter;
+    void* batched_down;
+
     void* mtl_weights_buffer;
     void* kv_metal_buffer;
     const QwenModelWeights* model_weights;
 } QwenForwardState;
+
+static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M, uint32_t start_seq_len) {
+    // 0. Pre-Attention RMSNorm across all M prompt tokens
+    metal_dispatch_rmsnorm_batched(s->batched_norm, s->batched_hidden, s->mtl_weights_buffer,
+                                   s->model_weights->layers[0].attn_norm.offset, 1e-6f, 5120, M);
+    metal_barrier();
+
+    for (uint32_t l = 0; l < 64; l++) {
+        const QwenLayerWeights* lw = &s->model_weights->layers[l];
+
+        // 1. Q, K, V Projections: weights are read once for all M tokens
+        metal_dispatch_gemm_batched(s->batched_q, s->batched_norm, s->mtl_weights_buffer,
+                                    lw->wq.offset, M, 5120, 5120,
+                                    lw->bq.offset, lw->bq.size_bytes > 0, lw->wq.ggml_type);
+        metal_dispatch_gemm_batched(s->batched_k, s->batched_norm, s->mtl_weights_buffer,
+                                    lw->wk.offset, M, 1024, 5120,
+                                    lw->bk.offset, lw->bk.size_bytes > 0, lw->wk.ggml_type);
+        metal_dispatch_gemm_batched(s->batched_v, s->batched_norm, s->mtl_weights_buffer,
+                                    lw->wv.offset, M, 1024, 5120,
+                                    lw->bv.offset, lw->bv.size_bytes > 0, lw->wv.ggml_type);
+        metal_barrier();
+
+        // 2. Rotary Position Embeddings & KV Cache Appending for all M positions
+        metal_dispatch_rope_batched(s->batched_q, s->batched_k, start_seq_len, 40, 8, 1000000.0f, M);
+        metal_dispatch_kv_append_batched(s->kv_metal_buffer, s->batched_k, s->batched_v,
+                                         l, start_seq_len, 32768, 8, M);
+        metal_barrier();
+
+        // 3. Batched Causal Attention over KV cache
+        metal_dispatch_causal_gqa_batched(s->batched_attn_out, s->batched_q, s->kv_metal_buffer,
+                                          l, start_seq_len, 32768, M);
+        metal_barrier();
+
+        // 4. Output Projection: M x 5120 -> M x 5120
+        metal_dispatch_gemm_batched(s->batched_proj_out, s->batched_attn_out, s->mtl_weights_buffer,
+                                    lw->wo.offset, M, 5120, 5120, 0, 0, lw->wo.ggml_type);
+        metal_barrier();
+
+        // 5. Fused Residual Addition + MLP RMSNorm on M tokens
+        metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_proj_out,
+                                                      s->mtl_weights_buffer, lw->mlp_norm.offset, 1e-6f, 5120, M);
+        metal_barrier();
+
+        // 6. MLP Gate & Up Projections: M x 5120 -> M x 27648
+        metal_dispatch_gemm_batched(s->batched_gate, s->batched_norm, s->mtl_weights_buffer,
+                                    lw->w_gate.offset, M, 27648, 5120, 0, 0, lw->w_gate.ggml_type);
+        metal_dispatch_gemm_batched(s->batched_up, s->batched_norm, s->mtl_weights_buffer,
+                                    lw->w_up.offset, M, 27648, 5120, 0, 0, lw->w_up.ggml_type);
+        metal_barrier();
+
+        // 7. SwiGLU activation (elementwise across M * 27648 elements)
+        metal_dispatch_swiglu(s->batched_mlp_inter, s->batched_gate, s->batched_up, M * 27648);
+        metal_barrier();
+
+        // 8. MLP Down Projection: M x 27648 -> M x 5120
+        metal_dispatch_gemm_batched(s->batched_down, s->batched_mlp_inter, s->mtl_weights_buffer,
+                                    lw->w_down.offset, M, 5120, 27648, 0, 0, lw->w_down.ggml_type);
+        metal_barrier();
+
+        // 9. Fused Residual Addition + Next Layer RMSNorm
+        uint64_t next_norm_offset = (l + 1 < 64) ? s->model_weights->layers[l + 1].attn_norm.offset
+                                                 : s->model_weights->output_norm.offset;
+        metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_down,
+                                                      s->mtl_weights_buffer, next_norm_offset, 1e-6f, 5120, M);
+        metal_barrier();
+    }
+}
 
 static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len) {
     metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer,
@@ -215,6 +300,32 @@ int main(void) {
 	alignas(16384) static uint32_t static_out_token_id[1];
     void* out_token_id = metal_bind_buffer_no_copy(static_out_token_id, sizeof(static_out_token_id));
 
+	alignas(16384) static uint32_t static_prompt_ids[MAX_PREFILL_TOKENS];
+	alignas(16384) static uint16_t static_batched_hidden[MAX_PREFILL_TOKENS * 5120];
+	alignas(16384) static uint16_t static_batched_norm[MAX_PREFILL_TOKENS * 5120];
+	alignas(16384) static uint16_t static_batched_q[MAX_PREFILL_TOKENS * 5120];
+	alignas(16384) static uint16_t static_batched_k[MAX_PREFILL_TOKENS * 1024];
+	alignas(16384) static uint16_t static_batched_v[MAX_PREFILL_TOKENS * 1024];
+	alignas(16384) static uint16_t static_batched_attn[MAX_PREFILL_TOKENS * 5120];
+	alignas(16384) static uint16_t static_batched_proj[MAX_PREFILL_TOKENS * 5120];
+	alignas(16384) static uint16_t static_batched_gate[MAX_PREFILL_TOKENS * 27648];
+	alignas(16384) static uint16_t static_batched_up[MAX_PREFILL_TOKENS * 27648];
+	alignas(16384) static uint16_t static_batched_mlp[MAX_PREFILL_TOKENS * 27648];
+	alignas(16384) static uint16_t static_batched_down[MAX_PREFILL_TOKENS * 5120];
+
+	fstate.prompt_ids_buf   = metal_bind_buffer_no_copy(static_prompt_ids, sizeof(static_prompt_ids));
+	fstate.batched_hidden   = metal_bind_buffer_no_copy(static_batched_hidden, sizeof(static_batched_hidden));
+	fstate.batched_norm     = metal_bind_buffer_no_copy(static_batched_norm, sizeof(static_batched_norm));
+	fstate.batched_q        = metal_bind_buffer_no_copy(static_batched_q, sizeof(static_batched_q));
+	fstate.batched_k        = metal_bind_buffer_no_copy(static_batched_k, sizeof(static_batched_k));
+	fstate.batched_v        = metal_bind_buffer_no_copy(static_batched_v, sizeof(static_batched_v));
+	fstate.batched_attn_out = metal_bind_buffer_no_copy(static_batched_attn, sizeof(static_batched_attn));
+	fstate.batched_proj_out = metal_bind_buffer_no_copy(static_batched_proj, sizeof(static_batched_proj));
+	fstate.batched_gate     = metal_bind_buffer_no_copy(static_batched_gate, sizeof(static_batched_gate));
+	fstate.batched_up       = metal_bind_buffer_no_copy(static_batched_up, sizeof(static_batched_up));
+	fstate.batched_mlp_inter= metal_bind_buffer_no_copy(static_batched_mlp, sizeof(static_batched_mlp));
+	fstate.batched_down     = metal_bind_buffer_no_copy(static_batched_down, sizeof(static_batched_down));
+
     // 6. MRU Session Tracking State
     uint32_t active_session_id = 0xFFFFFFFF;
     uint32_t current_seq_len = 0;
@@ -254,33 +365,53 @@ int main(void) {
                        active_session_id, current_seq_len);
             }
 
-            // =====================================================================
-            // PRE-FILL PHASE
+			// =====================================================================
+            // PRE-FILL PHASE (Batched M = prompt_tokens)
             // =====================================================================
             uint32_t next_token = 0;
 
-            for (uint32_t i = 0; i < prompt_tokens; i++) {
-                uint32_t prompt_token_id = input_ring[frame.shm_offset + i].token_id;
-
-				// Write prompt token to out_token_id in unified memory
+            if (prompt_tokens == 1) {
+                // Fast-path: single prompt token uses standard M = 1 GEMV
+                uint32_t prompt_token_id = input_ring[frame.shm_offset].token_id;
                 *(uint32_t*)metal_buffer_contents(out_token_id) = prompt_token_id;
 
-				// GPU Embedding Lookup & Dequantization directly from out_token_id
-				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
-									model_weights.token_embd.offset, out_token_id, 5120,
-									model_weights.token_embd.ggml_type);
-				metal_barrier();
+                metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
+                                    model_weights.token_embd.offset, out_token_id, 5120,
+                                    model_weights.token_embd.ggml_type);
+                metal_barrier();
 
-				forward_transformer_layers(&fstate, current_seq_len);
-
-                // If this is the last prompt token, compute logits and sample token 0
-				if (i == prompt_tokens - 1) {
-                    // Sample first output token from the last prompt position
-                    next_token = sample_next_token(&fstate, logits, out_token_id);
-                } else {
-                    metal_commit_and_wait();
-                }
+                forward_transformer_layers(&fstate, current_seq_len);
+                next_token = sample_next_token(&fstate, logits, out_token_id);
                 current_seq_len++;
+            } else {
+                // 1. Copy batch token IDs to shared GPU staging memory
+                uint32_t* prompt_ids_ptr = (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
+                for (uint32_t i = 0; i < prompt_tokens; i++) {
+                    prompt_ids_ptr[i] = input_ring[frame.shm_offset + i].token_id;
+                }
+
+                // 2. Parallel Embedding Lookup: M tokens x 5120 hidden dimension
+                metal_dispatch_embed_batched(fstate.batched_hidden, fstate.mtl_weights_buffer,
+                                            model_weights.token_embd.offset, fstate.prompt_ids_buf,
+                                            prompt_tokens, 5120, model_weights.token_embd.ggml_type);
+                metal_barrier();
+
+                // 3. Batched 64-layer Transformer Forward Pass (loads weights only ONCE)
+                forward_transformer_layers_batched(&fstate, prompt_tokens, current_seq_len);
+
+                // 4. Sample token 0 from the final prompt position (row M - 1)
+                // Offset pointer to the last token's normalized activation
+                void* final_norm_out = (uint8_t*)metal_buffer_contents(fstate.batched_norm) 
+                                       + (prompt_tokens - 1) * 5120 * sizeof(uint16_t);
+
+                metal_dispatch_gemv_offset(logits, final_norm_out, fstate.mtl_weights_buffer,
+                                           model_weights.lm_head.offset, 5120, 152064, 
+                                           0, 0, model_weights.lm_head.ggml_type);
+                metal_dispatch_argmax(out_token_id, logits, 152064);
+                metal_commit_and_wait();
+
+                next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
+                current_seq_len += prompt_tokens;
             }
 
             // =====================================================================
