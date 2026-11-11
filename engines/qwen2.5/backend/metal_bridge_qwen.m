@@ -302,9 +302,9 @@ void metal_dispatch_gemm_batched(
     }
     [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
 
-    // 512 threads = 16 SIMDgroups computing a 32x32 output block
+    // 512 threads = 16 SIMDgroups computing a 32x64 output block
     MTLSize tg = MTLSizeMake(512, 1, 1);
-    MTLSize tg_count = MTLSizeMake((N + 31) / 32, (M + 31) / 32, 1);
+    MTLSize tg_count = MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1);
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
