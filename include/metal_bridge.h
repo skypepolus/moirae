@@ -38,6 +38,7 @@ void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N);
 void metal_dispatch_gemv_offset(
     void* y, 
     void* x, 
+    uint64_t x_offset,
     void* weights_metal_buf, 
     uint64_t w_offset, 
     uint32_t K, 

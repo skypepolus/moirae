@@ -63,6 +63,22 @@ int metal_init(void) {
     return 0;
 }
 
+static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *kernelName) {
+    id<MTLFunction> fn = [lib newFunctionWithName:kernelName];
+    if (!fn) {
+        NSLog(@"[Metal Bridge Error] Missing kernel function '%@' in metallib.", kernelName);
+        NSLog(@"[Metal Bridge Info] Available functions: %@", [lib functionNames]);
+        exit(1);
+    }
+    NSError *pError = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&pError];
+    if (!pso) {
+        NSLog(@"[Metal Bridge Error] Failed to create pipeline for '%@': %@", kernelName, pError.localizedDescription);
+        exit(1);
+    }
+    return pso;
+}
+
 int metal_build_pipelines(const char* metallib_path) {
     if (!device) return -1;
 
@@ -75,40 +91,31 @@ int metal_build_pipelines(const char* metallib_path) {
     }
 
     // Single-token pipelines
-    pso_embed_q8          = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_q8_0"] error:&error];
-    pso_embed_f16         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_f16"] error:&error];
-    pso_rmsnorm           = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rmsnorm"] error:&error];
-    pso_rope              = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rope"] error:&error];
-    pso_kv_append         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_kv_cache_append"] error:&error];
-    pso_gqa_decode        = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_linear_gqa_decode"] error:&error];
-    pso_gemv_q8           = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_q8_0"] error:&error];
-    pso_gemv_f16          = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemv_f16"] error:&error];
-    pso_swiglu            = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_swiglu"] error:&error];
-    pso_residual_add      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_residual_add"] error:&error];
-    pso_argmax            = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_argmax"] error:&error];
-    pso_bias_add_f32      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f32"] error:&error];
-    pso_bias_add_f16      = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_bias_add_f16"] error:&error];
-    pso_fused_res_rmsnorm = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_fused_residual_rmsnorm"] error:&error];
+    pso_embed_q8          = load_pipeline(device, lib, @"qwen_embed_q8_0");
+    pso_embed_f16         = load_pipeline(device, lib, @"qwen_embed_f16");
+    pso_rmsnorm           = load_pipeline(device, lib, @"qwen_rmsnorm");
+    pso_rope              = load_pipeline(device, lib, @"qwen_rope");
+    pso_kv_append         = load_pipeline(device, lib, @"qwen_kv_cache_append");
+    pso_gqa_decode        = load_pipeline(device, lib, @"qwen_linear_gqa_decode");
+    pso_gemv_q8           = load_pipeline(device, lib, @"qwen_gemv_q8_0");
+    pso_gemv_f16          = load_pipeline(device, lib, @"qwen_gemv_f16");
+    pso_swiglu            = load_pipeline(device, lib, @"qwen_swiglu");
+    pso_residual_add      = load_pipeline(device, lib, @"qwen_residual_add");
+    pso_argmax            = load_pipeline(device, lib, @"qwen_argmax");
+    pso_bias_add_f32      = load_pipeline(device, lib, @"qwen_bias_add_f32");
+    pso_bias_add_f16      = load_pipeline(device, lib, @"qwen_bias_add_f16");
+    pso_fused_res_rmsnorm = load_pipeline(device, lib, @"qwen_fused_residual_rmsnorm");
 
     // Batched pre-fill pipelines
-    pso_embed_batched_q8          = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_q8_0_batched"] error:&error];
-    pso_embed_batched_f16         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_embed_f16_batched"] error:&error];
-    pso_gemm_f16_batched          = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemm_f16_batched"] error:&error];
-    pso_gemm_q8_batched           = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_gemm_q8_0_batched"] error:&error];
-    pso_rmsnorm_batched           = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rmsnorm_batched"] error:&error];
-    pso_rope_batched              = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_rope_batched"] error:&error];
-    pso_kv_append_batched         = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_kv_cache_append_batched"] error:&error];
-    pso_causal_gqa_batched        = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_causal_gqa_batched"] error:&error];
-    pso_fused_res_rmsnorm_batched = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qwen_fused_residual_rmsnorm_batched"] error:&error];
-
-    if (!pso_rmsnorm || !pso_rope || !pso_kv_append || !pso_gqa_decode || 
-        !pso_gemv_q8 || !pso_gemv_f16 || !pso_swiglu || !pso_residual_add || !pso_argmax ||
-        !pso_gemm_f16_batched || !pso_gemm_q8_batched || !pso_rmsnorm_batched ||
-        !pso_rope_batched || !pso_kv_append_batched || !pso_causal_gqa_batched ||
-        !pso_fused_res_rmsnorm_batched) {
-        NSLog(@"[Metal Bridge] Pipeline compilation failed: %@", error.localizedDescription);
-        return -1;
-    }
+    pso_embed_batched_q8          = load_pipeline(device, lib, @"qwen_embed_q8_0_batched");
+    pso_embed_batched_f16         = load_pipeline(device, lib, @"qwen_embed_f16_batched");
+    pso_gemm_f16_batched          = load_pipeline(device, lib, @"qwen_gemm_f16_batched");
+    pso_gemm_q8_batched           = load_pipeline(device, lib, @"qwen_gemm_q8_0_batched");
+    pso_rmsnorm_batched           = load_pipeline(device, lib, @"qwen_rmsnorm_batched");
+    pso_rope_batched              = load_pipeline(device, lib, @"qwen_rope_batched");
+    pso_kv_append_batched         = load_pipeline(device, lib, @"qwen_kv_cache_append_batched");
+    pso_causal_gqa_batched        = load_pipeline(device, lib, @"qwen_causal_gqa_batched");
+    pso_fused_res_rmsnorm_batched = load_pipeline(device, lib, @"qwen_fused_residual_rmsnorm_batched");
 
     return 0;
 }
@@ -420,10 +427,10 @@ void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
-// Update dispatch routine:
 void metal_dispatch_gemv_offset(
     void* y, 
     void* x, 
+    uint64_t x_offset,
     void* weights_metal_buf, 
     uint64_t w_offset, 
     uint32_t K, 
@@ -436,7 +443,7 @@ void metal_dispatch_gemv_offset(
     id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_gemv_q8 : pso_gemv_f16;
     [active_encoder setComputePipelineState:pso];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:x_offset atIndex:1];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
     [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];

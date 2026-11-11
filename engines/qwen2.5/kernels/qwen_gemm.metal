@@ -386,3 +386,30 @@ kernel void qwen_gemm_q8_0_batched(
         }
     }
 }
+
+// ==============================================================================
+// Batched Q8_0 Embedding Lookup for Prompt Pre-fill
+// ==============================================================================
+
+kernel void qwen_embed_q8_0_batched(
+    device half*                 dst          [[buffer(0)]], // [M, dim]
+    device const block_q8_0*     weights      [[buffer(1)]], // [vocab_size, dim / 32]
+    device const uint*           token_ids    [[buffer(2)]], // [M]
+    constant uint&               dim          [[buffer(3)]],
+    constant uint&               M            [[buffer(4)]],
+    uint2                        gid          [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    if (t >= M || d >= dim) return;
+
+    uint token_id = token_ids[t];
+    uint blocks_per_row = dim / 32;
+    device const block_q8_0* row = weights + (ulong)token_id * blocks_per_row;
+
+    uint b    = d >> 5;  // Block index (d / 32)
+    uint lane = d & 31;  // Lane index in block (d % 32)
+
+    device const block_q8_0& blk = row[b];
+    dst[(ulong)t * dim + d] = blk.d * half(blk.qs[lane]);
+}

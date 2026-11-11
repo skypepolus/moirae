@@ -135,11 +135,11 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         const QwenLayerWeights* lw = &s->model_weights->layers[l];
 
         // 1. Q, K, V projections passing lw->*.ggml_type
-        metal_dispatch_gemv_offset(s->q_buf, s->norm_out, s->mtl_weights_buffer, lw->wq.offset, 5120, 5120,
+        metal_dispatch_gemv_offset(s->q_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->wq.offset, 5120, 5120,
                                    lw->bq.offset, lw->bq.size_bytes > 0 ? 1 : 0, lw->wq.ggml_type);
-        metal_dispatch_gemv_offset(s->k_buf, s->norm_out, s->mtl_weights_buffer, lw->wk.offset, 5120, 1024,
+        metal_dispatch_gemv_offset(s->k_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->wk.offset, 5120, 1024,
                                    lw->bk.offset, lw->bk.size_bytes > 0 ? 1 : 0, lw->wk.ggml_type);
-        metal_dispatch_gemv_offset(s->v_buf, s->norm_out, s->mtl_weights_buffer, lw->wv.offset, 5120, 1024,
+        metal_dispatch_gemv_offset(s->v_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->wv.offset, 5120, 1024,
                                    lw->bv.offset, lw->bv.size_bytes > 0 ? 1 : 0, lw->wv.ggml_type);
         metal_barrier();
 
@@ -151,7 +151,7 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, 32768);
         metal_barrier();
 
-        metal_dispatch_gemv_offset(s->proj_out, s->attn_out, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 
+        metal_dispatch_gemv_offset(s->proj_out, s->attn_out, 0, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 
                                    0, 0, lw->wo.ggml_type);
         metal_barrier();
 
@@ -161,16 +161,16 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         metal_barrier();
 
         // 4. MLP Gate and Up projections
-        metal_dispatch_gemv_offset(s->gate_buf, s->norm_out, s->mtl_weights_buffer, lw->w_gate.offset, 5120, 27648, 
+        metal_dispatch_gemv_offset(s->gate_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->w_gate.offset, 5120, 27648, 
                                    0, 0, lw->w_gate.ggml_type);
-        metal_dispatch_gemv_offset(s->up_buf,   s->norm_out, s->mtl_weights_buffer, lw->w_up.offset,   5120, 27648, 
+        metal_dispatch_gemv_offset(s->up_buf,   s->norm_out, 0, s->mtl_weights_buffer, lw->w_up.offset,   5120, 27648, 
                                    0, 0, lw->w_up.ggml_type);
         metal_barrier();
 
         metal_dispatch_swiglu(s->mlp_inter, s->gate_buf, s->up_buf, 27648);
         metal_barrier();
 
-        metal_dispatch_gemv_offset(s->down_buf, s->mlp_inter, s->mtl_weights_buffer, lw->w_down.offset, 27648, 5120, 
+        metal_dispatch_gemv_offset(s->down_buf, s->mlp_inter, 0, s->mtl_weights_buffer, lw->w_down.offset, 27648, 5120, 
                                    0, 0, lw->w_down.ggml_type);
         metal_barrier();
 
@@ -184,7 +184,7 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
 }
 
 static uint32_t sample_next_token(QwenForwardState* s, void* logits, void* out_token_id) {
-    metal_dispatch_gemv_offset(logits, s->norm_out, s->mtl_weights_buffer,
+    metal_dispatch_gemv_offset(logits, s->norm_out, 0, s->mtl_weights_buffer,
                                s->model_weights->lm_head.offset, 5120, 152064, 
                                0, 0, s->model_weights->lm_head.ggml_type);
     metal_dispatch_argmax(out_token_id, logits, 152064);
@@ -272,59 +272,34 @@ int main(void) {
     }
     printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
 
-    // 5. Allocate Dynamic Activation Buffers in Metal Device Memory
-	alignas(16384) static uint16_t static_hidden_state[5120];
-    fstate.hidden_state = metal_bind_buffer_no_copy(static_hidden_state, sizeof(static_hidden_state));
-	alignas(16384) static uint16_t static_norm_out[5120];
-    fstate.norm_out = metal_bind_buffer_no_copy(static_norm_out, sizeof(static_norm_out));
-	alignas(16384) static uint16_t static_q_buf[5120];
-    fstate.q_buf = metal_bind_buffer_no_copy(static_q_buf, sizeof(static_q_buf)); // 40 * 128
-	alignas(16384) static uint16_t static_k_buf[1024];
-    fstate.k_buf = metal_bind_buffer_no_copy(static_k_buf, sizeof(static_k_buf)); // 8 * 128
-	alignas(16384) static uint16_t static_v_buf[1024];
-    fstate.v_buf = metal_bind_buffer_no_copy(static_v_buf, sizeof(static_v_buf)); // 8 * 128
-	alignas(16384) static uint16_t static_attn_out[5120];
-    fstate.attn_out = metal_bind_buffer_no_copy(static_attn_out, sizeof(static_attn_out));
-	alignas(16384) static uint16_t static_proj_out[5120];
-    fstate.proj_out = metal_bind_buffer_no_copy(static_proj_out, sizeof(static_proj_out));
-	alignas(16384) static uint16_t static_gate_buf[27648];
-    fstate.gate_buf = metal_bind_buffer_no_copy(static_gate_buf, sizeof(static_gate_buf));
-	alignas(16384) static uint16_t static_up_buf[27648];
-    fstate.up_buf = metal_bind_buffer_no_copy(static_up_buf, sizeof(static_up_buf));
-	alignas(16384) static uint16_t static_mlp_inter[27648];
-    fstate.mlp_inter = metal_bind_buffer_no_copy(static_mlp_inter, sizeof(static_mlp_inter));
-	alignas(16384) static uint16_t static_down_buf[5120];
-    fstate.down_buf = metal_bind_buffer_no_copy(static_down_buf, sizeof(static_down_buf));
-	alignas(16384) static uint16_t static_logits[152064];
-    void* logits = metal_bind_buffer_no_copy(static_logits, sizeof(static_logits));
-	alignas(16384) static uint32_t static_out_token_id[1];
-    void* out_token_id = metal_bind_buffer_no_copy(static_out_token_id, sizeof(static_out_token_id));
+	// 5. Allocate Dynamic Activation Buffers in Metal Device Memory
+	fstate.hidden_state     = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	fstate.norm_out         = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	fstate.q_buf            = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	fstate.k_buf            = metal_allocate_buffer(1024 * sizeof(uint16_t));
+	fstate.v_buf            = metal_allocate_buffer(1024 * sizeof(uint16_t));
+	fstate.attn_out         = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	fstate.proj_out         = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	fstate.gate_buf         = metal_allocate_buffer(27648 * sizeof(uint16_t));
+	fstate.up_buf           = metal_allocate_buffer(27648 * sizeof(uint16_t));
+	fstate.mlp_inter        = metal_allocate_buffer(27648 * sizeof(uint16_t));
+	fstate.down_buf         = metal_allocate_buffer(5120 * sizeof(uint16_t));
+	void* logits            = metal_allocate_buffer(152064 * sizeof(uint16_t));
+	void* out_token_id      = metal_allocate_buffer(sizeof(uint32_t));
 
-	alignas(16384) static uint32_t static_prompt_ids[MAX_PREFILL_TOKENS];
-	alignas(16384) static uint16_t static_batched_hidden[MAX_PREFILL_TOKENS * 5120];
-	alignas(16384) static uint16_t static_batched_norm[MAX_PREFILL_TOKENS * 5120];
-	alignas(16384) static uint16_t static_batched_q[MAX_PREFILL_TOKENS * 5120];
-	alignas(16384) static uint16_t static_batched_k[MAX_PREFILL_TOKENS * 1024];
-	alignas(16384) static uint16_t static_batched_v[MAX_PREFILL_TOKENS * 1024];
-	alignas(16384) static uint16_t static_batched_attn[MAX_PREFILL_TOKENS * 5120];
-	alignas(16384) static uint16_t static_batched_proj[MAX_PREFILL_TOKENS * 5120];
-	alignas(16384) static uint16_t static_batched_gate[MAX_PREFILL_TOKENS * 27648];
-	alignas(16384) static uint16_t static_batched_up[MAX_PREFILL_TOKENS * 27648];
-	alignas(16384) static uint16_t static_batched_mlp[MAX_PREFILL_TOKENS * 27648];
-	alignas(16384) static uint16_t static_batched_down[MAX_PREFILL_TOKENS * 5120];
-
-	fstate.prompt_ids_buf   = metal_bind_buffer_no_copy(static_prompt_ids, sizeof(static_prompt_ids));
-	fstate.batched_hidden   = metal_bind_buffer_no_copy(static_batched_hidden, sizeof(static_batched_hidden));
-	fstate.batched_norm     = metal_bind_buffer_no_copy(static_batched_norm, sizeof(static_batched_norm));
-	fstate.batched_q        = metal_bind_buffer_no_copy(static_batched_q, sizeof(static_batched_q));
-	fstate.batched_k        = metal_bind_buffer_no_copy(static_batched_k, sizeof(static_batched_k));
-	fstate.batched_v        = metal_bind_buffer_no_copy(static_batched_v, sizeof(static_batched_v));
-	fstate.batched_attn_out = metal_bind_buffer_no_copy(static_batched_attn, sizeof(static_batched_attn));
-	fstate.batched_proj_out = metal_bind_buffer_no_copy(static_batched_proj, sizeof(static_batched_proj));
-	fstate.batched_gate     = metal_bind_buffer_no_copy(static_batched_gate, sizeof(static_batched_gate));
-	fstate.batched_up       = metal_bind_buffer_no_copy(static_batched_up, sizeof(static_batched_up));
-	fstate.batched_mlp_inter= metal_bind_buffer_no_copy(static_batched_mlp, sizeof(static_batched_mlp));
-	fstate.batched_down     = metal_bind_buffer_no_copy(static_batched_down, sizeof(static_batched_down));
+	// Batched pre-fill buffers
+	fstate.prompt_ids_buf   = metal_allocate_buffer(MAX_PREFILL_TOKENS * sizeof(uint32_t));
+	fstate.batched_hidden   = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
+	fstate.batched_norm     = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
+	fstate.batched_q        = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
+	fstate.batched_k        = metal_allocate_buffer(MAX_PREFILL_TOKENS * 1024 * sizeof(uint16_t));
+	fstate.batched_v        = metal_allocate_buffer(MAX_PREFILL_TOKENS * 1024 * sizeof(uint16_t));
+	fstate.batched_attn_out = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
+	fstate.batched_proj_out = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
+	fstate.batched_gate     = metal_allocate_buffer(MAX_PREFILL_TOKENS * 27648 * sizeof(uint16_t));
+	fstate.batched_up       = metal_allocate_buffer(MAX_PREFILL_TOKENS * 27648 * sizeof(uint16_t));
+	fstate.batched_mlp_inter= metal_allocate_buffer(MAX_PREFILL_TOKENS * 27648 * sizeof(uint16_t));
+	fstate.batched_down     = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
 
     // 6. MRU Session Tracking State
     uint32_t active_session_id = 0xFFFFFFFF;
@@ -399,14 +374,19 @@ int main(void) {
                 // 3. Batched 64-layer Transformer Forward Pass (loads weights only ONCE)
                 forward_transformer_layers_batched(&fstate, prompt_tokens, current_seq_len);
 
-                // 4. Sample token 0 from the final prompt position (row M - 1)
-                // Offset pointer to the last token's normalized activation
-                void* final_norm_out = (uint8_t*)metal_buffer_contents(fstate.batched_norm) 
-                                       + (prompt_tokens - 1) * 5120 * sizeof(uint16_t);
+				// Sample token 0 from the final prompt position (row M - 1)
+				uint64_t final_norm_byte_offset = (uint64_t)(prompt_tokens - 1) * 5120 * sizeof(uint16_t);
 
-                metal_dispatch_gemv_offset(logits, final_norm_out, fstate.mtl_weights_buffer,
-                                           model_weights.lm_head.offset, 5120, 152064, 
-                                           0, 0, model_weights.lm_head.ggml_type);
+				metal_dispatch_gemv_offset(logits, 
+										   fstate.batched_norm, 
+										   final_norm_byte_offset,
+										   fstate.mtl_weights_buffer,
+										   model_weights.lm_head.offset, 
+										   5120, 
+										   152064, 
+										   0, 0, 
+										   model_weights.lm_head.ggml_type);
+
                 metal_dispatch_argmax(out_token_id, logits, 152064);
                 metal_commit_and_wait();
 
