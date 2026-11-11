@@ -344,6 +344,7 @@ int main(void) {
             // PRE-FILL PHASE (Batched M = prompt_tokens)
             // =====================================================================
             uint32_t next_token = 0;
+			double prefill_start = get_time_sec();
 
             if (prompt_tokens == 1) {
                 // Fast-path: single prompt token uses standard M = 1 GEMV
@@ -393,6 +394,14 @@ int main(void) {
                 next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
                 current_seq_len += prompt_tokens;
             }
+
+			double prefill_end = get_time_sec();
+            double prefill_elapsed = prefill_end - prefill_start;
+            double prefill_tok_per_sec = (prefill_elapsed > 0) ? (prompt_tokens / prefill_elapsed) : 0.0;
+            double ttft_ms = prefill_elapsed * 1000.0;
+
+            printf("[Backend] Pre-fill complete: %u tokens in %.3f s (%.2f tok/s | TTFT: %.2f ms)\n",
+                   prompt_tokens, prefill_elapsed, prefill_tok_per_sec, ttft_ms);
 
             // =====================================================================
             // AUTOREGRESSIVE DECODE PHASE (M = 1)

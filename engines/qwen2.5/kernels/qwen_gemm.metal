@@ -252,66 +252,8 @@ kernel void qwen_embed_f16_batched(
 }
 
 // ==============================================================================
-// Batched FP16 GEMM for Prompt Pre-fill (M > 1, N % 8 == 0)
-// Computes: C [M, N] = A [M, K] * W [N, K]^T + optional bias [N]
-// ==============================================================================
-kernel void qwen_gemm_f16_batched(
-    device half*                 C            [[buffer(0)]], // [M, N]
-    device const half*           A            [[buffer(1)]], // [M, K]
-    device const half*           W            [[buffer(2)]], // [N, K]
-    constant uint&               M            [[buffer(3)]],
-    constant uint&               N            [[buffer(4)]],
-    constant uint&               K            [[buffer(5)]],
-    device const float*          bias         [[buffer(6)]], // Optional F32 bias
-    constant uint&               has_bias     [[buffer(7)]],
-    uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    uint                         simd_lane    [[thread_index_in_simdgroup]]
-) {
-    uint col_tile = tg_pos.x * 8; // N dimension
-    uint row_tile = tg_pos.y * 8; // M dimension
-
-    if (col_tile >= N || row_tile >= M) return;
-
-    simdgroup_matrix<float, 8, 8> accum;
-    accum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
-    // Accumulate across contraction dimension K in steps of 8
-    for (uint k = 0; k < K; k += 8) {
-        simdgroup_matrix<half, 8, 8> a_frag;
-        simdgroup_matrix<half, 8, 8> w_frag;
-
-        // A is [M, K]: Load row-major tile [8, 8] with row stride K
-        simdgroup_load(a_frag, A + (ulong)row_tile * K + k, K, ulong2(0, 0), false);
-
-        // W is [N, K]: Load transposed [8, 8] so contraction dimension K becomes rows
-        simdgroup_load(w_frag, W + (ulong)col_tile * K + k, K, ulong2(0, 0), true);
-
-        simdgroup_multiply_accumulate(accum, a_frag, w_frag, accum);
-    }
-
-    // Stage results to threadgroup memory for boundary-checked store
-    threadgroup float store_stage[64];
-    simdgroup_store(accum, store_stage, 8);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (simd_lane < 8) {
-        uint r = simd_lane;
-        if (row_tile + r < M) {
-            for (uint c = 0; c < 8; ++c) {
-                if (col_tile + c < N) {
-                    float val = store_stage[r * 8 + c];
-                    if (has_bias) {
-                        val += bias[col_tile + c];
-                    }
-                    C[(ulong)(row_tile + r) * N + (col_tile + c)] = half(val);
-                }
-            }
-        }
-    }
-}
-
-// ==============================================================================
-// Batched Q8_0 GEMM for Prompt Pre-fill (M > 1)
+// 32x32 Tiled Batched Q8_0 GEMM (512 Threads / 16 SIMDgroups)
+// Computes M=32 x N=32 tile per threadgroup with contiguous SIMDgroup DRAM bursts
 // ==============================================================================
 kernel void qwen_gemm_q8_0_batched(
     device half*                 C            [[buffer(0)]], // [M, N]
@@ -323,66 +265,186 @@ kernel void qwen_gemm_q8_0_batched(
     device const float*          bias         [[buffer(6)]],
     constant uint&               has_bias     [[buffer(7)]],
     uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    uint                         simd_lane    [[thread_index_in_simdgroup]]
+    uint2                        tid_pos      [[thread_position_in_threadgroup]]
 ) {
-    uint col_tile = tg_pos.x * 8; // N dimension
-    uint row_tile = tg_pos.y * 8; // M dimension
+    uint col_tile = tg_pos.x * 32;      // 32 columns of N
+    uint m_base   = tg_pos.y * 32;      // 32 tokens along M
 
-    if (col_tile >= N || row_tile >= M) return;
+    if (col_tile >= N || m_base >= M) return;
 
-    threadgroup half shared_b[64]; // Staged transposed 8x8 dequantized weights
+    uint tid      = tid_pos.x;          // 0..511
+    uint simd_id  = tid / 32;           // 0..15 (16 SIMDgroups)
+    uint lane     = tid % 32;           // 0..31
+
+    // 2D SIMDgroup arrangement: 4 token slices x 4 column slices
+    uint simd_row = simd_id / 4;        // 0..3 (8 tokens each: m_base + simd_row * 8)
+    uint simd_col = simd_id % 4;        // 0..3 (8 columns each: col_tile + simd_col * 8)
+
+    uint row_tile = m_base + simd_row * 8;
+    uint col_sub  = simd_col * 8;
+
+    // 32 K-steps x 32 N-cols = 1024 halfs = 2048 bytes
+    threadgroup half shared_b[32][32];
+    threadgroup float store_stage[16][64];
 
     simdgroup_matrix<float, 8, 8> accum;
     accum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     uint blocks_per_row = K / 32;
 
+    // Each SIMDgroup loads 2 columns: col_a and col_b
+    uint col_a = simd_id * 2;
+    uint col_b = simd_id * 2 + 1;
+
     for (uint b = 0; b < blocks_per_row; ++b) {
-        for (uint sub_k = 0; sub_k < 32; sub_k += 8) {
+        // Coalesced 32-byte DRAM burst for column A
+        if (col_tile + col_a < N) {
+            device const block_q8_0& blk_a = B[(ulong)(col_tile + col_a) * blocks_per_row + b];
+            shared_b[lane][col_a] = half(float(blk_a.qs[lane]) * float(blk_a.d));
+        } else {
+            shared_b[lane][col_a] = 0.0h;
+        }
+
+        // Coalesced 32-byte DRAM burst for column B
+        if (col_tile + col_b < N) {
+            device const block_q8_0& blk_b = B[(ulong)(col_tile + col_b) * blocks_per_row + b];
+            shared_b[lane][col_b] = half(float(blk_b.qs[lane]) * float(blk_b.d));
+        } else {
+            shared_b[lane][col_b] = 0.0h;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // All 16 SIMDgroups compute their respective 8x8 matrix tiles
+        if (row_tile < M && (col_tile + col_sub) < N) {
             simdgroup_matrix<half, 8, 8> a_frag;
             simdgroup_matrix<half, 8, 8> b_frag;
 
-            simdgroup_load(a_frag, A + (ulong)row_tile * K + b * 32 + sub_k, K, ulong2(0, 0), false);
-
-            // Dequantize and transpose into threadgroup memory: shared_b[c, lane]
-            if (simd_lane < 8) {
-                uint n_idx = col_tile + simd_lane;
-                if (n_idx < N) {
-                    device const block_q8_0& blk = B[(ulong)n_idx * blocks_per_row + b];
-                    float scale = float(blk.d);
-                    for (uint c = 0; c < 8; ++c) {
-                        shared_b[c * 8 + simd_lane] = half(float(blk.qs[sub_k + c]) * scale);
-                    }
-                } else {
-                    for (uint c = 0; c < 8; ++c) {
-                        shared_b[c * 8 + simd_lane] = 0.0h;
-                    }
-                }
+            #pragma unroll
+            for (uint sub_k = 0; sub_k < 32; sub_k += 8) {
+                simdgroup_load(b_frag, &shared_b[sub_k][col_sub], 32, ulong2(0, 0), false);
+                simdgroup_load(a_frag, A + (ulong)row_tile * K + b * 32 + sub_k, K, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(accum, a_frag, b_frag, accum);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            simdgroup_load(b_frag, shared_b, 8, ulong2(0, 0), false);
-            simdgroup_multiply_accumulate(accum, a_frag, b_frag, accum);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float store_stage[64];
-    simdgroup_store(accum, store_stage, 8);
+    // Parallel boundary-checked writeback to C [M, N]
+    if (row_tile < M && (col_tile + col_sub) < N) {
+        simdgroup_store(accum, store_stage[simd_id], 8);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (simd_lane < 8) {
-        uint r = simd_lane;
-        if (row_tile + r < M) {
-            for (uint c = 0; c < 8; ++c) {
-                if (col_tile + c < N) {
-                    float val = store_stage[r * 8 + c];
-                    if (has_bias) {
-                        val += bias[col_tile + c];
-                    }
-                    C[(ulong)(row_tile + r) * N + (col_tile + c)] = half(val);
-                }
+    if (row_tile < M && (col_tile + col_sub) < N) {
+        uint r = lane / 8; // 0..3
+        uint c = lane % 8; // 0..7
+        uint out_col = col_tile + col_sub + c;
+
+        if (row_tile + r < M && out_col < N) {
+            float val = store_stage[simd_id][r * 8 + c];
+            if (has_bias) val += bias[out_col];
+            C[(ulong)(row_tile + r) * N + out_col] = half(val);
+        }
+
+        if (row_tile + r + 4 < M && out_col < N) {
+            float val = store_stage[simd_id][(r + 4) * 8 + c];
+            if (has_bias) val += bias[out_col];
+            C[(ulong)(row_tile + r + 4) * N + out_col] = half(val);
+        }
+    }
+}
+
+// ==============================================================================
+// 32x32 Tiled Batched FP16 GEMM (512 Threads / 16 SIMDgroups)
+// ==============================================================================
+kernel void qwen_gemm_f16_batched(
+    device half*                 C            [[buffer(0)]], // [M, N]
+    device const half*           A            [[buffer(1)]], // [M, K]
+    device const half*           W            [[buffer(2)]], // [N, K]
+    constant uint&               M            [[buffer(3)]],
+    constant uint&               N            [[buffer(4)]],
+    constant uint&               K            [[buffer(5)]],
+    device const float*          bias         [[buffer(6)]],
+    constant uint&               has_bias     [[buffer(7)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    uint2                        tid_pos      [[thread_position_in_threadgroup]]
+) {
+    uint col_tile = tg_pos.x * 32;
+    uint m_base   = tg_pos.y * 32;
+
+    if (col_tile >= N || m_base >= M) return;
+
+    uint tid      = tid_pos.x;
+    uint simd_id  = tid / 32;
+    uint lane     = tid % 32;
+
+    uint simd_row = simd_id / 4;
+    uint simd_col = simd_id % 4;
+
+    uint row_tile = m_base + simd_row * 8;
+    uint col_sub  = simd_col * 8;
+
+    threadgroup half shared_b[32][32];
+    threadgroup float store_stage[16][64];
+
+    simdgroup_matrix<float, 8, 8> accum;
+    accum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint col_a = simd_id * 2;
+    uint col_b = simd_id * 2 + 1;
+
+    for (uint k = 0; k < K; k += 32) {
+        if (col_tile + col_a < N) {
+            shared_b[lane][col_a] = W[(ulong)(col_tile + col_a) * K + k + lane];
+        } else {
+            shared_b[lane][col_a] = 0.0h;
+        }
+
+        if (col_tile + col_b < N) {
+            shared_b[lane][col_b] = W[(ulong)(col_tile + col_b) * K + k + lane];
+        } else {
+            shared_b[lane][col_b] = 0.0h;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (row_tile < M && (col_tile + col_sub) < N) {
+            simdgroup_matrix<half, 8, 8> a_frag;
+            simdgroup_matrix<half, 8, 8> b_frag;
+
+            #pragma unroll
+            for (uint sub_k = 0; sub_k < 32; sub_k += 8) {
+                simdgroup_load(b_frag, &shared_b[sub_k][col_sub], 32, ulong2(0, 0), false);
+                simdgroup_load(a_frag, A + (ulong)row_tile * K + k + sub_k, K, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(accum, a_frag, b_frag, accum);
             }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row_tile < M && (col_tile + col_sub) < N) {
+        simdgroup_store(accum, store_stage[simd_id], 8);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row_tile < M && (col_tile + col_sub) < N) {
+        uint r = lane / 8;
+        uint c = lane % 8;
+        uint out_col = col_tile + col_sub + c;
+
+        if (row_tile + r < M && out_col < N) {
+            float val = store_stage[simd_id][r * 8 + c];
+            if (has_bias) val += bias[out_col];
+            C[(ulong)(row_tile + r) * N + out_col] = half(val);
+        }
+
+        if (row_tile + r + 4 < M && out_col < N) {
+            float val = store_stage[simd_id][(r + 4) * 8 + c];
+            if (has_bias) val += bias[out_col];
+            C[(ulong)(row_tile + r + 4) * N + out_col] = half(val);
         }
     }
 }
