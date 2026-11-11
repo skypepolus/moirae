@@ -63,11 +63,16 @@ int metal_init(void) {
     return 0;
 }
 
+// Pipeline States (Batched Pre-fill - Adaptive Variants)
+static id<MTLComputePipelineState> pso_gemm_q8_batched_32x32  = nil;
+static id<MTLComputePipelineState> pso_gemm_f16_batched_32x32 = nil;
+static id<MTLComputePipelineState> pso_gemm_q8_batched_32x64  = nil;
+static id<MTLComputePipelineState> pso_gemm_f16_batched_32x64 = nil;
+
 static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *kernelName) {
     id<MTLFunction> fn = [lib newFunctionWithName:kernelName];
     if (!fn) {
         NSLog(@"[Metal Bridge Error] Missing kernel function '%@' in metallib.", kernelName);
-        NSLog(@"[Metal Bridge Info] Available functions: %@", [lib functionNames]);
         exit(1);
     }
     NSError *pError = nil;
@@ -109,8 +114,10 @@ int metal_build_pipelines(const char* metallib_path) {
     // Batched pre-fill pipelines
     pso_embed_batched_q8          = load_pipeline(device, lib, @"qwen_embed_q8_0_batched");
     pso_embed_batched_f16         = load_pipeline(device, lib, @"qwen_embed_f16_batched");
-    pso_gemm_f16_batched          = load_pipeline(device, lib, @"qwen_gemm_f16_batched");
-    pso_gemm_q8_batched           = load_pipeline(device, lib, @"qwen_gemm_q8_0_batched");
+    pso_gemm_q8_batched_32x32     = load_pipeline(device, lib, @"qwen_gemm_q8_0_batched_32x32");
+    pso_gemm_f16_batched_32x32    = load_pipeline(device, lib, @"qwen_gemm_f16_batched_32x32");
+    pso_gemm_q8_batched_32x64     = load_pipeline(device, lib, @"qwen_gemm_q8_0_batched_32x64");
+    pso_gemm_f16_batched_32x64    = load_pipeline(device, lib, @"qwen_gemm_f16_batched_32x64");
     pso_rmsnorm_batched           = load_pipeline(device, lib, @"qwen_rmsnorm_batched");
     pso_rope_batched              = load_pipeline(device, lib, @"qwen_rope_batched");
     pso_kv_append_batched         = load_pipeline(device, lib, @"qwen_kv_cache_append_batched");
@@ -285,9 +292,12 @@ void metal_dispatch_gemm_batched(
     uint32_t ggml_type
 ) {
     ensure_encoder();
-    id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_gemm_q8_batched : pso_gemm_f16_batched;
-    [active_encoder setComputePipelineState:pso];
 
+    // Uniform 32x32 tile across all projections (Attention, FFN, and Down)
+    id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_gemm_q8_batched_32x32 
+                                                       : pso_gemm_f16_batched_32x32;
+
+    [active_encoder setComputePipelineState:pso];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
@@ -302,9 +312,8 @@ void metal_dispatch_gemm_batched(
     }
     [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
 
-    // 512 threads = 16 SIMDgroups computing a 32x64 output block
     MTLSize tg = MTLSizeMake(512, 1, 1);
-    MTLSize tg_count = MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1);
+    MTLSize tg_count = MTLSizeMake((N + 31) / 32, (M + 31) / 32, 1);
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
 }
 
