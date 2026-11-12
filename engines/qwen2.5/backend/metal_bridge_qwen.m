@@ -293,7 +293,6 @@ void metal_dispatch_gemm_batched(
 ) {
     ensure_encoder();
 
-    // Uniform 32x32 tile across all projections (Attention, FFN, and Down)
     id<MTLComputePipelineState> pso = (ggml_type == 8) ? pso_gemm_q8_batched_32x32 
                                                        : pso_gemm_f16_batched_32x32;
 

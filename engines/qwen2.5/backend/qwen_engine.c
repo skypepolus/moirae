@@ -63,12 +63,11 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M, 
     // 0. Pre-Attention RMSNorm across all M prompt tokens
     metal_dispatch_rmsnorm_batched(s->batched_norm, s->batched_hidden, s->mtl_weights_buffer,
                                    s->model_weights->layers[0].attn_norm.offset, 1e-6f, 5120, M);
-    metal_barrier();
 
     for (uint32_t l = 0; l < 64; l++) {
         const QwenLayerWeights* lw = &s->model_weights->layers[l];
 
-        // 1. Q, K, V Projections: weights are read once for all M tokens
+        // 1. Q, K, V Projections: read batched_norm concurrently into separate buffers
         metal_dispatch_gemm_batched(s->batched_q, s->batched_norm, s->mtl_weights_buffer,
                                     lw->wq.offset, M, 5120, 5120,
                                     lw->bq.offset, lw->bq.size_bytes > 0, lw->wq.ggml_type);
@@ -78,52 +77,46 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M, 
         metal_dispatch_gemm_batched(s->batched_v, s->batched_norm, s->mtl_weights_buffer,
                                     lw->wv.offset, M, 1024, 5120,
                                     lw->bv.offset, lw->bv.size_bytes > 0, lw->wv.ggml_type);
-        metal_barrier();
 
-        // 2. Rotary Position Embeddings & KV Cache Appending for all M positions
+        // 2. RoPE & KV Cache Appending: operates in-place on Q/K and appends to KV pool
         metal_dispatch_rope_batched(s->batched_q, s->batched_k, start_seq_len, 40, 8, 1000000.0f, M);
         metal_dispatch_kv_append_batched(s->kv_metal_buffer, s->batched_k, s->batched_v,
                                          l, start_seq_len, 32768, 8, M);
-        metal_barrier();
 
-        // 3. Batched Causal Attention over KV cache
+        // 3. Batched Causal Attention: reads Q and KV pool, writes batched_attn_out
         metal_dispatch_causal_gqa_batched(s->batched_attn_out, s->batched_q, s->kv_metal_buffer,
                                           l, start_seq_len, 32768, M);
-        metal_barrier();
 
         // 4. Output Projection: M x 5120 -> M x 5120
         metal_dispatch_gemm_batched(s->batched_proj_out, s->batched_attn_out, s->mtl_weights_buffer,
                                     lw->wo.offset, M, 5120, 5120, 0, 0, lw->wo.ggml_type);
-        metal_barrier();
 
-        // 5. Fused Residual Addition + MLP RMSNorm on M tokens
+        // 5. Fused Residual Addition + MLP RMSNorm: updates batched_hidden and writes batched_norm
         metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_proj_out,
                                                       s->mtl_weights_buffer, lw->mlp_norm.offset, 1e-6f, 5120, M);
-        metal_barrier();
 
-        // 6. MLP Gate & Up Projections: M x 5120 -> M x 27648
+        // 6. MLP Gate & Up Projections: read batched_norm concurrently
         metal_dispatch_gemm_batched(s->batched_gate, s->batched_norm, s->mtl_weights_buffer,
                                     lw->w_gate.offset, M, 27648, 5120, 0, 0, lw->w_gate.ggml_type);
         metal_dispatch_gemm_batched(s->batched_up, s->batched_norm, s->mtl_weights_buffer,
                                     lw->w_up.offset, M, 27648, 5120, 0, 0, lw->w_up.ggml_type);
-        metal_barrier();
 
-        // 7. SwiGLU activation (elementwise across M * 27648 elements)
+        // 7. SwiGLU activation: elementwise merge into batched_mlp_inter
         metal_dispatch_swiglu(s->batched_mlp_inter, s->batched_gate, s->batched_up, M * 27648);
-        metal_barrier();
 
         // 8. MLP Down Projection: M x 27648 -> M x 5120
         metal_dispatch_gemm_batched(s->batched_down, s->batched_mlp_inter, s->mtl_weights_buffer,
                                     lw->w_down.offset, M, 5120, 27648, 0, 0, lw->w_down.ggml_type);
-        metal_barrier();
 
         // 9. Fused Residual Addition + Next Layer RMSNorm
         uint64_t next_norm_offset = (l + 1 < 64) ? s->model_weights->layers[l + 1].attn_norm.offset
                                                  : s->model_weights->output_norm.offset;
         metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_down,
                                                       s->mtl_weights_buffer, next_norm_offset, 1e-6f, 5120, M);
-        metal_barrier();
     }
+
+    // Single pipeline synchronization before logits projection
+    metal_barrier();
 }
 
 static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len) {
