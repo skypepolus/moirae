@@ -224,3 +224,36 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   `M < 64`.
   `MOIRAE_QWEN_MAX_GEN_TOKENS` caps generation at 1-512 tokens for controlled
   decode measurements.
+
+## Kernel source reorganization benchmark
+
+After splitting shared attention and precision-specific GEMM sources, all
+three reorganized backends completed inference. On the M5 Max, each run used
+the default Metal 4 path, a 954-token prompt, and a 32-token generation cap.
+Each precision had one warm-up and five fresh-backend trials, interleaved by
+round. The prompt was a repeated coastal-city planning prompt; it matched the
+earlier benchmark's token count, but not its exact text. It repeated this
+paragraph 18 times, then appended the instruction below; the input frontend
+added the Qwen ChatML wrapper:
+
+> A coastal city is preparing for stronger storms and rising seas. Its leaders
+> must balance flood defenses, emergency planning, housing, public budgets, and
+> the needs of vulnerable residents. Explain practical trade-offs, uncertainty,
+> and measures that can be adjusted over time.
+>
+> Provide a detailed synthesis with practical recommendations. Focus on warning
+> systems, evacuation routes, resilient power, drainage, insurance, land-use
+> rules, shelters, public communication, budgets fairly.
+
+| Precision | Prefill samples (tok/s; median) | Median TTFT (ms) | Median decode (tok/s) |
+| --- | --- | ---: | ---: |
+| FP16 | 164.47, 126.07, 380.56, 225.79, 194.23 (**194.23**) | 4,911.63 | 7.16 |
+| Q8_0 | 165.66, 421.23, 145.63, 399.17, 362.45 (**362.45**) | 2,632.08 | 8.83 |
+| Q4_K_M | 134.31, 182.91, 183.51, 133.20, 185.36 (**182.91**) | 5,215.56 | 10.45 |
+
+Q4_K_M prefill was within about 5% of the earlier 192.37 tok/s reference,
+and decode was essentially unchanged. FP16 and Q8_0 varied widely between
+trials, so their medians do not establish performance parity. Because the
+prompt text differed from the earlier test and the FP16/Q8_0 results were
+unstable, treat this as a runtime smoke benchmark rather than a conclusive
+before/after comparison.
