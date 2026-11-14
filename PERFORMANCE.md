@@ -1,0 +1,226 @@
+# Performance
+
+This document records measured performance work on Moirae's Qwen 2.5 32B
+Metal backends and the optimizations worth pursuing next. Results are specific
+to the hardware and prompts stated below; they are not general model rankings.
+
+## Test setup and caveats
+
+- **Hardware:** Apple M5 Max.
+- **Configurations:** separate AOT FP16, Q8_0, and Q4_K_M Qwen backend builds;
+  the direct-read experiment below used FP16 weights.
+- **Metrics:** prefill throughput and TTFT are measured by the backend; decode
+  throughput is measured separately.
+- Runs can vary with GPU clock, thermal state, prompt length, and startup state.
+  Treat small changes from separate runs as indicative, not definitive.
+- Unless stated otherwise, generated-token counts can differ because generation
+  ends at EOS. Decode comparisons with different token counts are not paired.
+
+## Results
+
+### FP16, Q8_0, and Q4_K_M comparison
+
+On an Apple M5 Max, each precision used the same 954-token chat-formatted
+prompt and a 32-token generation cap. Each backend had one warm-up followed by
+five measured fresh-context trials; all measured trials generated 32 tokens.
+The backend runs were sequential in FP16, Q8_0, Q4_K_M order. At this prompt
+length, all three used Metal 4 MPP GEMM; FP16 used its default direct weight
+reads, while Q8_0 and Q4_K_M staged weights. Tiled MPP attention was disabled.
+
+| Precision | Prefill samples (tok/s; median) | Median TTFT (ms) | Decode samples (tok/s; median) |
+| --- | --- | ---: | --- |
+| FP16 | 545.95, 544.78, 540.00, 543.10, 537.07 (**543.10**) | 1,756.57 | 7.11, 7.15, 7.08, 6.79, 7.17 (**7.11**) |
+| Q8_0 | 548.40, 526.78, 500.49, 484.75, 481.24 (**500.49**) | 1,906.13 | 8.91, 8.89, 8.85, 8.80, 8.75 (**8.85**) |
+| Q4_K_M | 192.37, 192.39, 192.45, 192.34, 192.36 (**192.37**) | 4,959.07 | 10.46, 10.47, 10.46, 10.47, 10.47 (**10.47**) |
+
+Q4_K_M prefill was about 2.8× slower than FP16 and 2.6× slower than Q8_0 in
+this run, while its decode rate was the highest. Q8_0 prefill declined across
+its sequential samples (548.40 to 481.24 tok/s); because precision runs were
+not interleaved, thermal or GPU-clock drift may confound the FP16-versus-Q8_0
+median comparison. The Q4_K_M measurements were comparatively stable. Treat
+these as matched-workload results, not a fully paired precision comparison.
+
+### Q4_K_M MPP prefill
+
+On an Apple M5 Max, one run per variant used the same 66-token chat-formatted
+prompt and capped generation at 32 tokens. Q4_K_M mixes Q4_K and Q6_K tensors.
+Its Metal 4 path stages dequantized 32-value weight tiles in FP16 before MPP
+GEMM; Q8_0 uses its existing staged MPP path.
+
+| Variant | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| Q4_K_M, legacy GEMM | 46.76 | 5.45 |
+| Q4_K_M, staged MPP | 72.81 | 5.45 |
+| Q8_0, staged MPP | 103.66 | 10.55 |
+
+The new Q4_K_M MPP path improved prefill by about 56% versus its legacy path;
+decode was unchanged, as expected. It remains slower than Q8_0 in this sample
+(about 1.42× for Q8_0 prefill and 1.94× for Q8_0 decode). These are
+exploratory single-run results, not a stable ranking; the short comparison had
+no repetitions or warm-up.
+
+### Tiled MPP attention (experimental)
+
+An opt-in Metal 4 attention kernel uses MPP for tiled QKᵀ and PV products with
+online softmax and causal masking. On the M5 Max, interleaved baseline and
+experimental runs on the same 860-token prompt with generation capped at 32
+tokens gave these medians after one warm-up and five measured runs per variant:
+
+| Attention path | Prefill (tok/s) | TTFT (ms) | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| Existing SIMD GQA | 183.97 | 4,675 | 10.67 |
+| Tiled MPP | 186.37 | 4,614 | 10.64 |
+
+The measured prefill gain was about 1.3%, small enough to be within run
+variation. Generated text matched for the checked runs. The prototype remains
+opt-in with `MOIRAE_QWEN_MPP_ATTENTION=1`; it requires a 28 KiB threadgroup
+allocation and otherwise falls back to the existing attention kernel.
+
+### Q4_K_M decode GEMV
+
+After specializing Q4_K/Q6_K decode GEMV to process packed groups together
+and use vector dot products, a fresh-context 62-token prompt with generation
+capped at 32 tokens measured **12.78 tok/s**. The earlier 66-token run measured
+**5.45 tok/s** before this optimization. A repeat in the same backend continued
+the existing context and measured 12.49 tok/s, so it is not an independent
+fresh-context sample. The result is promising, but the differing prompt lengths
+and limited fresh-context samples make the apparent 2.35× gain exploratory.
+
+### FP16 MPP direct weight reads
+
+The FP16 MPP GEMM path now reads weights directly from device memory instead of
+copying each weight tile into threadgroup memory. On the same 418-token prompt,
+three runs per variant produced:
+
+| Variant | Prefill throughput (tok/s) | Median |
+| --- | ---: | ---: |
+| Staged FP16 weights | 102.29, 207.24, 205.88 | 205.88 |
+| Direct device reads | 306.78, 304.73, 306.36 | 306.36 |
+
+Direct reads were **1.49× the median throughput** (+48.8%), reducing median
+prefill time from about 2.03 s to 1.36 s (about 32.8%). The first staged run
+was a slow outlier; the other two staged runs were consistent. Variants
+alternated, each sample used a fresh backend process, and there was no separate
+warm-up. The cause of the outlier was not isolated, so repeat under controlled
+thermal conditions before treating the exact gain as a stable benchmark. A
+final run with direct reads enabled by default measured 298.16 tok/s.
+
+One full generation per variant produced matching text and 272 tokens. Decode
+was essentially unchanged at 7.30 tok/s staged and 7.29 tok/s direct; a later
+direct-default smoke run measured 7.10 tok/s. This is too little data to claim
+a decode difference.
+
+On Metal 4 devices, FP16 batches of at least 64 tokens now use direct reads by
+default. Set `MOIRAE_QWEN_METAL4_STAGE_WEIGHTS=1` to select the staged variant,
+or `MOIRAE_QWEN_DISABLE_METAL4=1` to force the legacy GEMM path. Q8_0 remains
+staged because its block weights must be dequantized.
+
+### Metal 4 MPP GEMM versus legacy GEMM
+
+On a 269-token prompt, previous median measurements showed approximate prefill
+throughput improvements from MPP GEMM over the legacy SIMD-group path:
+
+| Precision | Approximate prefill improvement |
+| --- | ---: |
+| FP16 | +24% |
+| Q8_0 | +134% |
+
+Decode was essentially unchanged. These were separate-run measurements, not a
+fully paired benchmark. MPP is selected for batches of at least 64 tokens when
+the Metal 4 library is available.
+
+### GQA attention changes
+
+The batched and decode GQA kernels were changed to use one 32-thread SIMD group
+per head, with each lane handling four dimensions. This removed shared-memory
+reductions and per-key threadgroup barriers, but the key traversal remains
+serial.
+
+On a 269-token prompt, three-run medians versus the prior MPP baseline were:
+
+| Precision | Prefill before → after | Decode before → after |
+| --- | ---: | ---: |
+| FP16 | 147 → 153 tok/s (+4%) | 7.15 → 7.36 tok/s (+3%) |
+| Q8_0 | 256 → 266 tok/s (+4%) | 9.47 → 10.11 tok/s (+7%) |
+
+These were separate-run comparisons, so the modest gains are indicative.
+
+### Tile-size experiment
+
+Repeated tests showed that widening the legacy prefill tile from 32×32 to
+32×64 was slower. The 32×32 baseline and 32×64 experiment measured:
+
+| Precision | 32×32 | 32×64 |
+| --- | ---: | ---: |
+| Q8_0 | 52.94 tok/s | 44.03 tok/s |
+| FP16 | 36.47 tok/s | 33.27 tok/s |
+
+The wider dispatch was removed; the 32×32 path remains the legacy fallback.
+
+## Lessons
+
+- **Prioritize prefill tensor work.** MPP GEMM has produced the largest measured
+  gains so far, particularly for Q8_0.
+- **Avoid assuming bigger tiles are faster.** The 32×64 experiment lost to
+  32×32 on both precisions.
+- **Remove synchronization carefully.** The SIMD-group GQA change improved
+  results modestly, but serial key traversal is still a structural limitation.
+- **Separate prefill and decode.** Decode remains largely memory-bandwidth
+  bound; tensor-core GEMM changes that help large batches do not necessarily
+  improve single-token generation.
+- **Benchmark with repeated, matched runs.** Warm up first, alternate variants,
+  repeat at least five times, control generated-token counts, and report
+  medians plus prompt and generation lengths. Avoid interpreting a single
+  result or a separate-run comparison as a reliable speedup.
+
+## External benchmark context
+
+- **llama.cpp:** its Metal 4 tensor-API work reported M5 Max LLaMA 2 7B
+  PP512 improvements of 62% for Q8_0 and 95% for FP16, with decode nearly
+  unchanged. This is a different model and workload, not a direct comparison
+  with Moirae. See [llama.cpp PR #20962](https://github.com/ggml-org/llama.cpp/pull/20962).
+- **BaseRT:** its M5 paper reports up to 3.9× MLX and 6.4× llama.cpp prefill
+  throughput, using MPP GEMM and tiled FlashAttention-style QKᵀ/PV products.
+  Its M5 Pro evaluation uses prompt lengths of 128–2,048 tokens, 128 generated
+  tokens, and five repetitions. It reports decode as memory-bound and uses
+  specialized decode kernels. The paper tests M5 Pro, not M5 Max, so its
+  speedups should not be projected onto this machine. Its public engine
+  implementation is proprietary; these details come from the paper. See
+  [the paper](https://arxiv.org/abs/2607.19438).
+- **MLX quantized matmul:** experimental NAX/int8 results report roughly
+  1.18–1.20× gains on M5 Max for sufficiently large batches, but its affine
+  quantization and group-size assumptions differ from Moirae's symmetric
+  Q8_0 blocks. This is a research lead, not a directly transferable result.
+
+## Optimization priorities
+
+1. **Profile and tune tiled MPP attention.** The opt-in prototype shows only a
+   modest gain on an 860-token prompt. Measure longer prompts and attention
+   time directly before considering enabling it by default.
+2. **Tune by prompt size and precision.** Benchmark MPP thresholds, tile sizes,
+   and direct-versus-staged operands at several prompt lengths (for example
+   128, 256, 512, 1,024, and 2,048 tokens). Keep the legacy path for shapes or
+   devices where it wins.
+3. **Keep decode bandwidth-focused.** Investigate weight/KV-cache traffic and
+   fusion for the single-token path rather than expecting MPP GEMM alone to
+   accelerate decode.
+4. **Treat Q8_0 separately.** Its per-block scales and dequantization mean the
+   FP16 direct-read result does not imply the same gain. Measure Q8_0-specific
+   MPP layouts and fused dequantization before changing its current path.
+
+## Current build and runtime paths
+
+- FP16 and Q8_0 are separate binaries under
+  `build/qwen2.5/32b/{fp16,q8_0}/qwen_backend`; Q4_K_M is under
+  `build/qwen2.5/32b/q4_k_m/qwen_backend`.
+- Metal 4 MPP GEMM is used for prefill batches `M >= 64` when supported.
+- `MOIRAE_QWEN_DISABLE_METAL4=1` forces the legacy SIMD-group GEMM path.
+- `MOIRAE_QWEN_METAL4_STAGE_WEIGHTS=1` selects staged FP16 MPP weights instead
+  of the direct-read default. Q8_0 continues to stage dequantized weights.
+- Q4_K_M uses staged Metal 4 MPP for prefill batches `M >= 64`; smaller
+  batches and unsupported devices use legacy SIMD-group GEMM.
+- Tiled MPP attention is experimental, opt-in with
+  `MOIRAE_QWEN_MPP_ATTENTION=1`, and falls back when unavailable or when
+  `M < 64`.
+  `MOIRAE_QWEN_MAX_GEN_TOKENS` caps generation at 1-512 tokens for controlled
+  decode measurements.
