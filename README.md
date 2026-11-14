@@ -1,12 +1,12 @@
 # Bare-Metal Multi-Tenant LLM Engine for Apple Silicon UMA
 
-A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon (M5 Max, 128 GB UMA, 8 TB NVMe SSD) using zero-copy POSIX Shared Memory (SHM) and Unix Domain Socket (UDS) IPC.
+A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon using file-backed shared token histories and Unix Domain Socket (UDS) notifications.
 
 ## Architectural Philosophy: Simplicity and Raw Throughput
 
-To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture** with a linear KV cache. The backend currently tracks one active context; persistent multi-tenant histories and frontend orchestration remain planned work.
+To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture** with a linear KV cache. The backend keeps one active KV context at a time; each session's token history and context offsets persist for coordinator-managed restart and replay.
 
-1. **Shared IPC & Memory Primitives**: We share the zero-copy POSIX SHM ring buffers and UDS control protocol across all models.
+1. **Shared IPC & Memory Primitives**: UDS carries control notifications; session-specific, memory-mapped token histories carry prompt and generated tokens.
 
 
 2. **Dedicated Backend Engines**: Each model family (starting with Qwen, followed by DeepSeek) gets its own bespoke C backend and Metal MSL kernels.
@@ -18,17 +18,17 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 ## Key Features
 
-* **Zero-Copy Memory Pipeline**: Binds POSIX Shared Memory directly to Metal GPU buffers (`newBufferWithBytesNoCopy`) on Apple Silicon Unified Memory Architecture (UMA) for zero host-to-device memory transfers.
+* **Zero-Copy Memory Pipeline**: Binds shared mappings directly to Metal GPU buffers (`newBufferWithBytesNoCopy`) on Apple Silicon Unified Memory Architecture (UMA) for zero host-to-device memory transfers.
 
 
-* **Session-Aware Linear Execution (MRU Size 1)**: Tracks the active session to bypass pre-filling for continuous interactions, achieving near-instant Time-to-First-Token (TTFT). Context switches trigger an O(1) wipe of the logical sequence index.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; persistent multi-tenant history orchestration remains planned work.
+* **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
 * **Precision-Specialized Backends**: Build separate FP16 and Q8_0 executables, each linked to its matching AOT weight format.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
 
 
-* **Multi-Process Isolation**: Split-process architecture (Input Tokenizer -> Backend Engine -> Output De-tokenizer) communicating over Unix Domain Sockets using 16-byte POD struct signals.
+* **Multi-Process Isolation**: Input tokenizer, backend engine, and output detokenizer communicate with session metadata and UDS POD notifications.
 
 
 
@@ -150,6 +150,99 @@ The experimental Q4_K_M 128-token MPP tile can be selected with
 `MOIRAE_QWEN_MAX_GEN_TOKENS` can cap generated tokens to 1-512 (default 512),
 useful for paired throughput measurements.
 
+### Session history and context offsets
+
+Each session uses `~/.moirae/session/<16-hex-session-id>/context.meta` and
+`history.tokens`; its UDS sockets are `backend.sock` and `output.sock` in the
+same directory. Run one backend and one output frontend per active session.
+The token file is a file-backed shared array of `uint32_t` token IDs. Metadata
+fields and status values are defined in `include/qwen_session.h`.
+`start_offset` and `end_offset` are absolute token indexes; `end_offset` is
+exclusive. The input frontend appends at the end, while the backend pre-fills
+from the configured start through the end. RoPE uses absolute history positions,
+but KV slots are local to the restarted context.
+The atomic `owner` packs the owning role and PID. The input frontend claims
+ownership while appending, and the backend takes ownership before inference;
+an input frontend exits with an owner-specific message instead of writing
+during backend inference.
+
+`context.meta` also records the token-history model, the latest successfully
+started backend precision, the backend PID and its temporary KV-cache path.
+New Qwen sessions use model `qwen2.5-32b` and have no precision until a backend
+starts. Different precisions of the same model can share the history. A
+different model requires an explicit history conversion and metadata update;
+stop all session processes before converting. The Qwen frontends and backend
+refuse histories labeled for another model.
+Check the backend's current state with:
+
+```bash
+./build/qwen2.5/qwen_session_status --session-id "$SESSION_ID"
+```
+
+The status command uses a per-session `backend.lock`, not the stored PID alone,
+to detect a running backend. After a crash it reports the recorded PID and path
+as stale. A stale KV file must be removed after confirming the old backend has
+stopped; a new backend will not overwrite it. Do not remove `backend.lock`.
+
+Each backend also creates a PID-named symlink under
+`~/.moirae/session/qwen/32b/<precision>/<pid>` pointing to its session
+directory, and removes it on clean exit. A crash can leave a stale link; check
+the target session with `qwen_session_status` before removing it. Existing PID
+links are never overwritten, including when a PID is reused.
+
+Metadata versions 2 and 3 are upgraded automatically when a stopped session is opened.
+Stop all older backend and frontend binaries before upgrading; existing session
+socket files must be removed after their processes stop. Session history and
+offsets are preserved, as are version 3 backend PID and KV-cache recovery data.
+Upgraded sessions are labeled `qwen2.5-32b`; their previous precision is unknown
+until a backend starts successfully.
+
+Create an empty, unique session before sending prompts. The helper creates the
+session directory and initializes both files, then prints the 16-digit
+hexadecimal session ID to stdout:
+
+```bash
+SESSION_ID=$(./build/qwen2.5/qwen_session_create)
+echo "$SESSION_ID"
+```
+
+The backend's active KV context is limited to 32,768 tokens. When it reaches
+that limit (or the current history-file capacity), it records the terminal
+status and exits. A coordinator can stop the backend, enlarge `history.tokens`
+with `ftruncate` to a multiple of four bytes, advance `start_offset` so the
+selected replay range fits the context limit, then restart the backend. The
+input frontend refreshes the capacity from the file size and appends the next
+prompt at `end_offset`. If recovering after a backend crash, clear the stale
+owner and set status to ready while the backend is stopped. All coordinator
+edits must happen while the backend is stopped.
+
+For a clean shutdown, stop submitting new prompts and run:
+
+```bash
+./build/qwen2.5/qwen_shutdown --session-id "$SESSION_ID"
+```
+
+The backend finishes any in-flight prompt, synchronously flushes its active
+`history.tokens` and `context.meta` mappings with `msync(MS_SYNC)`, then signals
+the output frontend through the session's `output.sock` to flush and exit.
+The command waits for both socket files to be removed. Each backend uses a
+uniquely named `/tmp/moirae-kv-<session-id>-*` file for its 8 GiB KV mapping;
+the file is discarded on clean exit and rebuilt from history on restart.
+An abrupt crash or forced termination may leave the temporary file and socket
+files behind: after confirming the corresponding processes have stopped, remove
+those stale files before restarting. Unix socket paths have a platform length
+limit; on macOS, a long `HOME` path may prevent session socket creation.
+
+Specify the session ID in hexadecimal to append to the same history:
+
+```bash
+./build/qwen2.5/qwen_input_frontend \
+    --session-id 00000000000003E9 \
+    --prompt "Explain quantum computing in three sentences."
+```
+
+The default session ID is `00000000000003E9` (decimal 1001).
+
 For the separate CPU-predecoded Q4_K_M pipeline experiment, build and launch
 `build/qwen2.5/32b/q4_k_m_cpu_pipeline/qwen_backend` with
 `make qwen_backend_q4_cpu_weight_pipeline`. It uses double-buffered shared
@@ -175,17 +268,19 @@ python3 tools/qwen_export/convert_vocab_aot.py \
 
 ### 3. Run the Qwen Inference Pipeline
 
-In three separate terminal instances:
+Create a session ID as above, then set `SESSION_ID` to that printed value in each
+of three terminal instances:
 
 ```bash
 # Terminal 1: Launch the FP16 Qwen inference backend
-./build/qwen2.5/32b/fp16/qwen_backend
+./build/qwen2.5/32b/fp16/qwen_backend --session-id "$SESSION_ID"
 
 # Terminal 2: Launch Qwen Output Frontend Process
-./build/qwen2.5/qwen_output_frontend
+./build/qwen2.5/qwen_output_frontend --session-id "$SESSION_ID"
 
 # Terminal 3: Launch Qwen Input Frontend Process & Send Prompt
-./build/qwen2.5/qwen_input_frontend --prompt "Explain quantum computing in three sentences."
+./build/qwen2.5/qwen_input_frontend --session-id "$SESSION_ID" \
+    --prompt "Explain quantum computing in three sentences."
 
 ```
 

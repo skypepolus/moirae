@@ -3,7 +3,10 @@
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <stdatomic.h>
+#include <ctype.h>
 #include "shm_ipc_protocol.h"
+#include "qwen_session.h"
 
 // External declarations from shared utilities
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
@@ -201,11 +204,25 @@ int greedy_tokenize(const char* text, int text_len, uint8_t* trie_base, uint32_t
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3 || strcmp(argv[1], "--prompt") != 0) {
-        printf("Usage: %s --prompt \"<text>\"\n", argv[0]);
+    uint64_t session_id = QWEN_SESSION_DEFAULT_ID;
+    const char* prompt = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
+            if (qwen_session_parse_id(argv[++i], &session_id) != 0) {
+                fprintf(stderr, "[Input Frontend] Session ID must contain 16 hexadecimal digits.\n");
+                return 1;
+            }
+        } else {
+            prompt = NULL;
+            break;
+        }
+    }
+    if (!prompt) {
+        printf("Usage: %s [--session-id <16-hex-digits>] --prompt \"<text>\"\n", argv[0]);
         return 1;
     }
-    const char* prompt = argv[2];
 
     // Format prompt using Qwen ChatML standard template with ASCII control
     char formatted_prompt[16384];
@@ -243,13 +260,8 @@ int main(int argc, char** argv) {
     AOTVocabHeader* header = (AOTVocabHeader*)vocab_map;
     uint8_t* trie_base = (uint8_t*)vocab_map + header->off_trie;
 
-    // 2. Map SHM Input Ring Buffer
-    size_t ring_buffer_size = 8192 * sizeof(SHMTokenSlot);
-    SHMTokenSlot* input_ring = (SHMTokenSlot*)create_shared_memory("/moirae_input_ring", ring_buffer_size, NULL);
-    if (!input_ring) return 1;
-
     // 3. Tokenize Formatted Prompt
-    uint32_t token_ids[8192];
+    uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
 	char state = SOH;
 	int token_count = 0;
 	int i;
@@ -263,7 +275,8 @@ int main(int argc, char** argv) {
 		case ETX:
 			if(STX == state && 0 < text_len) {
 				text = formatted_prompt + i - text_len;
-				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count, 8192 - token_count);
+				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
+                                               QWEN_SESSION_CONTEXT_LIMIT - token_count);
 			}
 			state = ETX;
 			break;
@@ -276,7 +289,8 @@ int main(int argc, char** argv) {
 				}
 				break;
 			case RS:
-				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count, 8192 - token_count);
+				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
+                                               QWEN_SESSION_CONTEXT_LIMIT - token_count);
 				break;
 			case US:
 				if(0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {
@@ -310,27 +324,133 @@ int main(int argc, char** argv) {
 	if(0 >= token_count)
 		return 0;
 
-    // 4. Write to SHM
-    uint32_t session_id = 1001;
-    for (int i = 0; i < token_count; i++) {
-        input_ring[i].session_id = session_id;
-        input_ring[i].seq_index = i;
-        input_ring[i].token_id = token_ids[i];
+    if ((uint32_t)token_count > QWEN_SESSION_CONTEXT_LIMIT) {
+        fprintf(stderr, "[Input Frontend] Prompt exceeds the context window.\n");
+        return 1;
     }
 
-    // 5. Connect and Signal Backend
-    int uds_sock = connect_uds("/tmp/moirae_qwen.sock");
-    if (uds_sock < 0) return 1;
+    QwenSession session;
+    if (qwen_session_open(session_id, 1, &session) != 0) return 1;
+    if (qwen_session_require_model(&session, QWEN_SESSION_MODEL) != 0) {
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    uint64_t input_owner =
+        qwen_session_owner_value(QWEN_SESSION_OWNER_INPUT, (uint32_t)getpid());
+    uint64_t no_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
+    uint64_t observed_owner = no_owner;
+    if (!atomic_compare_exchange_strong_explicit(
+            &session.metadata->owner, &observed_owner, input_owner,
+            memory_order_acq_rel, memory_order_acquire)) {
+        QwenSessionOwnerRole role = qwen_session_owner_role(observed_owner);
+        if (role == QWEN_SESSION_OWNER_BACKEND) {
+            fprintf(stderr, "[Input Frontend] Backend process %u currently owns this session history; prompt not appended.\n",
+                    qwen_session_owner_pid(observed_owner));
+        } else if (role == QWEN_SESSION_OWNER_INPUT) {
+            fprintf(stderr, "[Input Frontend] Input process %u currently owns this session history; prompt not appended.\n",
+                    qwen_session_owner_pid(observed_owner));
+        } else {
+            fprintf(stderr, "[Input Frontend] Session history has an unknown owner; prompt not appended.\n");
+        }
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    uint32_t status =
+        atomic_load_explicit(&session.metadata->status, memory_order_acquire);
+    if (status == QWEN_SESSION_CONTEXT_FULL || status == QWEN_SESSION_HISTORY_FULL) {
+        uint64_t old_start =
+            atomic_load_explicit(&session.metadata->start_offset, memory_order_acquire);
+        uint64_t old_end =
+            atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
+        uint64_t old_capacity =
+            atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+        if (old_start <= old_end && old_end - old_start < session.metadata->context_limit &&
+            old_end < old_capacity) {
+            atomic_compare_exchange_strong_explicit(
+                &session.metadata->status, &status, QWEN_SESSION_READY,
+                memory_order_acq_rel, memory_order_acquire);
+        }
+    }
+
+    uint32_t expected_status = QWEN_SESSION_READY;
+    if (!atomic_compare_exchange_strong_explicit(
+            &session.metadata->status, &expected_status, QWEN_SESSION_INPUT_WRITING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        fprintf(stderr, "[Input Frontend] Session is not ready (status %u).\n",
+                expected_status);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    uint64_t start_offset =
+        atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
+    uint64_t context_start =
+        atomic_load_explicit(&session.metadata->start_offset, memory_order_acquire);
+    uint64_t capacity =
+        atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+    if (start_offset < context_start || start_offset - context_start > session.metadata->context_limit ||
+        (uint64_t)token_count > capacity - start_offset ||
+        (uint64_t)token_count >
+            session.metadata->context_limit - (start_offset - context_start)) {
+        atomic_store_explicit(&session.metadata->status, QWEN_SESSION_READY,
+                              memory_order_release);
+        fprintf(stderr, "[Input Frontend] Prompt exceeds available session history or context capacity.\n");
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    char backend_path[4096], output_path[4096];
+    if (qwen_session_backend_socket_path(session_id, backend_path, sizeof(backend_path)) != 0 ||
+        qwen_session_output_socket_path(session_id, output_path, sizeof(output_path)) != 0) {
+        atomic_store_explicit(&session.metadata->status, QWEN_SESSION_READY,
+                              memory_order_release);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    int output_sock = connect_uds(output_path);
+    int uds_sock = output_sock >= 0 ? connect_uds(backend_path) : -1;
+    if (output_sock >= 0) close(output_sock);
+    if (uds_sock < 0) {
+        fprintf(stderr, "[Input Frontend] Session backend and output frontend must be running.\n");
+        atomic_store_explicit(&session.metadata->status, QWEN_SESSION_READY,
+                              memory_order_release);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        qwen_session_close(&session);
+        return 1;
+    }
+
+    memcpy(session.tokens + start_offset, token_ids,
+           (size_t)token_count * sizeof(uint32_t));
+    atomic_store_explicit(&session.metadata->end_offset, start_offset + token_count,
+                          memory_order_release);
+    atomic_store_explicit(&session.metadata->status, QWEN_SESSION_PROMPT_READY,
+                          memory_order_release);
 
     UDSControlFrame frame;
     frame.cmd = UDS_CMD_SUBMIT_PROMPT;
     frame.session_id = session_id;
     frame.token_count = token_count;
-    frame.shm_offset = 0;
+    frame.history_offset = start_offset;
 
-    send_control_frame(uds_sock, &frame);
-    printf("[Input Frontend] Control frame sent. SHM populated.\n");
+    if (send_control_frame(uds_sock, &frame) != (int)sizeof(frame)) {
+        perror("[Input Frontend] Failed to send control frame");
+        atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
+                              memory_order_release);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        close(uds_sock);
+        qwen_session_close(&session);
+        return 1;
+    }
+    printf("[Input Frontend] Appended prompt at token offset %llu for session %016llX.\n",
+           (unsigned long long)start_offset, (unsigned long long)session_id);
 
     close(uds_sock);
+    qwen_session_close(&session);
     return 0;
 }

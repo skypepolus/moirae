@@ -23,7 +23,8 @@ QWEN_BACKEND_SOURCES = \
 	$(SRC_QWEN)/backend/metal_bridge_qwen.m \
 	$(SRC_SHARED)/shm_utils.c \
 	$(SRC_SHARED)/uds_server.c \
-	$(SRC_SHARED)/uds_client.c
+	$(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/qwen_session.c
 QWEN_COMMON_KERNEL_SOURCES = \
 	$(QWEN_KERNEL_DIR)/common/qwen_attention.metal \
 	$(QWEN_KERNEL_DIR)/common/qwen_gemm_common.metal \
@@ -38,13 +39,15 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 .PHONY: all qwen_all prep qwen_backend qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
-	test_qwen_cpu_q4_dequant \
+	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache \
+	qwen_session_create qwen_session_status qwen_shutdown \
 	qwen_input_frontend qwen_output_frontend qwen_kernels \
 	qwen_kernels_fp16 qwen_kernels_q8_0 clean
 
 all: qwen_all
 
-qwen_all: prep qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m qwen_input_frontend qwen_output_frontend
+qwen_all: prep qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
+	qwen_input_frontend qwen_output_frontend qwen_session_create qwen_session_status qwen_shutdown
 
 prep:
 	mkdir -p $(BUILD_DIR)
@@ -118,6 +121,7 @@ $(Q4_K64_DIR)/qwen_kernels_metal4.metallib: $(QWEN_COMMON_KERNEL_SOURCES) \
 $(FP16_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_fp16.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h \
 		$(FP16_DIR)/qwen_kernels.metallib $(FP16_DIR)/qwen_kernels_metal4.metallib | $(FP16_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -127,6 +131,7 @@ $(FP16_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 $(Q8_0_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q8_0.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h \
 		$(Q8_0_DIR)/qwen_kernels.metallib $(Q8_0_DIR)/qwen_kernels_metal4.metallib | $(Q8_0_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -140,6 +145,7 @@ qwen_backend_q8_0: $(Q8_0_DIR)/qwen_backend
 $(Q4_K_M_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h \
 		$(Q4_K_M_DIR)/qwen_kernels.metallib $(Q4_K_M_DIR)/qwen_kernels_metal4.metallib | $(Q4_K_M_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -151,6 +157,7 @@ qwen_backend_q4_k_m: $(Q4_K_M_DIR)/qwen_backend
 $(Q4_K_M_DIR)/qwen_backend_validate: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h \
 		$(Q4_K_M_DIR)/qwen_kernels.metallib $(Q4_K_M_DIR)/qwen_kernels_metal4.metallib | $(Q4_K_M_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) $(SRC_QWEN)/backend/qwen_precision_q4_k_m.c \
@@ -163,7 +170,8 @@ $(Q4_CPU_PIPELINE_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(Q4_CPU_PIPELINE_SOURCE_DIR)/qwen_cpu_q4_dequant.c \
 		$(Q4_CPU_PIPELINE_SOURCE_DIR)/qwen_cpu_q4_dequant.h \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h $(Q4_CPU_PIPELINE_DIR)/qwen_kernels.metallib \
+		include/shm_ipc_protocol.h include/qwen_session.h \
+		$(Q4_CPU_PIPELINE_DIR)/qwen_kernels.metallib \
 		$(Q4_CPU_PIPELINE_DIR)/qwen_kernels_metal4.metallib | $(Q4_CPU_PIPELINE_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_CPU_WEIGHT_PIPELINE \
 		-I$(Q4_CPU_PIPELINE_SOURCE_DIR) $(LDFLAGS) \
@@ -177,7 +185,8 @@ qwen_backend_q4_cpu_weight_pipeline: $(Q4_CPU_PIPELINE_DIR)/qwen_backend
 $(Q4_K64_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m_k64.c \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h $(Q4_K64_DIR)/qwen_kernels.metallib \
+		include/shm_ipc_protocol.h include/qwen_session.h \
+		$(Q4_K64_DIR)/qwen_kernels.metallib \
 		$(Q4_K64_DIR)/qwen_kernels_metal4.metallib | $(Q4_K64_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -189,7 +198,8 @@ qwen_backend_q4_k_m_k64: $(Q4_K64_DIR)/qwen_backend
 $(Q4_K64_DIR)/qwen_backend_validate: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m_k64.c \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h $(Q4_K64_DIR)/qwen_kernels.metallib \
+		include/shm_ipc_protocol.h include/qwen_session.h \
+		$(Q4_K64_DIR)/qwen_kernels.metallib \
 		$(Q4_K64_DIR)/qwen_kernels_metal4.metallib | $(Q4_K64_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) $(SRC_QWEN)/backend/qwen_precision_q4_k_m_k64.c \
@@ -204,6 +214,35 @@ test_qwen_cpu_q4_dequant: | $(Q4_CPU_PIPELINE_DIR)
 		-o $(Q4_CPU_PIPELINE_DIR)/test_qwen_cpu_q4_dequant
 	$(Q4_CPU_PIPELINE_DIR)/test_qwen_cpu_q4_dequant
 
+test_qwen_session: tests/test_qwen_session.c shared/qwen_session.c \
+		include/qwen_session.h | prep
+	$(CC) $(CFLAGS) tests/test_qwen_session.c shared/qwen_session.c \
+		-o $(BUILD_DIR)/test_qwen_session
+	$(BUILD_DIR)/test_qwen_session
+
+test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
+	python3 tests/test_qwen_output.py
+
+test_qwen_kv_cache: | prep
+	$(CC) $(CFLAGS) tests/test_qwen_kv_cache.c shared/shm_utils.c \
+		-o $(BUILD_DIR)/test_qwen_kv_cache
+	$(BUILD_DIR)/test_qwen_kv_cache
+
+qwen_session_create: tools/qwen_session_create.c shared/qwen_session.c \
+		include/qwen_session.h | prep
+	$(CC) $(CFLAGS) tools/qwen_session_create.c shared/qwen_session.c \
+		-o $(BUILD_DIR)/qwen_session_create
+
+qwen_session_status: tools/qwen_session_status.c shared/qwen_session.c \
+		include/qwen_session.h | prep
+	$(CC) $(CFLAGS) tools/qwen_session_status.c shared/qwen_session.c \
+		-o $(BUILD_DIR)/qwen_session_status
+
+qwen_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		include/shm_ipc_protocol.h include/qwen_session.h | prep
+	$(CC) $(CFLAGS) tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		-o $(BUILD_DIR)/qwen_shutdown
+
 # Preserve the original target and executable path as an FP16 compatibility alias.
 qwen_backend: $(FP16_DIR)/qwen_backend | prep
 	cp $< $(BUILD_DIR)/qwen_backend
@@ -213,6 +252,7 @@ qwen_input_frontend:
 		$(SRC_QWEN)/frontend/input_qwen.c \
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/qwen_session.c \
 		-o $(BUILD_DIR)/qwen_input_frontend
 
 qwen_output_frontend:
@@ -221,6 +261,7 @@ qwen_output_frontend:
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
 		$(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c \
 		-o $(BUILD_DIR)/qwen_output_frontend
 
 qwen_kernels_fp16: $(FP16_DIR)/qwen_kernels.metallib
@@ -232,6 +273,8 @@ qwen_kernels: qwen_kernels_fp16
 clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
+	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
+		$(BUILD_DIR)/qwen_shutdown $(BUILD_DIR)/test_qwen_kv_cache $(BUILD_DIR)/qwen_session_status
 	rm -f $(FP16_DIR)/*.air $(FP16_DIR)/*.metallib $(FP16_DIR)/qwen_backend
 	rm -f $(Q8_0_DIR)/*.air $(Q8_0_DIR)/*.metallib $(Q8_0_DIR)/qwen_backend
 	rm -f $(Q4_K_M_DIR)/*.air $(Q4_K_M_DIR)/*.metallib $(Q4_K_M_DIR)/qwen_backend \

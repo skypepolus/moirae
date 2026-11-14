@@ -60,7 +60,7 @@ kernel void qwen_rmsnorm(
 kernel void qwen_rope(
     device half*                 q            [[buffer(0)]], // [H_q, d_h]
     device half*                 k            [[buffer(1)]], // [H_kv, d_h]
-    constant uint&               pos          [[buffer(2)]],
+    constant ulong&              pos          [[buffer(2)]],
     constant uint&               H_q          [[buffer(3)]], // 40
     constant uint&               H_kv         [[buffer(4)]], // 8
     constant float&              theta_base   [[buffer(5)]], // 1000000.0f
@@ -282,7 +282,7 @@ kernel void qwen_fused_residual_rmsnorm(
 kernel void qwen_rope_batched(
     device half*                 q            [[buffer(0)]],
     device half*                 k            [[buffer(1)]],
-    constant uint&               base_pos     [[buffer(2)]],
+    constant ulong&              base_pos     [[buffer(2)]],
     constant uint&               H_q          [[buffer(3)]],
     constant uint&               H_kv         [[buffer(4)]],
     constant float&              theta_base   [[buffer(5)]],
@@ -294,7 +294,7 @@ kernel void qwen_rope_batched(
     if (d >= 64 || t >= M) return;
 
     float freq = 1.0f / pow(theta_base, float(d * 2) / 128.0f);
-    float angle = float(base_pos + t) * freq;
+    float angle = float(base_pos + ulong(t)) * freq;
     float cos_val = cos(angle);
     float sin_val = sin(angle);
 

@@ -19,8 +19,6 @@ int setup_uds_server(const char* socket_path) {
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
 
-    unlink(socket_path);
-
     if (bind(sock, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
         perror("bind failed");
         close(sock);

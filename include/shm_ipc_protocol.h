@@ -8,22 +8,21 @@
 typedef enum {
     UDS_CMD_SUBMIT_PROMPT = 0x01, //[cite: 1]
     UDS_CMD_ECHO_TOKEN    = 0x02, //[cite: 1]
-    UDS_CMD_FREE_SESSION  = 0x04  //[cite: 1]
+    UDS_CMD_FREE_SESSION  = 0x04, //[cite: 1]
+    UDS_CMD_SHUTDOWN      = 0x08,
+    UDS_CMD_ECHO_EOS      = 0x10
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket
 typedef struct __attribute__((packed)) {
     uint32_t cmd;           // UDSCmdType[cite: 1]
-    uint32_t session_id;    // Agent / Session identifier[cite: 1]
-    uint32_t token_count;   // Token count in ring buffer[cite: 1]
-    uint32_t shm_offset;    // Offset in SHM token ring[cite: 1]
+    uint64_t session_id;    // Agent / Session identifier[cite: 1]
+    union {
+        uint32_t token_count; // Number of newly appended tokens
+        uint32_t token_id;    // EOS token for UDS_CMD_ECHO_EOS
+    };
+    uint64_t history_offset;// Absolute token offset in session history[cite: 1]
 } UDSControlFrame; //[cite: 1]
-
-typedef struct {
-    uint64_t session_id; //[cite: 1]
-    uint32_t seq_index;  //[cite: 1]
-    uint32_t token_id;   //[cite: 1]
-} SHMTokenSlot; //[cite: 1]
 
 // AOT Binary Header Layout
 typedef struct __attribute__((packed)) {

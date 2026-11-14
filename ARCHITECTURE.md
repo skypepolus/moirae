@@ -8,15 +8,15 @@ A multi-process, low-latency LLM inference engine written in C and Metal, design
 
 
 
-The engine decouples tokenization, execution, and de-tokenization into distinct processes. Inter-process control signaling uses Unix Domain Sockets (UDS) with Plain Old Data (POD) structs, while heavy tensor payloads (tokens and Key-Value caches) reside in zero-copy POSIX Shared Memory (SHM).
+The engine decouples tokenization, execution, and de-tokenization into distinct processes. UDS POD frames carry control notifications; each session's token history and context metadata are stored in file-backed shared mappings under `~/.moirae/session/<16-hex-session-id>/`. Each session backend uses a temporary file-backed KV mapping for its 32,768-token context.
 
 ```text
 +-----------------------------------------------------------------------------------+
 |                                 INPUT FRONTEND                                    |
 |  - C/POSIX Process                                                                |
 |  - Zero-allocation AOT Radix-Trie Tokenizer                                       |
-|  - Tokenizes each submitted prompt and writes Token IDs to SHM                    |
-|  - Writes Token IDs to SHM Input Ring Buffer                                      |
+|  - Tokenizes each submitted prompt and appends token IDs to session history       |
+|  - Publishes the absolute history offset through a UDS control frame             |
 +-----------------------------------------------------------------------------------+
                                    |
                                    | UDS Signal (POD Control Frame: < 3 us)
@@ -25,8 +25,9 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 |                            INFERENCE KERNEL BACKEND                               |
 |  - C Engine + Native Metal Compute Pipelines                                      |
 |  - Binds 16 KB Page-Aligned AOT FP16 or Q8_0 Weights via mmap                     |
-|  - Binds POSIX SHM KV Cache directly to MTLBuffer (Zero-Copy)                     |
-|  - Implements MRU (Size 1) Session Tracking for O(1) Context Resets               |
+|  - Binds temporary file-backed KV cache directly to MTLBuffer (Zero-Copy)          |
+|  - Replays history from metadata start offset into a local, bounded KV context    |
+|  - Stops and records status at the context or history-storage limit               |
 +-----------------------------------------------------------------------------------+
                                    |
                                    | UDS Signal (Stream Token Ready)
@@ -142,12 +143,8 @@ recent full-run measurements were about 7.1–7.3 tokens/s. See
 
 
 
-To eliminate the friction of Paged KV Block Tables and Copy-on-Write (CoW) allocation logic, the engine tracks a single active execution session:
-
-* **Continuous Interaction:** If an incoming UDS control signal matches the `active_session_id`, the backend bypasses the pre-fill phase, appends only the new tokens to the existing KV cache, and achieves near-instant Time-to-First-Token (TTFT).
-
-
-* **Context Switching:** If a new `session_id` is detected, the engine performs an $O(1)$ wipe of the logical KV sequence index and triggers a full parallel pre-fill for the new sequence.
+Each backend serves one session and retains its local KV context between prompts.
+On restart it replays the selected history into a new temporary KV cache.
 
 
 
@@ -155,9 +152,8 @@ To eliminate the friction of Paged KV Block Tables and Copy-on-Write (CoW) alloc
 
 
 
-The current frontend tokenizes and submits each prompt through the shared-memory
-ring and UDS control frame. Persisting multi-tenant conversation histories and
-concatenating prior turns when switching sessions remain future work.
+The input frontend appends tokens to the selected session's history and submits
+a UDS control frame to that session's backend.
 
 ### F. Grouped-Query Attention
 
@@ -167,7 +163,58 @@ query head, with each lane handling four dimensions. This avoids shared-memory
 reductions and per-key threadgroup barriers. The batched kernel still traverses
 visible keys serially; tiled MPP attention is a future optimization.
 
-## 4. IPC Framing Protocol (`shm_ipc_protocol.h`)
+## 4. Session History and IPC Protocol
+
+The session directory contains `context.meta` and `history.tokens`. The metadata
+layout and status values are defined in `include/qwen_session.h`; token IDs are
+stored as `uint32_t` values in `history.tokens`. `start_offset` and `end_offset`
+are absolute token indexes, with the end exclusive. The input frontend appends
+at `end_offset`. On a request or restart, the backend replays the selected
+history range beginning at `start_offset`, limited to 32,768 tokens. KV slots
+are packed from zero while RoPE uses the absolute history position.
+The atomic owner field packs the current writer role and PID. Input claims it
+while appending; the backend atomically takes it before inference. A coordinator
+recovering a crashed process must clear a stale owner while the backend is
+stopped.
+Backend PID and KV-cache path are stored in the metadata under its file lock.
+The history model and latest successfully started backend precision are also
+protected by this lock. New histories are labeled `qwen2.5-32b` with precision
+unset; same-model precision changes are permitted, while a different model
+requires explicit history conversion and relabeling while all session processes
+are stopped. Qwen processes reject histories labeled for another model.
+The backend holds `backend.lock` for its lifetime; status checks use this lock
+for liveness rather than trusting a potentially stale or reused PID. A crash
+can leave the recorded PID and cache path behind. The backend refuses to
+overwrite a remaining stale cache. Versions 2 and 3 metadata are upgraded when
+opened after older session processes are stopped; history, offsets, and version
+3 backend recovery data are preserved. Upgraded histories are labeled
+`qwen2.5-32b` with unknown precision until the next successful backend startup.
+Each running backend also links
+`~/.moirae/session/qwen/32b/<precision>/<pid>` to its session directory. The
+link is removed on clean exit, but can remain after a crash; consult session
+metadata and `backend.lock` before treating an entry as live.
+The `qwen_session_create` helper reserves a new session directory atomically,
+initializes its metadata and token-history mapping, and prints its unique
+16-digit hexadecimal ID.
+
+The backend exits after setting a terminal context-full or storage-full status.
+An external coordinator can enlarge `history.tokens`, advance `start_offset`,
+and restart the backend. Coordinator changes must be made while the backend is
+stopped.
+
+UDS frames notify the backend and output frontend that shared history changed;
+they no longer refer to ring-buffer slots. When the model samples an EOS token,
+the backend sends its token ID in a separate output notification so the frontend
+prints the marker; EOS notifications do not append to history.
+Each session has its own `backend.sock` and `output.sock`, owned by its backend
+and output frontend. The input frontend checks both endpoints before appending
+a prompt and notifying the backend.
+`UDS_CMD_SHUTDOWN` is sent to the backend after prompt submission stops. Once
+any active request finishes, the backend synchronously flushes its active token
+history and metadata mappings with `msync(MS_SYNC)`, then sends the shutdown
+command to the session's output socket. The output frontend flushes its session
+mapping before exiting. The backend deletes its uniquely named `/tmp` KV file
+on clean exit. Crashes can leave stale temporary files and socket paths.
 
 
 
@@ -184,22 +231,17 @@ visible keys serially; tiled MPP attention is a future optimization.
 typedef enum {
     UDS_CMD_SUBMIT_PROMPT = 0x01, //
     UDS_CMD_ECHO_TOKEN    = 0x02, //
-    UDS_CMD_FREE_SESSION  = 0x04  //
+    UDS_CMD_FREE_SESSION  = 0x04, //
+    UDS_CMD_SHUTDOWN      = 0x08
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket
 typedef struct __attribute__((packed)) {
     uint32_t cmd;           // UDSCmdType
-    uint32_t session_id;    // Agent / Session identifier
-    uint32_t token_count;   // Token count in ring buffer
-    uint32_t shm_offset;    // Offset in SHM token ring
+    uint64_t session_id;    // Session identifier
+    uint32_t token_count;   // Newly appended token count
+    uint64_t history_offset;// Absolute token offset in session history
 } UDSControlFrame; //
-
-typedef struct {
-    uint64_t session_id; //
-    uint32_t seq_index;  //
-    uint32_t token_id;   //
-} SHMTokenSlot; //
 
 #endif //
 

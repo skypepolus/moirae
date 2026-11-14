@@ -4,7 +4,44 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <stdint.h>
 #include "shm_ipc_protocol.h"
+
+int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size) {
+    uint64_t random_value;
+    arc4random_buf(&random_value, sizeof(random_value));
+    int n = snprintf(path, path_size, "/tmp/moirae-kv-%016llX-%016llX",
+                     (unsigned long long)session_id, (unsigned long long)random_value);
+    if (n < 0 || (size_t)n >= path_size) {
+        fprintf(stderr, "[KV] Temporary cache path is too long.\n");
+        return -1;
+    }
+    return 0;
+}
+
+void* create_temp_kv_cache(const char* path, size_t size, int* created) {
+    if (!path || !created || size == 0) {
+        fprintf(stderr, "[KV] Invalid temporary cache path or size.\n");
+        return NULL;
+    }
+    *created = 0;
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0) {
+        perror("[KV] Failed to create temporary cache");
+        return NULL;
+    }
+    *created = 1;
+    void* ptr = MAP_FAILED;
+    if (ftruncate(fd, (off_t)size) != 0) {
+        perror("[KV] Failed to size temporary cache");
+    } else {
+        ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (ptr == MAP_FAILED) perror("[KV] Failed to map temporary cache");
+    }
+    close(fd);
+    if (ptr == MAP_FAILED) return NULL;
+    return ptr;
+}
 
 void* create_shared_memory(const char* name, size_t size, int* fd_out) {
     int fd = shm_open(name, O_CREAT | O_RDWR, 0666);

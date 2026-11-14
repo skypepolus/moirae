@@ -294,7 +294,7 @@ void metal_dispatch_fused_residual_rmsnorm_batched(
 void metal_dispatch_rope_batched(
     void* q_buf, 
     void* k_buf, 
-    uint32_t pos, 
+    uint64_t pos,
     uint32_t H_q, 
     uint32_t H_kv, 
     float theta_base, 
@@ -304,7 +304,7 @@ void metal_dispatch_rope_batched(
     [active_encoder setComputePipelineState:pso_rope_batched];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
-    [active_encoder setBytes:&pos length:sizeof(uint32_t) atIndex:2];
+    [active_encoder setBytes:&pos length:sizeof(uint64_t) atIndex:2];
     [active_encoder setBytes:&H_q length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&theta_base length:sizeof(float) atIndex:5];
@@ -598,12 +598,12 @@ void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_rope(void* q_buf, void* k_buf, uint32_t pos, uint32_t H_q, uint32_t H_kv, float theta_base) {
+void metal_dispatch_rope(void* q_buf, void* k_buf, uint64_t pos, uint32_t H_q, uint32_t H_kv, float theta_base) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_rope];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
-    [active_encoder setBytes:&pos length:sizeof(uint32_t) atIndex:2];
+    [active_encoder setBytes:&pos length:sizeof(uint64_t) atIndex:2];
     [active_encoder setBytes:&H_q length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&theta_base length:sizeof(float) atIndex:5];

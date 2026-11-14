@@ -31,7 +31,7 @@ void metal_dispatch_embed(
 // Kernel Dispatches
 void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim);
 void metal_dispatch_fused_residual_rmsnorm(void* residual, void* out_norm, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim);
-void metal_dispatch_rope(void* q_buf, void* k_buf, uint32_t pos, uint32_t H_q, uint32_t H_kv, float theta_base);
+void metal_dispatch_rope(void* q_buf, void* k_buf, uint64_t pos, uint32_t H_q, uint32_t H_kv, float theta_base);
 void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv);
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len);
 void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N);
@@ -88,7 +88,7 @@ void metal_dispatch_fused_residual_rmsnorm_batched(
 void metal_dispatch_rope_batched(
     void* q_buf, 
     void* k_buf, 
-    uint32_t pos, 
+    uint64_t pos,
     uint32_t H_q, 
     uint32_t H_kv, 
     float theta_base, 
