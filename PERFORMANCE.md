@@ -59,6 +59,61 @@ decode was unchanged, as expected. It remains slower than Q8_0 in this sample
 exploratory single-run results, not a stable ranking; the short comparison had
 no repetitions or warm-up.
 
+### Q4_K_M larger token tile (experimental)
+
+The default Q4_K_M MPP tile handles 64 tokens × 64 output columns, staging
+each dequantized weight tile for those token rows. An opt-in 128-token ×
+32-output-column tile reduces the number of prompt-row tiles from 15 to 8 for
+this 954-token prompt. It does **not** make a weight tile resident for the
+entire prompt; each tile is still staged again for the next token group. The
+experimental tile uses 18 KiB of threadgroup memory, within the M5 Max's limit.
+This describes kernel-level staging; physical DRAM transactions were not
+measured, so device-cache hits may already avoid some repeated DRAM reads.
+Because the output tile also changes from 64 to 32 columns, this tests a
+different tile shape as well as greater token reuse.
+
+One warm-up and five fresh-context trials per variant, with the same 954-token
+prompt and 32-token generation cap, measured:
+
+| Q4_K_M MPP tile | Prefill samples (tok/s; median) | Median TTFT (ms) | Decode samples (tok/s; median) |
+| --- | --- | ---: | --- |
+| Default 64×64 | 193.27, 192.39, 192.53, 186.91, 187.06 (**192.39**) | 4,958.64 | 10.47, 10.47, 10.39, 10.28, 10.35 (**10.39**) |
+| Experimental 128×32 | 326.75, 325.87, 312.01, 301.77, 300.00 (**312.01**) | 3,057.63 | 10.48, 10.47, 10.46, 10.43, 10.42 (**10.46**) |
+
+The experimental median was 62% higher for prefill, with no meaningful decode
+change. A separate same-prompt A/B smoke run produced identical 32-token
+sequences. Both five-run groups declined over time, and the variants were run
+in blocks rather than interleaved, so repeat under controlled thermal
+conditions before treating the exact gain as stable. Enable the prototype with
+`MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=1`; the default tile remains unchanged.
+
+#### Weight-first iteration strategy
+
+For a dense layer, prefill computes `Y[M,N] = X[M,K] × W[N,K]^T`. A
+token-first loop handles each prompt token through the weight matrix before
+moving to the next, exposing little explicit cross-token reuse. A weight-first
+tile instead loads and dequantizes one `K_TILE × OUTPUT_TILE` weight block,
+then applies it to several token rows before moving on. This can reduce
+repeated Q4 unpacking and threadgroup staging while keeping the same matrix
+multiplication.
+
+The Q4_K_M kernel implements this reuse within each threadgroup. Its default
+tile covers 64 tokens × 64 output columns, with K processed in chunks of 32:
+each decoded FP16 weight tile is reused across those 64 token rows. The
+experimental 128 × 32 tile raises reuse to 128 token rows while narrowing the
+output tile. Threadgroups for different prompt tiles cannot share threadgroup
+memory, so the same weights are decoded and staged again for the next token
+tile; GPU cache behavior may reduce actual device-memory traffic.
+
+The tile dimensions trade reuse against scratch space and parallelism. The
+default needs about 20 KiB for its FP32 output tile and FP16 weight tile; the
+128 × 32 variant needs about 18 KiB. A 128 × 64 shape would need about 36 KiB,
+exceeding the M5 Max's 32 KiB threadgroup-memory limit. Processing the whole
+prompt with one resident weight tile would also reduce independent
+threadgroups or require more accumulation storage. The 128 × 32 benchmark
+above is therefore a reuse-versus-tiling experiment, not evidence that each
+weight is fetched from DRAM exactly once.
+
 ### Tiled MPP attention (experimental)
 
 An opt-in Metal 4 attention kernel uses MPP for tiled QKᵀ and PV products with
@@ -168,6 +223,10 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
 - **Separate prefill and decode.** Decode remains largely memory-bandwidth
   bound; tensor-core GEMM changes that help large batches do not necessarily
   improve single-token generation.
+- **Precision rankings are phase-dependent.** In the 954-token comparison,
+  Q4_K_M prefill was about 2.8× slower than FP16, but decode was about 1.5×
+  faster. Compare both phases when choosing a format; Q8_0's prefill ranking
+  remains uncertain because its sequential samples declined during the run.
 - **Benchmark with repeated, matched runs.** Warm up first, alternate variants,
   repeat at least five times, control generated-token counts, and report
   medians plus prompt and generation lengths. Avoid interpreting a single
@@ -219,6 +278,8 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   of the direct-read default. Q8_0 continues to stage dequantized weights.
 - Q4_K_M uses staged Metal 4 MPP for prefill batches `M >= 64`; smaller
   batches and unsupported devices use legacy SIMD-group GEMM.
+- `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=1` enables the experimental Q4_K_M
+  128×32 MPP tile; the default remains 64×64.
 - Tiled MPP attention is experimental, opt-in with
   `MOIRAE_QWEN_MPP_ATTENTION=1`, and falls back when unavailable or when
   `M < 64`.

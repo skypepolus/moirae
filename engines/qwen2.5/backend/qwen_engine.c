@@ -6,6 +6,7 @@
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
 #include "qwen_weights.h"
+#include "qwen_precision.h"
 #include <sys/time.h>
 #include <stdalign.h>
 
@@ -15,6 +16,32 @@ static double get_time_sec(void) {
     return tv.tv_sec + tv.tv_usec * 1e-6;
 }
 
+#if defined(QWEN_Q4_K64_VALIDATION)
+static int qwen_validation_dump(const char* suffix, const void* data, size_t size) {
+    const char* prefix = getenv("MOIRAE_QWEN_VALIDATION_PREFIX");
+    if (!prefix || !prefix[0]) return 0;
+
+    char path[4096];
+    int path_length = snprintf(path, sizeof(path), "%s.%s", prefix, suffix);
+    if (path_length < 0 || (size_t)path_length >= sizeof(path)) {
+        fprintf(stderr, "[Validation] Output path is too long.\n");
+        return -1;
+    }
+
+    FILE* file = fopen(path, "wb");
+    if (!file) {
+        perror("[Validation] Failed to open output");
+        return -1;
+    }
+    size_t written = fwrite(data, 1, size, file);
+    int close_status = fclose(file);
+    if (written != size || close_status != 0) {
+        fprintf(stderr, "[Validation] Failed to write %s.\n", path);
+        return -1;
+    }
+    return 0;
+}
+#endif
 
 // External declarations from shared utilities
 void* create_shared_memory(const char* name, size_t size, int* fd_out);
@@ -71,6 +98,18 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M, 
         metal_dispatch_gemm_batched(s->batched_q, s->batched_norm, s->mtl_weights_buffer,
                                     lw->wq.offset, M, 5120, 5120,
                                     lw->bq.offset, lw->bq.size_bytes > 0, lw->wq.ggml_type);
+#if defined(QWEN_Q4_K64_VALIDATION)
+        if (l == 0 && getenv("MOIRAE_QWEN_VALIDATION_PREFIX")) {
+            metal_commit_and_wait();
+            fprintf(stderr, "[Validation] Layer 0 Q weight type: %u\n", lw->wq.ggml_type);
+            if (qwen_validation_dump(
+                    "qproj",
+                    metal_buffer_contents(s->batched_q),
+                    (size_t)M * 5120 * sizeof(uint16_t)) != 0) {
+                exit(1);
+            }
+        }
+#endif
         metal_dispatch_gemm_batched(s->batched_k, s->batched_norm, s->mtl_weights_buffer,
                                     lw->wk.offset, M, 1024, 5120,
                                     lw->bk.offset, lw->bk.size_bytes > 0, lw->wk.ggml_type);
@@ -127,7 +166,7 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
     for (uint32_t l = 0; l < 64; l++) {
         const QwenLayerWeights* lw = &s->model_weights->layers[l];
 
-        // 1. Q, K, V projections passing lw->*.ggml_type
+        // 1. Q, K, V projections use the precision provider linked into this backend.
         metal_dispatch_gemv_offset(s->q_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->wq.offset, 5120, 5120,
                                    lw->bq.offset, lw->bq.size_bytes > 0 ? 1 : 0, lw->wq.ggml_type);
         metal_dispatch_gemv_offset(s->k_buf, s->norm_out, 0, s->mtl_weights_buffer, lw->wk.offset, 5120, 1024,
@@ -194,7 +233,7 @@ int main(void) {
 
     // 2. Build Compute Pipelines
     printf("[Backend] Compiling Metal Shaders (AIR -> Apple Silicon Machine Code)...\n");
-    if (metal_build_pipelines("build/qwen2.5/qwen_kernels.metallib") < 0) {
+    if (metal_build_pipelines(qwen_metallib_path) < 0) {
         fprintf(stderr, "[Backend] Failed to initialize Metal compute pipelines.\n");
         return 1;
     }
@@ -207,17 +246,26 @@ int main(void) {
         return 1;
     }
 
-    char weights_path[512];
-    snprintf(weights_path, sizeof(weights_path),
-             "%s/Models/compiled/moirae/Qwen2.5-Coder-32B-Instruct/qwen_weights_aot.bin",
-             home_dir);
+    char default_weights_path[4096];
+    int weights_path_length = snprintf(default_weights_path, sizeof(default_weights_path),
+                                       "%s/.moirae/bin/qwen2.5/32b/%s/qwen_weights_aot.bin",
+                                       home_dir, qwen_weight_format);
+    if (weights_path_length < 0 || (size_t)weights_path_length >= sizeof(default_weights_path)) {
+        fprintf(stderr, "[Backend] Default AOT weights path is too long.\n");
+        return 1;
+    }
+    const char* weights_path = getenv("MOIRAE_QWEN_WEIGHTS");
+    if (!weights_path || !weights_path[0]) {
+        weights_path = default_weights_path;
+    }
 
     size_t weights_size = 0;
     void* weights_map = map_readonly_aot_file(weights_path, &weights_size);
     if (!weights_map) {
-        fprintf(stderr, "[Backend] Failed to mmap AOT weights.\n");
+        fprintf(stderr, "[Backend] Failed to mmap AOT weights from %s.\n", weights_path);
         return 1;
     }
+    printf("[Backend] Linked precision provider: %s\n", qwen_weight_format);
 
     QwenForwardState fstate;	
     fstate.mtl_weights_buffer = metal_bind_buffer_no_copy(weights_map, weights_size);
@@ -353,6 +401,9 @@ int main(void) {
                 next_token = sample_next_token(&fstate, logits, out_token_id);
                 current_seq_len++;
             } else {
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+                metal_enable_cpu_weight_pipeline(prompt_tokens);
+#endif
                 // 1. Copy batch token IDs to shared GPU staging memory
                 uint32_t* prompt_ids_ptr = (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
                 for (uint32_t i = 0; i < prompt_tokens; i++) {
@@ -378,11 +429,18 @@ int main(void) {
 										   model_weights.lm_head.offset, 
 										   5120, 
 										   152064, 
-										   0, 0, 
-										   model_weights.lm_head.ggml_type);
+										   0, 0, model_weights.lm_head.ggml_type);
 
                 metal_dispatch_argmax(out_token_id, logits, 152064);
                 metal_commit_and_wait();
+#if defined(QWEN_Q4_K64_VALIDATION)
+                if (qwen_validation_dump(
+                        "logits",
+                        metal_buffer_contents(logits),
+                        152064 * sizeof(uint16_t)) != 0) {
+                    return 1;
+                }
+#endif
 
                 next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
                 current_seq_len += prompt_tokens;
@@ -395,6 +453,7 @@ int main(void) {
 
             printf("[Backend] Pre-fill complete: %u tokens in %.3f s (%.2f tok/s | TTFT: %.2f ms)\n",
                    prompt_tokens, prefill_elapsed, prefill_tok_per_sec, ttft_ms);
+            fflush(stdout);
 
             // =====================================================================
             // AUTOREGRESSIVE DECODE PHASE (M = 1)
@@ -402,12 +461,22 @@ int main(void) {
             const uint32_t EOS_ENDOFTEXT = 151643;
             const uint32_t EOS_IM_END    = 151645;
             uint32_t generated_tokens = 0;
-            const uint32_t MAX_GEN_TOKENS = 512;
+            uint32_t max_gen_tokens = 512;
+            const char* max_gen_tokens_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
+            if (max_gen_tokens_env && max_gen_tokens_env[0]) {
+                char* end = NULL;
+                unsigned long parsed = strtoul(max_gen_tokens_env, &end, 10);
+                if (!end || *end || parsed == 0 || parsed > 512) {
+                    fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; expected 1-512.\n");
+                    return 1;
+                }
+                max_gen_tokens = (uint32_t)parsed;
+            }
 
 			// Inside the execution block before while (next_token != ...):
 			double decode_start = get_time_sec();
 
-            while (next_token != EOS_ENDOFTEXT && next_token != EOS_IM_END && generated_tokens < MAX_GEN_TOKENS) {
+            while (next_token != EOS_ENDOFTEXT && next_token != EOS_IM_END && generated_tokens < max_gen_tokens) {
                 output_ring[generated_tokens].session_id = active_session_id;
                 output_ring[generated_tokens].seq_index  = current_seq_len;
                 output_ring[generated_tokens].token_id   = next_token;
@@ -423,7 +492,7 @@ int main(void) {
 				// Embed next token directly from the out_token_id GPU buffer
 				metal_dispatch_embed(fstate.hidden_state, fstate.mtl_weights_buffer,
 									model_weights.token_embd.offset, out_token_id, 5120,
-									model_weights.token_embd.ggml_type);
+                                    model_weights.token_embd.ggml_type);
 				metal_barrier();
 
 				// Forward 64 layers
@@ -445,6 +514,7 @@ int main(void) {
 
 			printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | ~%.1f GB/s DRAM BW)\n",
 				   generated_tokens, elapsed, tok_per_sec, bw_gb_s);
+            fflush(stdout);
 
             close(out_sock);
         }

@@ -30,7 +30,7 @@ typedef struct __attribute__((packed)) {
     char magic[4];
     uint32_t version;
     uint32_t vocab_size;
-    uint64_t reserved;
+    uint64_t string_pool_size;
     uint64_t off_offset_table;
     uint64_t off_string_pool;
     uint64_t off_trie;

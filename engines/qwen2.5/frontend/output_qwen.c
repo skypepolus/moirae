@@ -12,11 +12,25 @@ int server_receive_frame(int sock, UDSControlFrame* frame);
 
 int main() {
     // 1. Map the SAME AOT Vocabulary File
-    const char* vocab_path = "build/qwen2.5/qwen_vocab_aot.bin";
+    const char* home_dir = getenv("HOME");
+    if (!home_dir) {
+        fprintf(stderr, "[Output Frontend] HOME environment variable not set.\n");
+        return 1;
+    }
+
+    char vocab_path[4096];
+    int vocab_path_length = snprintf(vocab_path, sizeof(vocab_path),
+                                     "%s/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin",
+                                     home_dir);
+    if (vocab_path_length < 0 || (size_t)vocab_path_length >= sizeof(vocab_path)) {
+        fprintf(stderr, "[Output Frontend] AOT vocabulary path is too long.\n");
+        return 1;
+    }
+
     size_t vocab_size = 0;
     void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
     if (!vocab_map) {
-        fprintf(stderr, "[Output Frontend] Failed to map AOT vocab.\n");
+        fprintf(stderr, "[Output Frontend] Failed to map AOT vocab from %s.\n", vocab_path);
         return 1;
     }
 
@@ -24,7 +38,7 @@ int main() {
     
     // O(1) String lookup pointers[cite: 1]
     uint32_t* offset_table = (uint32_t*)((uint8_t*)vocab_map + header->off_offset_table);
-    char* string_pool = (char*)((uint8_t*)vocab_map + header->off_string_pool);
+    uint8_t* string_pool = (uint8_t*)vocab_map + header->off_string_pool;
 
     // 2. Map SHM Output Ring Buffer[cite: 1]
     size_t ring_buffer_size = 8192 * sizeof(SHMTokenSlot);
@@ -74,11 +88,18 @@ int main() {
 			default:
 				if (token_id < header->vocab_size) {
 					// Direct memory offset lookup for zero-allocation detokenization[cite: 1]
-					uint32_t str_offset = offset_table[token_id];
-					const char* token_str = string_pool + str_offset;
-					
-					// Stream to stdout
-					printf("%s", token_str);
+					uint64_t str_offset = offset_table[token_id];
+					uint64_t next_offset = (token_id + 1 < header->vocab_size)
+					    ? offset_table[token_id + 1]
+					    : header->string_pool_size;
+					if (next_offset <= str_offset || next_offset > header->string_pool_size) {
+					    fprintf(stderr, "[Output Frontend] Invalid AOT string offset for token %u.\n",
+					            token_id);
+					    break;
+					}
+
+					size_t token_length = (size_t)(next_offset - str_offset - 1);
+					fwrite(string_pool + str_offset, 1, token_length, stdout);
 				}
 				break;
 			}

@@ -18,14 +18,15 @@ void* metal_buffer_contents(void* buffer);
 // Execution Synchronization & Barriers
 void  metal_barrier(void);
 void  metal_commit_and_wait(void);
+void  metal_enable_cpu_weight_pipeline(uint32_t prompt_tokens);
 
 void metal_dispatch_embed(
     void* dst_buf, 
     void* weights_metal_buf, 
     uint64_t w_offset, 
     void* token_id_buf, 
-    uint32_t dim, 
-    uint32_t ggml_type
+    uint32_t dim,
+    uint32_t weight_type
 );
 // Kernel Dispatches
 void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim);
@@ -45,7 +46,7 @@ void metal_dispatch_gemv_offset(
     uint32_t N, 
     uint64_t bias_offset, 
     uint32_t has_bias,
-    uint32_t ggml_type
+    uint32_t weight_type
 );
 
 void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
@@ -59,8 +60,8 @@ void metal_dispatch_embed_batched(
     uint64_t w_offset, 
     void* prompt_ids_buf, 
     uint32_t prompt_tokens, 
-    uint32_t dim, 
-    uint32_t ggml_type
+    uint32_t dim,
+    uint32_t weight_type
 );
 
 void metal_dispatch_rmsnorm_batched(
@@ -125,7 +126,7 @@ void metal_dispatch_gemm_batched(
     uint32_t K,
     uint64_t bias_offset,
     uint32_t has_bias,
-    uint32_t ggml_type
+    uint32_t weight_type
 );
 
 #ifdef __cplusplus

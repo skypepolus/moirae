@@ -218,10 +218,27 @@ int main(int argc, char** argv) {
 			prompt);
 
     // 1. Map AOT Vocabulary File
-    const char* vocab_path = "build/qwen2.5/qwen_vocab_aot.bin";
+    const char* home_dir = getenv("HOME");
+    if (!home_dir) {
+        fprintf(stderr, "[Input Frontend] HOME environment variable not set.\n");
+        return 1;
+    }
+
+    char vocab_path[4096];
+    int vocab_path_length = snprintf(vocab_path, sizeof(vocab_path),
+                                     "%s/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin",
+                                     home_dir);
+    if (vocab_path_length < 0 || (size_t)vocab_path_length >= sizeof(vocab_path)) {
+        fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
+        return 1;
+    }
+
     size_t vocab_size = 0;
     void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
-    if (!vocab_map) return 1;
+    if (!vocab_map) {
+        fprintf(stderr, "[Input Frontend] Failed to map AOT vocab from %s.\n", vocab_path);
+        return 1;
+    }
 
     AOTVocabHeader* header = (AOTVocabHeader*)vocab_map;
     uint8_t* trie_base = (uint8_t*)vocab_map + header->off_trie;

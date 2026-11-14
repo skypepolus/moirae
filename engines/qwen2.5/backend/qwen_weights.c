@@ -3,6 +3,40 @@
 #include <string.h>
 #include "shm_ipc_protocol.h"
 #include "qwen_weights.h"
+#include "qwen_precision.h"
+
+static int is_matrix_weight(const char* name) {
+    static const char* const layer_weights[] = {
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "ffn_gate.weight",
+        "ffn_up.weight",
+        "ffn_down.weight"
+    };
+
+    if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "output.weight") == 0) {
+        return 1;
+    }
+
+    if (strncmp(name, "blk.", 4) != 0) {
+        return 0;
+    }
+
+    const char* layer_separator = strchr(name + 4, '.');
+    if (!layer_separator) {
+        return 0;
+    }
+
+    const char* tensor_name = layer_separator + 1;
+    for (size_t i = 0; i < sizeof(layer_weights) / sizeof(layer_weights[0]); i++) {
+        if (strcmp(tensor_name, layer_weights[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 int map_qwen_weights(void* weights_map, size_t total_size, QwenModelWeights* model) {
     if (!weights_map || !model) return -1;
@@ -25,6 +59,14 @@ int map_qwen_weights(void* weights_map, size_t total_size, QwenModelWeights* mod
 
     for (uint32_t i = 0; i < header->num_tensors; i++) {
         AOTTensorEntry* e = &entries[i];
+
+        if (is_matrix_weight(e->name) &&
+            e->ggml_type != qwen_weight_ggml_type &&
+            (!qwen_weight_ggml_type_alt || e->ggml_type != qwen_weight_ggml_type_alt)) {
+            fprintf(stderr, "[Weights] Fatal: Tensor %s uses GGML type %u; this %s backend requires type %u.\n",
+                    e->name, e->ggml_type, qwen_weight_format, qwen_weight_ggml_type);
+            return -1;
+        }
 
         // Bounds check
         if (e->offset + e->size_bytes > total_size) {

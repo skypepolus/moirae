@@ -1,4 +1,9 @@
 #include <metal_stdlib>
+#if defined(QWEN_METAL_USE_TENSOR)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
 using namespace metal;
 
 /* TODO to utilize metal::cooperative_matrix for M5 Neural Accelerator */
@@ -126,71 +131,52 @@ kernel void qwen_linear_gqa_decode(
     constant uint&               seq_len      [[buffer(4)]], // Active context tokens
     constant uint&               max_seq_len  [[buffer(5)]], // 32768
     uint                         head_idx     [[threadgroup_position_in_grid]], // 0..39
-    uint                         tid          [[thread_position_in_threadgroup]],
-    threadgroup float*           shared_mem   [[threadgroup(0)]] // Fixed 8 floats (32 bytes)
+    uint                         tid          [[thread_index_in_threadgroup]]
 ) {
     if (head_idx >= 40) return;
 
     uint kv_head_idx = head_idx / 5;
-	constexpr float q_scale = 0.088388347648f; // 1.0f / sqrt(128.0f)
+    constexpr float q_scale = 0.088388347648f; // 1.0f / sqrt(128.0f)
 
     uint head_stride = 128;
     uint seq_stride = 8 * head_stride;
     uint layer_stride = max_seq_len * seq_stride;
     uint v_base_offset = 64 * layer_stride;
 
-    // Cache query dimension in register for this thread
-    float q_val = float(q_heads[head_idx * 128 + tid]);
+    float q_values[4];
+    float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint i = 0; i < 4; ++i) {
+        q_values[i] = float(q_heads[head_idx * 128 + tid + i * 32]);
+    }
 
     float m_prev = -1e9f;
     float d_prev = 0.0f;
-    float accum = 0.0f;
 
-    // Single streaming pass over context tokens
     for (uint t = 0; t < seq_len; ++t) {
-        uint k_offset = layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride + tid;
-        float k_val = float(kv_pool[k_offset]);
-
-        // Cooperatively compute q * k dot product
-        float thread_prod = q_val * k_val;
-        float simd_dot = simd_sum(thread_prod);
-
-        uint lane = tid % 32;
-        uint simd_id = tid / 32;
-        if (lane == 0) {
-            shared_mem[simd_id] = simd_dot;
+        uint k_offset = layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride;
+        float lane_dot = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            lane_dot += q_values[i] * float(kv_pool[k_offset + tid + i * 32]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float score = simd_sum(lane_dot) * q_scale;
+        float m_new = max(m_prev, score);
+        float alpha = exp(m_prev - m_new);
+        float beta = exp(score - m_new);
+        d_prev = d_prev * alpha + beta;
+        m_prev = m_new;
 
-        // Thread 0 computes online softmax coefficients
-        if (tid == 0) {
-            float total_dot = (shared_mem[0] + shared_mem[1] + shared_mem[2] + shared_mem[3]) * q_scale;
-            float m_new = max(m_prev, total_dot);
-            float alpha = exp(m_prev - m_new);
-            float beta = exp(total_dot - m_new);
-            d_prev = d_prev * alpha + beta;
-            m_prev = m_new;
-
-            shared_mem[4] = alpha;
-            shared_mem[5] = beta;
+        uint v_offset = v_base_offset + layer_idx * layer_stride +
+                        t * seq_stride + kv_head_idx * head_stride;
+        for (uint i = 0; i < 4; ++i) {
+            float v_val = float(kv_pool[v_offset + tid + i * 32]);
+            accum[i] = accum[i] * alpha + beta * v_val;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float alpha = shared_mem[4];
-        float beta = shared_mem[5];
-
-        // Stream corresponding dimension of V and accumulate
-        uint v_offset = v_base_offset + layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride + tid;
-        float v_val = float(kv_pool[v_offset]);
-        accum = accum * alpha + beta * v_val;
     }
 
-    if (tid == 0) {
-        shared_mem[6] = 1.0f / (d_prev + 1e-6f);
+    float inv_denom = 1.0f / (d_prev + 1e-6f);
+    for (uint i = 0; i < 4; ++i) {
+        attn_out[head_idx * 128 + tid + i * 32] = half(accum[i] * inv_denom);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    attn_out[head_idx * 128 + tid] = half(accum * shared_mem[6]);
 }
 
 // ==============================================================================
@@ -457,12 +443,10 @@ kernel void qwen_causal_gqa_batched(
     constant uint&               max_seq_len  [[buffer(5)]],
     constant uint&               M            [[buffer(6)]],
     uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    uint2                        tid_pos      [[thread_position_in_threadgroup]],
-    threadgroup float*           shared_mem   [[threadgroup(0)]]
+    uint                         tid          [[thread_index_in_threadgroup]]
 ) {
     uint head_idx  = tg_pos.x;   // 0..39
     uint token_idx = tg_pos.y;   // 0..M-1
-    uint tid       = tid_pos.x;  // 0..127 (threads_per_threadgroup.x)
     if (head_idx >= 40 || token_idx >= M) return;
 
     uint kv_head_idx = head_idx / 5;
@@ -473,47 +457,226 @@ kernel void qwen_causal_gqa_batched(
     uint layer_stride = max_seq_len * seq_stride;
     uint v_base_offset = 64 * layer_stride;
 
-    float q_val = float(q_heads[token_idx * (40 * 128) + head_idx * 128 + tid]);
+    float q_values[4];
+    float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint q_offset = token_idx * (40 * 128) + head_idx * 128 + tid;
+    for (uint i = 0; i < 4; ++i) {
+        q_values[i] = float(q_heads[q_offset + i * 32]);
+    }
     uint seq_len = base_pos + token_idx + 1; // Causal visibility up to current token
 
     float m_prev = -1e9f;
     float d_prev = 0.0f;
-    float accum = 0.0f;
 
     for (uint t = 0; t < seq_len; ++t) {
-        uint k_offset = layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride + tid;
-        float k_val = float(kv_pool[k_offset]);
+        uint k_offset = layer_idx * layer_stride + t * seq_stride +
+                        kv_head_idx * head_stride;
+        float lane_dot = 0.0f;
+        for (uint i = 0; i < 4; ++i) {
+            lane_dot += q_values[i] * float(kv_pool[k_offset + tid + i * 32]);
+        }
+        float score = simd_sum(lane_dot) * q_scale;
+        float m_new = max(m_prev, score);
+        float alpha = exp(m_prev - m_new);
+        float beta = exp(score - m_new);
+        d_prev = d_prev * alpha + beta;
+        m_prev = m_new;
 
-        float thread_prod = q_val * k_val;
-        float simd_dot = simd_sum(thread_prod);
+        uint v_offset = v_base_offset + layer_idx * layer_stride +
+                        t * seq_stride + kv_head_idx * head_stride;
+        for (uint i = 0; i < 4; ++i) {
+            float v_val = float(kv_pool[v_offset + tid + i * 32]);
+            accum[i] = accum[i] * alpha + beta * v_val;
+        }
+    }
 
-        uint lane = tid % 32;
-        uint simd_id = tid / 32;
-        if (lane == 0) shared_mem[simd_id] = simd_dot;
+    float inv_denom = 1.0f / (d_prev + 1e-6f);
+    uint out_offset = token_idx * (40 * 128) + head_idx * 128 + tid;
+    for (uint i = 0; i < 4; ++i) {
+        attn_out[out_offset + i * 32] = half(accum[i] * inv_denom);
+    }
+}
+
+#if defined(QWEN_METAL_USE_TENSOR)
+kernel void qwen_causal_gqa_batched_metal4(
+    device half*                 attn_out     [[buffer(0)]],
+    device half*                 q_heads      [[buffer(1)]],
+    device half*                 kv_pool      [[buffer(2)]],
+    constant uint&               layer_idx    [[buffer(3)]],
+    constant uint&               base_pos     [[buffer(4)]],
+    constant uint&               max_seq_len  [[buffer(5)]],
+    constant uint&               M            [[buffer(6)]],
+    threadgroup char*            shared       [[threadgroup(0)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    ushort                       tid          [[thread_index_in_threadgroup]]
+) {
+    constexpr uint QUERY_TILE = 16;
+    constexpr uint KEY_TILE = 32;
+    constexpr uint HEAD_DIM = 128;
+    constexpr uint THREADS = 128;
+    constexpr uint SEQ_STRIDE = 8 * HEAD_DIM;
+    constexpr float Q_SCALE = 0.088388347648f;
+    constexpr uint SCORE_BYTES = QUERY_TILE * KEY_TILE * sizeof(float);
+    constexpr uint PROB_BYTES = QUERY_TILE * KEY_TILE * sizeof(half);
+    constexpr uint OUTPUT_BYTES = QUERY_TILE * HEAD_DIM * sizeof(float);
+
+    uint head_idx = tg_pos.x;
+    uint query_base = tg_pos.y * QUERY_TILE;
+    if (head_idx >= 40 || query_base >= M) return;
+
+    uint kv_head_idx = head_idx / 5;
+    uint query_count = min(QUERY_TILE, M - query_base);
+    uint key_end = base_pos + query_base + query_count;
+    ulong layer_stride = (ulong)max_seq_len * SEQ_STRIDE;
+    ulong layer_offset = (ulong)layer_idx * layer_stride;
+    ulong v_base_offset = 64 * layer_stride;
+
+    threadgroup float* scores = (threadgroup float*)shared;
+    threadgroup half* probabilities =
+        (threadgroup half*)(shared + SCORE_BYTES);
+    threadgroup float* chunk_output =
+        (threadgroup float*)(shared + SCORE_BYTES + PROB_BYTES);
+    threadgroup float* accumulator =
+        (threadgroup float*)(shared + SCORE_BYTES + PROB_BYTES + OUTPUT_BYTES);
+    threadgroup float* running_max =
+        (threadgroup float*)(shared + SCORE_BYTES + PROB_BYTES + 2 * OUTPUT_BYTES);
+    threadgroup float* running_sum = running_max + QUERY_TILE;
+    threadgroup float* chunk_max = running_sum + QUERY_TILE;
+    threadgroup float* chunk_sum = chunk_max + QUERY_TILE;
+    threadgroup float* alpha = chunk_sum + QUERY_TILE;
+    threadgroup float* beta = alpha + QUERY_TILE;
+
+    for (uint i = tid; i < QUERY_TILE * HEAD_DIM; i += THREADS) {
+        accumulator[i] = 0.0f;
+    }
+    for (uint row = tid; row < QUERY_TILE; row += THREADS) {
+        running_max[row] = -INFINITY;
+        running_sum[row] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* q_ptr =
+        q_heads + (ulong)query_base * 40 * HEAD_DIM + head_idx * HEAD_DIM;
+    auto query_shape = tensor(q_ptr,
+                              dextents<int32_t, 2>(HEAD_DIM, query_count),
+                              array<int, 2>({1, int(40 * HEAD_DIM)}));
+
+    for (uint key_base = 0; key_base < key_end; key_base += KEY_TILE) {
+        uint key_count = min(KEY_TILE, key_end - key_base);
+        ulong k_offset = layer_offset + (ulong)key_base * SEQ_STRIDE +
+                         kv_head_idx * HEAD_DIM;
+        device half* k_ptr = kv_pool + k_offset;
+        auto key_shape = tensor(k_ptr,
+                                dextents<int32_t, 2>(HEAD_DIM, key_count),
+                                array<int, 2>({1, int(SEQ_STRIDE)}));
+
+        mpp::tensor_ops::matmul2d<
+            mpp::tensor_ops::matmul2d_descriptor(
+                QUERY_TILE, KEY_TILE, static_cast<int>(dynamic_extent),
+                false, true, true,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+            execution_simdgroups<4>> qk_multiply;
+        auto qk_result = qk_multiply.get_destination_cooperative_tensor<
+            decltype(query_shape), decltype(key_shape), float>();
+        qk_multiply.run(query_shape, key_shape, qk_result);
+        auto score_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+            scores, dextents<int32_t, 2>(key_count, query_count),
+            array<int, 2>({1, int(KEY_TILE)}));
+        qk_result.store(score_tile);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tid == 0) {
-            float total_dot = (shared_mem[0] + shared_mem[1] + shared_mem[2] + shared_mem[3]) * q_scale;
-            float m_new = max(m_prev, total_dot);
-            float alpha = exp(m_prev - m_new);
-            float beta = exp(total_dot - m_new);
-            d_prev = d_prev * alpha + beta;
-            m_prev = m_new;
-            shared_mem[4] = alpha;
-            shared_mem[5] = beta;
+        uint simd_group = tid / 32;
+        uint lane = tid % 32;
+        for (uint row = simd_group; row < query_count; row += 4) {
+            uint query_pos = base_pos + query_base + row;
+            bool valid = lane < key_count && key_base + lane <= query_pos;
+            float score = valid ? scores[row * KEY_TILE + lane] * Q_SCALE : -INFINITY;
+            float row_max = simd_max(score);
+            float p = valid ? exp(score - row_max) : 0.0f;
+            half p_half = half(p);
+            float row_sum = simd_sum(float(p_half));
+            probabilities[row * KEY_TILE + lane] = p_half;
+            if (lane == 0) {
+                chunk_max[row] = row_max;
+                chunk_sum[row] = row_sum;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float alpha = shared_mem[4];
-        float beta = shared_mem[5];
+        device half* v_ptr =
+            kv_pool + v_base_offset + layer_offset +
+            (ulong)key_base * SEQ_STRIDE + kv_head_idx * HEAD_DIM;
+        threadgroup half* values = (threadgroup half*)(
+            shared + SCORE_BYTES + PROB_BYTES + 2 * OUTPUT_BYTES +
+            6 * QUERY_TILE * sizeof(float));
+        for (uint i = tid; i < HEAD_DIM * KEY_TILE; i += THREADS) {
+            uint dim = i / KEY_TILE;
+            uint key = i % KEY_TILE;
+            values[i] = key < key_count
+                ? v_ptr[(ulong)key * SEQ_STRIDE + dim]
+                : 0.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint v_offset = v_base_offset + layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride + tid;
-        float v_val = float(kv_pool[v_offset]);
-        accum = accum * alpha + beta * v_val;
+        auto probability_shape = tensor(
+            probabilities, dextents<int32_t, 2>(key_count, query_count),
+            array<int, 2>({1, int(KEY_TILE)}));
+        auto value_shape = tensor(
+            values, dextents<int32_t, 2>(key_count, HEAD_DIM),
+            array<int, 2>({1, int(KEY_TILE)}));
+
+        mpp::tensor_ops::matmul2d<
+            mpp::tensor_ops::matmul2d_descriptor(
+                QUERY_TILE, HEAD_DIM, static_cast<int>(dynamic_extent),
+                false, true, true,
+                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+            execution_simdgroups<4>> pv_multiply;
+        auto pv_result = pv_multiply.get_destination_cooperative_tensor<
+            decltype(probability_shape), decltype(value_shape), float>();
+        pv_multiply.run(probability_shape, value_shape, pv_result);
+        auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+            chunk_output, dextents<int32_t, 2>(HEAD_DIM, query_count),
+            array<int, 2>({1, int(HEAD_DIM)}));
+        pv_result.store(output_tile);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint row = tid; row < query_count; row += THREADS) {
+            float old_sum = running_sum[row];
+            float tile_sum = chunk_sum[row];
+            if (tile_sum == 0.0f) {
+                alpha[row] = 1.0f;
+                beta[row] = 0.0f;
+            } else if (old_sum == 0.0f) {
+                alpha[row] = 0.0f;
+                beta[row] = 1.0f;
+                running_max[row] = chunk_max[row];
+                running_sum[row] = tile_sum;
+            } else {
+                float new_max = max(running_max[row], chunk_max[row]);
+                float row_alpha = exp(running_max[row] - new_max);
+                float row_beta = exp(chunk_max[row] - new_max);
+                alpha[row] = row_alpha;
+                beta[row] = row_beta;
+                running_max[row] = new_max;
+                running_sum[row] = old_sum * row_alpha + tile_sum * row_beta;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < query_count * HEAD_DIM; i += THREADS) {
+            uint row = i / HEAD_DIM;
+            accumulator[i] = accumulator[i] * alpha[row] +
+                             chunk_output[i] * beta[row];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (tid == 0) shared_mem[6] = 1.0f / (d_prev + 1e-6f);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    attn_out[token_idx * (40 * 128) + head_idx * 128 + tid] = half(accum * shared_mem[6]);
+    for (uint i = tid; i < query_count * HEAD_DIM; i += THREADS) {
+        uint row = i / HEAD_DIM;
+        uint dim = i % HEAD_DIM;
+        float value = accumulator[i] / (running_sum[row] + 1e-6f);
+        attn_out[(ulong)(query_base + row) * 40 * HEAD_DIM +
+                 head_idx * HEAD_DIM + dim] = half(value);
+    }
 }
+#endif

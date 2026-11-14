@@ -140,7 +140,7 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 * [X] **Monolithic Linear KV Allocator**:
 
 
-* Allocate a contiguous $32.00\text{ GiB}$ POSIX SHM pool (supporting up to $131,072$ tokens in FP16 at $256\text{ KiB/token}$) bound directly via `newBufferWithBytesNoCopy`.
+* Allocate the current contiguous $8.00\text{ GiB}$ POSIX SHM pool (supporting up to $32,768$ tokens in FP16 at $256\text{ KiB/token}$) bound directly via `newBufferWithBytesNoCopy`.
 * Remove complex Paged Block Table abstractions to allow direct sequential memory access by the GPU.
 
 
@@ -165,7 +165,7 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 
 
 
-Goal: Implement high-throughput inference kernels written in Metal Shading Language (MSL) optimized for linear memory.
+Goal: Implement high-throughput inference kernels written in Metal Shading Language (MSL), with precision-specific builds and a legacy fallback.
 
 * [X] **Core Operator Kernels**:
 
@@ -173,29 +173,49 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 * Fused RMSNorm and Rotary Position Embeddings (RoPE) MSL kernels.
 
 
-* Native $\text{FP16} \times \text{FP16}$ (`half`) GEMV / GEMM kernels utilizing Metal SIMDgroup matrix functions with zero runtime dequantization overhead.
-
-
+* Native FP16 GEMV/GEMM kernels and Q8_0 GEMV/GEMM kernels with block dequantization, using Metal SIMD-group matrix operations.
 * [X] **Linear Grouped-Query Attention (GQA)**:
-
 
 * MSL compute shader reading sequentially from the monolithic zero-copy KV SHM buffer.
 
+* GQA 5:1 kernels for Qwen 2.5 32B geometry, using a SIMD group per query head and avoiding per-key threadgroup reductions.
 
-* Optimized GQA 5:1 kernel for Qwen 2.5 32B geometry, removing indirect physical page pointer resolution overhead.
+* [X] **Precision-Specialized Builds**:
+
+* Build separate FP16 and Q8_0 executables with precision-specific AOT weight formats and kernel providers.
+
+* [X] **Metal 4 Prefill GEMM**:
+
+* Dispatch MPP `matmul2d` for prefill batches of at least 64 tokens on supported devices, retaining the legacy SIMD-group path.
+
+* Use direct device-memory FP16 weight reads by default; retain staged FP16 as an A/B override. Q8_0 stages dequantized weights.
 
 
 
 
-* [X] **C Metal Command Encoder**:
+* [X] **Objective-C Metal Bridge**:
 
 
-* Construct dynamic Metal command buffers in pure C using the `objc_msgSend` runtime interface.
+* Construct and dispatch Metal command buffers through the Objective-C bridge in `metal_bridge_qwen.m`.
 
 
 
 
-* **Milestone Target**: Achieve $> 80\%$ of theoretical DRAM memory bandwidth ($9.37\text{ tokens/sec}$ ceiling at $614\text{ GB/s}$) during single-stream decode ($> 7.5\text{ tokens/sec}$ for $61.03\text{ GiB}$ weights).
+* **Milestone Target (not yet met)**: Achieve $> 80\%$ of theoretical DRAM memory bandwidth (approximately $9.37\text{ tokens/sec}$ at $614\text{ GB/s}$) during single-stream FP16 decode ($> 7.5\text{ tokens/sec}$ for $61.03\text{ GiB}$ weights). Recent runs measured approximately 7.1–7.3 tokens/sec; see [PERFORMANCE.md](PERFORMANCE.md).
+
+### Phase 4 Performance Follow-Up
+
+* [X] **FP16 Direct-Read MPP Experiment**:
+
+* On an M5 Max, a 418-token prompt measured a 306.36 tok/s median with direct MPP weight reads versus 205.88 tok/s with staged weights (1.49×). This is an exploratory result with a slow staged outlier; rerun under controlled thermal conditions before treating the exact gain as stable.
+
+* [ ] **Tiled MPP Attention**:
+
+* Replace serial per-query key traversal during prefill with tiled QKᵀ/PV products and online softmax, preserving causal masking and the legacy fallback.
+
+* [ ] **Controlled Performance Suite**:
+
+* Warm up the GPU, alternate variants, use at least five repetitions at multiple prompt lengths, fix decode length, and report medians separately for prefill and decode.
 
 
 

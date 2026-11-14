@@ -96,6 +96,11 @@ def main():
 
             current_shard_fp.seek(t["data_offset"])
             data = current_shard_fp.read(t["size"])
+            if len(data) != t["size"]:
+                raise IOError(
+                    f"Short read for tensor {t['name']} in {t['filepath']}: "
+                    f"expected {t['size']} bytes, got {len(data)}."
+                )
             
             # Align before writing tensor
             current_pos = f_out.tell()

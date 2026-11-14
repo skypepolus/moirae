@@ -4,6 +4,7 @@ AOT Vocabulary Generator for Qwen 2.5 32B
 Converts a Hugging Face tokenizer.json into a 16 KB page-aligned zero-allocation binary.
 """
 
+import os
 import json
 import struct
 import argparse
@@ -139,6 +140,9 @@ def main():
             # Fallback for standard unicode if present
             vocab_bytes[k.encode('utf-8')] = v
     vocab_size = len(vocab_bytes)
+    token_ids = sorted(vocab_bytes.values())
+    if token_ids != list(range(vocab_size)):
+        raise ValueError("Token IDs must be unique and contiguous from zero.")
 
     # 1. Generate String Pool & Offset Table
     # Sort by ID to ensure sequential array mapping
@@ -160,8 +164,8 @@ def main():
     trie_bytes = flatten_trie(root)
 
     # 3. Calculate Layout & Alignment
-    # Header: Magic(4), Version(4), VocabSize(4), Reserved(4), 
-    #         OffsetTableOff(8), StringPoolOff(8), TrieOff(8), TotalSize(8) = 48 bytes
+    # Header: Magic(4), Version(4), VocabSize(4), StringPoolSize(8),
+    #         OffsetTableOff(8), StringPoolOff(8), TrieOff(8), TotalSize(8) = 52 bytes
     HEADER_SIZE = 64
     
     off_offset_table = HEADER_SIZE
@@ -176,7 +180,7 @@ def main():
         b"AOTV",                  # Magic
         1,                        # Version
         vocab_size,               # Vocab Size
-        0,                        # Reserved
+        len(string_pool),         # String Pool Size
         off_offset_table,
         off_string_pool,
         off_trie,
@@ -194,6 +198,7 @@ def main():
     out_binary[off_string_pool:off_string_pool+len(string_pool)] = string_pool
     out_binary[off_trie:off_trie+len(trie_bytes)] = trie_bytes
 
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, 'wb') as f:
         f.write(out_binary)
 

@@ -15,7 +15,7 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 |                                 INPUT FRONTEND                                    |
 |  - C/POSIX Process                                                                |
 |  - Zero-allocation AOT Radix-Trie Tokenizer                                       |
-|  - Manages tenant context histories & concatenates prompts upon session switch    |
+|  - Tokenizes each submitted prompt and writes Token IDs to SHM                    |
 |  - Writes Token IDs to SHM Input Ring Buffer                                      |
 +-----------------------------------------------------------------------------------+
                                    |
@@ -24,7 +24,7 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 +-----------------------------------------------------------------------------------+
 |                            INFERENCE KERNEL BACKEND                               |
 |  - C Engine + Native Metal Compute Pipelines                                      |
-|  - Binds 16 KB Page-Aligned AOT FP16 Weights via mmap                             |
+|  - Binds 16 KB Page-Aligned AOT FP16 or Q8_0 Weights via mmap                     |
 |  - Binds POSIX SHM KV Cache directly to MTLBuffer (Zero-Copy)                     |
 |  - Implements MRU (Size 1) Session Tracking for O(1) Context Resets               |
 +-----------------------------------------------------------------------------------+
@@ -64,10 +64,12 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 
 
 
-### Model Target: Qwen 2.5 32B (Native FP16)
+### Model Target: Qwen 2.5 32B
 
 * **Parameters**: 32.76 Billion (including untied embeddings)
-* **Precision**: IEEE 754 FP16 (`half`, exactly 2 bytes per parameter)
+* **Precision Builds**: Separate FP16 and Q8_0 backend binaries, selected at link time
+* **FP16 Weights**: IEEE 754 FP16 (`half`, exactly 2 bytes per parameter)
+* **Q8_0 Weights**: Block-quantized weights dequantized by the Q8_0 kernels
 * **Layers ($L$)**: 64
 
 
@@ -83,27 +85,31 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 
 ### Memory Footprint Breakdown (Binary Exact Alignment)
 
-*To eliminate Virtual Memory (VM) fragmentation and copy overhead, all memory allocations are mathematically aligned to binary Gibibytes (GiB) and 16 KB page boundaries.*
+*Weight tensor offsets are aligned to 16 KB page boundaries. Footprints below
+are estimates where marked; the KV allocation reflects the current 32K-token
+backend configuration.*
 
 | Memory Segment | Allocation Strategy | Exact Footprint |
 | --- | --- | --- |
 | **FP16 Model Weights** | AOT Binary (`mmap`, Read-Only) | **61.03 GiB** |
-| **AOT Vocabulary & Trie** | AOT Binary (`mmap`, Read-Only) | **0.02 GiB** ($\approx 25.0\text{ MB}$)
-
- |
-| **OS & Host Overhead** | System Reserved DRAM | **$\approx 11.18\text{ GiB}$** ($\approx 12.0\text{ GB}$)
-
- |
-| **128K KV Cache (FP16)** | POSIX SHM (`mlock` pinned DRAM) | **32.00 GiB** (131,072 tokens) |
-| **Total Resident Footprint** | **Combined UMA Allocation** | **104.23 GiB / 119.20 GiB** |
+| **Q8_0 Model Weights** | AOT Binary (`mmap`, Read-Only) | **~31 GiB** |
+| **AOT Vocabulary & Trie** | AOT Binary (`mmap`, Read-Only) | **~0.008 GiB** (~8.1 MiB) |
+| **OS & Host Overhead** | System Reserved DRAM | **~11.18 GiB** (~12.0 GB) |
+| **32K KV Cache (FP16)** | POSIX SHM, bound to Metal | **8.00 GiB** (32,768 tokens) |
+| **Total FP16 Footprint** | **Weights + vocabulary + KV + OS allowance** | **~80.22 GiB / 119.20 GiB** |
 
 ## 3. Key Architectural Innovations
 
 
+### A. Precision-Specialized Builds and AOT Weights
 
-### A. Zero-Copy POSIX SHM to Metal Buffer Binding
+The Qwen backend is compiled separately for FP16 and Q8_0, with precision-
+specific kernel names and AOT formats selected at link time. The binaries are
+`build/qwen2.5/32b/fp16/qwen_backend` and
+`build/qwen2.5/32b/q8_0/qwen_backend`. Both map their matching AOT weight file;
+the vocabulary AOT file is shared.
 
-
+### B. Zero-Copy POSIX SHM to Metal Buffer Binding
 
 Rather than moving tensors between host RAM and GPU VRAM, physical memory mapped via `mmap` is bound directly into Metal buffers using `newBufferWithBytesNoCopy`. This bypasses the CPU-to-GPU data bus entirely, maximizing hardware and software synergy:
 
@@ -116,11 +122,23 @@ id<MTLBuffer> kv_metal_buffer = [device newBufferWithBytesNoCopy:shm_kv_ptr
 
 ```
 
-### B. Zero-Friction Native FP16 Execution
+### C. Precision-Aware Metal Compute
 
-By eliminating 8-bit quantization, the backend sheds computational friction. Storing weights as contiguous 16 KB page-aligned FP16 tensors removes the need for block-scale metadata and runtime dequantization in the compute shaders. Metal directly executes `half` matrix-multiply accumulation, achieving a bandwidth-bound decode rate of **9.37 tokens/s** with zero ALU dequantization penalties.
+FP16 kernels use native half weights. Q8_0 kernels dequantize their block
+weights during compute. Both variants retain legacy SIMD-group GEMM kernels.
+On Metal 4-capable devices, prefill batches of at least 64 tokens use MPP
+`matmul2d`. FP16 uses direct device-memory weight reads by default; its staged
+MPP variant remains available with `MOIRAE_QWEN_METAL4_STAGE_WEIGHTS=1`. Q8_0
+continues to stage dequantized weights. Set `MOIRAE_QWEN_DISABLE_METAL4=1` to
+force the legacy GEMM path.
 
-### C. Session-Aware Linear Execution (MRU Cache Size 1)
+The direct-read FP16 path measured a median of 306.36 tokens/s versus 205.88
+tokens/s for staged MPP weights on one 418-token prompt. This is a preliminary
+result, not a universal throughput guarantee. Decode remains bandwidth-bound;
+recent full-run measurements were about 7.1–7.3 tokens/s. See
+[PERFORMANCE.md](PERFORMANCE.md) for measurements and caveats.
+
+### D. Session-Aware Linear Execution (MRU Cache Size 1)
 
 
 
@@ -133,11 +151,21 @@ To eliminate the friction of Paged KV Block Tables and Copy-on-Write (CoW) alloc
 
 
 
-### D. Frontend Multiplexing & Stateless Execution
+### E. Frontend-Orchestrated Multiplexing (Design Goal)
 
 
 
-Multi-tenant concurrency and agent state persistence are delegated entirely to the Input Frontend process. When a dormant agent becomes active, the frontend concatenates its full contextual history with the new prompt and transmits it to the backend. This purifies the Metal backend into a highly optimized, stateless linear execution engine that avoids complex memory fragmentation while maximizing standard Grouped-Query Attention (GQA) performance.
+The current frontend tokenizes and submits each prompt through the shared-memory
+ring and UDS control frame. Persisting multi-tenant conversation histories and
+concatenating prior turns when switching sessions remain future work.
+
+### F. Grouped-Query Attention
+
+The Qwen 2.5 32B configuration uses 40 query heads, 8 KV heads, and a head
+dimension of 128. Decode and batched attention use one 32-thread SIMD group per
+query head, with each lane handling four dimensions. This avoids shared-memory
+reductions and per-key threadgroup barriers. The batched kernel still traverses
+visible keys serially; tiled MPP attention is a future optimization.
 
 ## 4. IPC Framing Protocol (`shm_ipc_protocol.h`)
 
