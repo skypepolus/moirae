@@ -37,6 +37,7 @@ static id<MTLComputePipelineState> pso_gemm_batched = nil;
 static id<MTLComputePipelineState> pso_gemm_batched_metal4 = nil;
 static id<MTLComputePipelineState> pso_gemm_batched_metal4_direct = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_weight_stationary = nil;
+static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
 static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
 static id<MTLComputePipelineState> pso_rope_batched = nil;
 static id<MTLComputePipelineState> pso_kv_append_batched = nil;
@@ -185,9 +186,17 @@ int metal_build_pipelines(const char* metallib_path) {
         }
         const char* weight_stationary_setting = getenv("MOIRAE_QWEN_Q4_WEIGHT_STATIONARY");
         if (strcmp(qwen_weight_format, "q4_k_m") == 0 &&
-            weight_stationary_setting && strcmp(weight_stationary_setting, "1") == 0) {
+            (!weight_stationary_setting || strcmp(weight_stationary_setting, "0") != 0)) {
             pso_gemm_q4_weight_stationary =
                 load_pipeline(device, lib, @"qwen_gemm_q4_k_m_batched_metal4_weight_stationary");
+        }
+        const char* q8_weight_stationary_setting =
+            getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
+        if (strcmp(qwen_weight_format, "q8_0") == 0 &&
+            q8_weight_stationary_setting &&
+            strcmp(q8_weight_stationary_setting, "1") == 0) {
+            pso_gemm_q8_weight_stationary =
+                load_pipeline(device, lib, @"qwen_gemm_q8_0_batched_metal4_weight_stationary");
         }
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
         pso_gemm_q4_predecoded_metal4 =
@@ -403,13 +412,18 @@ void metal_dispatch_gemm_batched(
 ) {
     const char* staged_setting = getenv("MOIRAE_QWEN_METAL4_STAGE_WEIGHTS");
     const char* weight_stationary_setting = getenv("MOIRAE_QWEN_Q4_WEIGHT_STATIONARY");
+    const char* q8_weight_stationary_setting = getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
     BOOL use_direct = pso_gemm_batched_metal4_direct != nil &&
                       !(staged_setting && strcmp(staged_setting, "1") == 0);
     BOOL use_metal4 = pso_gemm_batched_metal4 != nil && M >= 64;
     BOOL use_q4_weight_stationary = pso_gemm_q4_weight_stationary != nil &&
                                     use_metal4 &&
-                                    weight_stationary_setting &&
-                                    strcmp(weight_stationary_setting, "1") == 0;
+                                    (!weight_stationary_setting ||
+                                     strcmp(weight_stationary_setting, "0") != 0);
+    BOOL use_q8_weight_stationary = pso_gemm_q8_weight_stationary != nil &&
+                                    use_metal4 &&
+                                    q8_weight_stationary_setting &&
+                                    strcmp(q8_weight_stationary_setting, "1") == 0;
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
     if (q4_cpu_weight_pipeline_active && use_metal4 &&
         strcmp(qwen_weight_format, "q4_k_m") == 0) {
@@ -486,12 +500,14 @@ void metal_dispatch_gemm_batched(
     if (!logged_gemm_dispatch) {
         NSLog(@"[Metal Bridge] Batched GEMM dispatch: %@ (M=%u)",
               use_q4_weight_stationary ? @"Q4_K_M weight-stationary tensor API" :
+              use_q8_weight_stationary ? @"Q8_0 weight-stationary tensor API" :
               use_direct && use_metal4 ? @"Metal 4 direct-read tensor API" :
               use_metal4 ? @"Metal 4 staged tensor API" : @"legacy simdgroup", M);
         logged_gemm_dispatch = YES;
     }
     id<MTLComputePipelineState> pipeline =
         use_q4_weight_stationary ? pso_gemm_q4_weight_stationary :
+        use_q8_weight_stationary ? pso_gemm_q8_weight_stationary :
         use_metal4 ? (use_direct ? pso_gemm_batched_metal4_direct : pso_gemm_batched_metal4)
                    : pso_gemm_batched;
     [active_encoder setComputePipelineState:pipeline];
@@ -514,7 +530,7 @@ void metal_dispatch_gemm_batched(
 
     MTLSize tg;
     MTLSize tg_count;
-    if (use_q4_weight_stationary) {
+    if (use_q4_weight_stationary || use_q8_weight_stationary) {
         [active_encoder setThreadgroupMemoryLength:
             128 * 32 * sizeof(float) + 32 * 32 * sizeof(uint16_t)
                                             atIndex:0];

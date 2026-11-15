@@ -8,52 +8,12 @@
 #include <unistd.h>
 #include "shm_ipc_protocol.h"
 #include "qwen_session.h"
+#include "qwen_tokens.h"
+#include "qwen_model_config.h"
 
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 int setup_uds_server(const char* socket_path);
 int server_receive_frame(int sock, UDSControlFrame* frame);
-
-static void print_token(uint32_t token_id, const AOTVocabHeader* header,
-                        const uint32_t* offset_table, const uint8_t* string_pool) {
-    switch (token_id) {
-        case QWEN_TOKEN_ENDOFTEXT: printf("\033[31m<|%s|>\033[0m", "endoftext"); break;
-        case 151644: printf("\033[31m<|%s|>\033[0m", "im_start"); break;
-        case QWEN_TOKEN_IM_END: printf("\033[31m<|%s|>\033[0m", "im_end"); break;
-        case 151646: printf("\033[31m<|%s|>\033[0m", "object_ref_start"); break;
-        case 151647: printf("\033[31m<|%s|>\033[0m", "object_ref_end"); break;
-        case 151648: printf("\033[31m<|%s|>\033[0m", "box_start"); break;
-        case 151649: printf("\033[31m<|%s|>\033[0m", "box_end"); break;
-        case 151650: printf("\033[31m<|%s|>\033[0m", "quad_start"); break;
-        case 151651: printf("\033[31m<|%s|>\033[0m", "quad_end"); break;
-        case 151652: printf("\033[31m<|%s|>\033[0m", "vision_start"); break;
-        case 151653: printf("\033[31m<|%s|>\033[0m", "vision_end"); break;
-        case 151654: printf("\033[31m<|%s|>\033[0m", "vision_pad"); break;
-        case 151655: printf("\033[31m<|%s|>\033[0m", "image_pad"); break;
-        case 151656: printf("\033[31m<|%s|>\033[0m", "video_pad"); break;
-        case 151657: printf("\033[32m%s\033[0m", "<tool_call>"); break;
-        case 151658: printf("\033[32m%s\033[0m", "</tool_call>"); break;
-        case 151659: printf("\033[31m<|%s|>\033[0m", "fim_prefix"); break;
-        case 151660: printf("\033[31m<|%s|>\033[0m", "fim_middle"); break;
-        case 151661: printf("\033[31m<|%s|>\033[0m", "fim_suffix"); break;
-        case 151662: printf("\033[31m<|%s|>\033[0m", "fim_pad"); break;
-        case 151663: printf("\033[31m<|%s|>\033[0m", "repo_name"); break;
-        case 151664: printf("\033[31m<|%s|>\033[0m", "file_sep"); break;
-        default:
-            if (token_id < header->vocab_size) {
-                uint64_t start = offset_table[token_id];
-                uint64_t end = token_id + 1 < header->vocab_size
-                                   ? offset_table[token_id + 1]
-                                   : header->string_pool_size;
-                if (end <= start || end > header->string_pool_size) {
-                    fprintf(stderr, "[Output Frontend] Invalid AOT string offset for token %u.\n",
-                            token_id);
-                    break;
-                }
-                fwrite(string_pool + start, 1, (size_t)(end - start - 1), stdout);
-            }
-    }
-    fflush(stdout);
-}
 
 int main(int argc, char** argv) {
     uint64_t session_id;
@@ -69,7 +29,7 @@ int main(int argc, char** argv) {
     }
     char vocab_path[4096], socket_path[4096];
     int n = snprintf(vocab_path, sizeof(vocab_path),
-                     "%s/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin", home);
+                     "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", home);
     if (n < 0 || (size_t)n >= sizeof(vocab_path) ||
         qwen_session_output_socket_path(session_id, socket_path, sizeof(socket_path)) != 0) {
         fprintf(stderr, "[Output Frontend] Path is invalid or too long.\n");

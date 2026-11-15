@@ -18,6 +18,26 @@ to the hardware and prompts stated below; they are not general model rankings.
 
 ## Results
 
+### Serialized Qwen and DeepSeek comparison
+
+Fresh backends were run one at a time on an M5 Max, each with a 32-token
+generation cap and `--shutdown-on-complete`. Qwen received 1,452 prompt tokens;
+DeepSeek received 1,438 because its tokenizer and chat template differ.
+
+| Model | Precision | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| Qwen 2.5 32B | FP16 | 156.67 | 6.72 |
+| Qwen 2.5 32B | Q8_0 | 220.90 | 8.31 |
+| DeepSeek-R1-Distill-Qwen-32B | FP16 | 144.83 | 6.64 |
+| DeepSeek-R1-Distill-Qwen-32B | Q8_0 | 208.86 | 8.17 |
+| Qwen 2.5 32B | Q4_K_M | 224.72 | 9.59 |
+| DeepSeek-R1-Distill-Qwen-32B | Q4_K_M | 264.64 | 9.43 |
+
+All six runs produced plausible text. This is one serialized trial per
+configuration, not a repeated or interleaved comparison. In particular,
+short-prompt prefill results are not representative because batches below 64
+tokens use the legacy SIMD path rather than Metal 4 MPP GEMM.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted
@@ -40,6 +60,23 @@ not interleaved, thermal or GPU-clock drift may confound the FP16-versus-Q8_0
 median comparison. The Q4_K_M measurements were comparatively stable. Treat
 these as matched-workload results, not a fully paired precision comparison.
 
+### Q8_0 weight-stationary MPP prefill
+
+The experimental Q8_0 weight-stationary Metal 4 kernel uses a 128-token ×
+32-output-column tile instead of the default staged 64 × 64 tile. With the
+same 716-token prompt and a 32-token generation cap, one warm-up followed by
+three interleaved fresh-context trials per variant measured:
+
+| Q8_0 MPP tile | Prefill samples (tok/s; median) | Median TTFT (ms) | Decode samples (tok/s; median) |
+| --- | --- | ---: | --- |
+| Default staged 64×64 | 395.26, 394.04, 389.60 (**394.04**) | 1,817.09 | 9.14, 9.22, 9.20 (**9.20**) |
+| Experimental weight-stationary 128×32 | 413.20, 436.82, 415.38 (**415.38**) | 1,723.74 | 9.24, 9.24, 9.21 (**9.24**) |
+
+The experimental tile improved median prefill by 5.4% and reduced median TTFT
+by 5.1%; decode was effectively unchanged. All trials produced identical token
+histories. Enable it with `MOIRAE_QWEN_Q8_WEIGHT_STATIONARY=1`. Repeat under
+controlled thermal conditions before treating the exact gain as stable.
+
 ### Q4_K_M MPP prefill
 
 On an Apple M5 Max, one run per variant used the same 66-token chat-formatted
@@ -59,11 +96,11 @@ decode was unchanged, as expected. It remains slower than Q8_0 in this sample
 exploratory single-run results, not a stable ranking; the short comparison had
 no repetitions or warm-up.
 
-### Q4_K_M larger token tile (experimental)
+### Q4_K_M larger token tile
 
-The default Q4_K_M MPP tile handles 64 tokens × 64 output columns, staging
-each dequantized weight tile for those token rows. An opt-in 128-token ×
-32-output-column tile reduces the number of prompt-row tiles from 15 to 8 for
+The 64-token × 64-output-column fallback tile stages each dequantized weight
+tile for those token rows. The default 128-token × 32-output-column tile
+reduces the number of prompt-row tiles from 15 to 8 for
 this 954-token prompt. It does **not** make a weight tile resident for the
 entire prompt; each tile is still staged again for the next token group. The
 experimental tile uses 18 KiB of threadgroup memory, within the M5 Max's limit.
@@ -80,12 +117,12 @@ prompt and 32-token generation cap, measured:
 | Default 64×64 | 193.27, 192.39, 192.53, 186.91, 187.06 (**192.39**) | 4,958.64 | 10.47, 10.47, 10.39, 10.28, 10.35 (**10.39**) |
 | Experimental 128×32 | 326.75, 325.87, 312.01, 301.77, 300.00 (**312.01**) | 3,057.63 | 10.48, 10.47, 10.46, 10.43, 10.42 (**10.46**) |
 
-The experimental median was 62% higher for prefill, with no meaningful decode
+The 128×32 median was 62% higher for prefill, with no meaningful decode
 change. A separate same-prompt A/B smoke run produced identical 32-token
 sequences. Both five-run groups declined over time, and the variants were run
 in blocks rather than interleaved, so repeat under controlled thermal
-conditions before treating the exact gain as stable. Enable the prototype with
-`MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=1`; the default tile remains unchanged.
+conditions before treating the exact gain as stable. Set
+`MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` to use the 64×64 fallback.
 
 #### Weight-first iteration strategy
 
@@ -278,11 +315,13 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   of the direct-read default. Q8_0 continues to stage dequantized weights.
 - Q4_K_M uses staged Metal 4 MPP for prefill batches `M >= 64`; smaller
   batches and unsupported devices use legacy SIMD-group GEMM.
-- `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=1` enables the experimental Q4_K_M
-  128×32 MPP tile; the default remains 64×64.
+- Q4_K_M uses the 128×32 MPP tile by default; set
+  `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` for the 64×64 fallback.
 - Tiled MPP attention is experimental, opt-in with
   `MOIRAE_QWEN_MPP_ATTENTION=1`, and falls back when unavailable or when
   `M < 64`.
+- Backends accept `--shutdown-on-eos` or `--shutdown-on-complete` for
+  benchmark automation.
   `MOIRAE_QWEN_MAX_GEN_TOKENS` caps generation at 1-512 tokens for controlled
   decode measurements.
 

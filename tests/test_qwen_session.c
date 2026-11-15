@@ -326,13 +326,17 @@ int main(void) {
     char moirae_dir[4096];
     snprintf(sessions_dir, sizeof(sessions_dir), "%s/.moirae/session", home);
     snprintf(moirae_dir, sizeof(moirae_dir), "%s/.moirae", home);
-    char fp16_dir[4096], q4_dir[4096], model_dir[4096], qwen_dir[4096];
-    snprintf(fp16_dir, sizeof(fp16_dir), "%s/.moirae/session/qwen/32b/fp16", home);
-    snprintf(q4_dir, sizeof(q4_dir), "%s/.moirae/session/qwen/32b/q4_k_m", home);
-    snprintf(model_dir, sizeof(model_dir), "%s/.moirae/session/qwen/32b", home);
-    snprintf(qwen_dir, sizeof(qwen_dir), "%s/.moirae/session/qwen", home);
+    char fp16_dir[4096], q4_dir[4096], model_dir[4096], family_dir[4096];
+    snprintf(fp16_dir, sizeof(fp16_dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
+             "/" MOIRAE_SESSION_LINK_SIZE "/fp16", home);
+    snprintf(q4_dir, sizeof(q4_dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
+             "/" MOIRAE_SESSION_LINK_SIZE "/q4_k_m", home);
+    snprintf(model_dir, sizeof(model_dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
+             "/" MOIRAE_SESSION_LINK_SIZE, home);
+    snprintf(family_dir, sizeof(family_dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY,
+             home);
     if (rmdir(fp16_dir) != 0 || rmdir(q4_dir) != 0 ||
-        rmdir(model_dir) != 0 || rmdir(qwen_dir) != 0) {
+        rmdir(model_dir) != 0 || rmdir(family_dir) != 0) {
         return fail("could not remove PID link directories");
     }
     if (rmdir(sessions_dir) != 0 || rmdir(moirae_dir) != 0 || rmdir(home) != 0) {

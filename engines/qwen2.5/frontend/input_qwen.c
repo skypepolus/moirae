@@ -7,6 +7,8 @@
 #include <ctype.h>
 #include "shm_ipc_protocol.h"
 #include "qwen_session.h"
+#include "qwen_tokens.h"
+#include "qwen_model_config.h"
 
 // External declarations from shared utilities
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
@@ -37,103 +39,6 @@ enum {
 	RS = 0x1E,
 	US = 0x1F
 };
-
-uint32_t control_tokenize(const char* text, int text_len) {
-	if('<' == text[0] && '>' == text[text_len - 1]) {
-		text++;
-		text_len -= 2;
-		if('|' == text[0] && '|' == text[text_len - 1]) {
-			text++;
-			text_len -= 2;
-			switch(text_len) {
-			case sizeof("im_end") - 1:
-				return 0 == memcmp(text, "im_end", sizeof("im_end") - 1) ? 151645 : 0;
-			case sizeof("box_end") - 1:
-			#if 0
-			case sizeof("fim_pad") - 1:
-			#endif
-				switch(*text) {
-				case 'b': return 0 == memcmp(text + 1, "ox_end", sizeof("box_end") - 1 - 1) ? 151649 : 0;
-				case 'f': return 0 == memcmp(text + 1, "im_pad", sizeof("fim_pad") - 1 - 1) ? 151662 : 0;
-				}
-				return 0;
-			case sizeof("file_sep") - 1:
-			#if 0
-			case sizeof("im_start") - 1:
-			case sizeof("quad_end") - 1:
-			#endif
-				switch(*text) {
-				case 'f': return 0 == memcmp(text + 1, "ile_sep", sizeof("file_sep") - 1 - 1) ? 151664 : 0;
-				case 'i': return 0 == memcmp(text + 1, "m_start", sizeof("im_start") - 1 - 1) ? 151644 : 0;
-				case 'q': return 0 == memcmp(text + 1, "uad_end", sizeof("quad_end") - 1 - 1) ? 151651 : 0;
-				}
-				return 0;
-			case sizeof("box_start") - 1:
-			#if 0			
-			case sizeof("endoftext") - 1:
-			case sizeof("image_pad") - 1:
-			case sizeof("repo_name") - 1:
-			case sizeof("video_pad") - 1:
-			#endif
-				switch(*text) {
-				case 'b': return 0 == memcmp(text + 1, "ox_start", sizeof("box_start") - 1 - 1) ? 151648 : 0;
-				case 'e': return 0 == memcmp(text + 1, "ndoftext", sizeof("endoftext") - 1 - 1) ? 151643 : 0;
-				case 'i': return 0 == memcmp(text + 1, "mage_pad", sizeof("image_pad") - 1 - 1) ? 151655 : 0;
-				case 'r': return 0 == memcmp(text + 1, "epo_name", sizeof("repo_name") - 1 - 1) ? 151663 : 0;
-				case 'v': return 0 == memcmp(text + 1, "ideo_pad", sizeof("video_pad") - 1 - 1) ? 151656 : 0;
-				}
-				return 0;
-			case sizeof("fim_middle") - 1:
-			#if 0
-			case sizeof("fim_prefix") - 1:
-			case sizeof("fim_suffix") - 1:
-			case sizeof("quad_start") - 1:
-			case sizeof("vision_end") - 1:
-			case sizeof("vision_pad") - 1:
-			#endif
-				switch(*text) {
-				case 'f':
-					if(0 == memcmp(text, "fim_", sizeof("fim_") - 1)) {
-						text += sizeof("fim_") - 1;
-						text_len -= sizeof("fim_") - 1;
-						switch(*text) {
-						case 'm': return 0 == memcmp(text + 1, "iddle", sizeof("middle") - 1 - 1) ? 151660 : 0;
-						case 'p': return 0 == memcmp(text + 1, "refix", sizeof("prefix") - 1 - 1) ? 151659 : 0;
-						case 's': return 0 == memcmp(text + 1, "uffix", sizeof("suffix") - 1 - 1) ? 151661 : 0;
-						}
-					} 
-					return 0;
-				case 'q': return 0 == memcmp(text, "quad_start", sizeof("quad_start") - 1) ? 151650 : 0;
-				case 'v':
-					if(0 == memcmp(text, "vision_", sizeof("vision_") - 1)) {
-						text += sizeof("vision_") - 1;
-						text_len -= sizeof("vision_") - 1;
-						switch(*text) {
-						case 'e': return 0 == memcmp(text + 1, "nd", sizeof("end") - 1 - 1) ? 151653 : 0;
-						case 'p': return 0 == memcmp(text + 1, "ad", sizeof("pad") - 1 - 1) ? 151654 : 0;
-						}
-					}
-					return 0;
-				}
-				return 0;
-			case sizeof("vision_start") - 1: 
-				return 0 == memcmp(text, "vision_start", sizeof("vision_start") - 1) ? 151652 : 0;
-			case sizeof("object_ref_end") - 1: 
-				return 0 == memcmp(text, "object_ref_end", sizeof("object_ref_end") - 1) ? 151647 : 0;
-			case sizeof("object_ref_start") - 1:
-				return 0 == memcmp(text, "object_ref_start", sizeof("object_ref_start") - 1) ? 151646 : 0;
-			}
-		} else {
-			switch(text_len) {
-			case sizeof("tool_call") - 1:
-				return 0 == memcmp(text, "tool_call", sizeof("tool_call") - 1) ? 151657 : 0;
-			case sizeof("/tool_call") - 1:
-				return 0 == memcmp(text, "/tool_call", sizeof("/tool_call") - 1) ? 151658 : 0;
-			}
-		}
-	}
-	return 0;
-}
 
 uint32_t decimal_tokenize(const char* text, int text_len) {
 	uint32_t token_id = 0;
@@ -224,8 +129,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Format prompt using Qwen ChatML standard template with ASCII control
+    // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
+#if MOIRAE_DEEPSEEK_CHAT_TEMPLATE
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<｜begin▁of▁sentence｜>""\x1A"
+            "\x1D""<｜User｜>""\x1A" "\x1E""%s""\x1A"
+            "\x1D""<｜Assistant｜>""\x1A"
+            "\x1D""<think>""\x1A" "\x1E""\n"
+            "\x03",
+            prompt);
+#else
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
 			"\x02"
 			"\x1D""<|im_start|>""\x1A" "\x1E""system\nYou are a helpful assistant.""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A" 
@@ -233,6 +148,11 @@ int main(int argc, char** argv) {
 			"\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
 			"\x03",
 			prompt);
+#endif
+    if (formatted_prompt_len < 0 || (size_t)formatted_prompt_len >= sizeof(formatted_prompt)) {
+        fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
+        return 1;
+    }
 
     // 1. Map AOT Vocabulary File
     const char* home_dir = getenv("HOME");
@@ -243,7 +163,7 @@ int main(int argc, char** argv) {
 
     char vocab_path[4096];
     int vocab_path_length = snprintf(vocab_path, sizeof(vocab_path),
-                                     "%s/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin",
+                                     "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin",
                                      home_dir);
     if (vocab_path_length < 0 || (size_t)vocab_path_length >= sizeof(vocab_path)) {
         fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
@@ -273,10 +193,27 @@ int main(int argc, char** argv) {
 			state = STX;
 			break;
 		case ETX:
-			if(STX == state && 0 < text_len) {
+			if (0 < text_len) {
 				text = formatted_prompt + i - text_len;
-				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
-                                               QWEN_SESSION_CONTEXT_LIMIT - token_count);
+				switch (state) {
+				case STX:
+				case RS:
+					token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
+                                                   QWEN_SESSION_CONTEXT_LIMIT - token_count);
+					break;
+				case GS:
+					if (0 < (token_ids[token_count] = control_tokenize(text, text_len))) {
+						token_count++;
+					}
+					break;
+				case US:
+					if (0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {
+						token_count++;
+					}
+					break;
+				default:
+					break;
+				}
 			}
 			state = ETX;
 			break;

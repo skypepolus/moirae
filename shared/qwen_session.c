@@ -673,13 +673,15 @@ int qwen_session_create_backend_link(uint64_t session_id, uint32_t pid,
         return -1;
     }
     char dir[SESSION_PATH_SIZE];
-    int n = snprintf(dir, sizeof(dir), "%s/.moirae/session/qwen", home);
+    int n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY, home);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
-    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/qwen/32b", home);
+    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
+                 "/" MOIRAE_SESSION_LINK_SIZE, home);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
-    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/qwen/32b/%s", home, format);
+    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
+                 "/" MOIRAE_SESSION_LINK_SIZE "/%s", home, format);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
     n = snprintf(link->path, sizeof(link->path), "%s/%u", dir, pid);

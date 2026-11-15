@@ -24,7 +24,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
 * **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
-* **Precision-Specialized Backends**: Build separate FP16 and Q8_0 executables, each linked to its matching AOT weight format.
+* **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
 
 
@@ -37,10 +37,10 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Target**: Qwen 2.5 32B with separate FP16 (~61 GiB) and Q8_0 (~31 GiB) AOT weight builds
+* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds
 
 
-* **Future Targets**: DeepSeek series, Llama 3 series (each with dedicated engines)
+* **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
 
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
@@ -140,13 +140,15 @@ path.
 On Metal 4 devices, prefill batches of at least 64 tokens use MPP GEMM.
 FP16 defaults to direct device-memory weight reads; set
 `MOIRAE_QWEN_METAL4_STAGE_WEIGHTS=1` to use the staged-weight variant for A/B
-testing. Q8_0 keeps staging because its weights must be dequantized.
+testing. Q8_0 stages dequantized weights by default; set
+`MOIRAE_QWEN_Q8_WEIGHT_STATIONARY=1` to use the experimental 128-token ×
+32-output-column prefill tile.
 `MOIRAE_QWEN_DISABLE_METAL4=1` forces the legacy GEMM path.
 Tiled MPP attention is experimental and opt-in with
 `MOIRAE_QWEN_MPP_ATTENTION=1`; it is used only for prefill batches of at least
 64 tokens when Metal 4 and its threadgroup-memory requirements are available.
-The experimental Q4_K_M 128-token MPP tile can be selected with
-`MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=1`; the default 64×64 tile remains unchanged.
+Q4_K_M uses the 128-token × 32-output-column MPP tile by default. Set
+`MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` to use the 64×64 fallback.
 `MOIRAE_QWEN_MAX_GEN_TOKENS` can cap generated tokens to 1-512 (default 512),
 useful for paired throughput measurements.
 
@@ -262,7 +264,8 @@ Convert the Qwen 2.5 tokenizer into the zero-allocation 16 KB page-aligned AOT b
 ```bash
 python3 tools/qwen_export/convert_vocab_aot.py \
     --input models/qwen2.5-32b/tokenizer.json \
-    --output ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin
+    --output ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin \
+    --control-tokens-output engines/qwen2.5/frontend/qwen_tokens.c
 
 ```
 
@@ -283,6 +286,66 @@ of three terminal instances:
     --prompt "Explain quantum computing in three sentences."
 
 ```
+
+## DeepSeek-R1-Distill-Qwen-32B (FP16, Q8_0, Q4_K_M; 131K context)
+
+Moirae supports the Hugging Face BF16 Safetensors release through a dedicated
+DeepSeek frontend, C backend, and Metal kernels. It uses the model's Qwen2 dimensions and
+its `1e-5` RMSNorm epsilon, but has a separate session model ID and
+conversation template. A 131,072-token context creates a 32 GiB FP16 KV
+cache. FP16, Q8_0, and Q4_K_M use dedicated backend binaries and AOT
+directories.
+
+Install the export dependencies, build the DeepSeek targets, then convert the
+downloaded checkpoint:
+
+```bash
+python3 -m pip install -r tools/qwen_export/requirements.txt
+make deepseek_all
+make deepseek_backend_q8_0
+make deepseek_backend_q4_k_m
+
+python3 tools/qwen_export/convert_vocab_aot.py \
+    --input ~/.moirae/models/deepseek-r1-distill-qwen-32b/tokenizer.json \
+    --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/qwen_vocab_aot.bin \
+    --control-tokens-output engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c
+
+python3 tools/qwen_export/convert_deepseek_safetensors_aot.py \
+    --input-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
+    --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/fp16/qwen_weights_aot.bin
+```
+
+The vocabulary command regenerates the committed DeepSeek control-token source;
+rebuild `make deepseek_all` if it changes. Create and run a DeepSeek session:
+
+```bash
+SESSION_ID=$(./build/deepseek-r1-distill-qwen-32b/deepseek_session_create)
+
+./build/deepseek-r1-distill-qwen-32b/fp16/deepseek_backend --session-id "$SESSION_ID"
+./build/deepseek-r1-distill-qwen-32b/deepseek_output_frontend --session-id "$SESSION_ID"
+./build/deepseek-r1-distill-qwen-32b/deepseek_input_frontend --session-id "$SESSION_ID" \
+    --prompt "Explain the relationship between recursion and induction."
+```
+
+For trusted GGUF Q8_0 or Q4_K_M weights, convert the selected file into its
+matching AOT directory and launch the matching backend:
+
+```bash
+python3 tools/qwen_export/convert_weights_aot.py \
+    --inputs ~/.moirae/models/deepseek-r1-distill-qwen-32b/gguf-q8_0/DeepSeek-R1-Distill-Qwen-32B-Q8_0.gguf \
+    --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/q8_0/qwen_weights_aot.bin
+
+./build/deepseek-r1-distill-qwen-32b/q8_0/deepseek_backend --session-id "$SESSION_ID"
+# Or: build/deepseek-r1-distill-qwen-32b/q4_k_m/deepseek_backend
+```
+
+Set `MOIRAE_DEEPSEEK_WEIGHTS` to use an AOT weight file outside the default
+location. Use `deepseek_session_status` and `deepseek_shutdown` for DeepSeek
+sessions; Qwen session tools intentionally reject the DeepSeek model ID.
+
+All Qwen and DeepSeek backends accept `--shutdown-on-eos` to exit after EOS,
+or `--shutdown-on-complete` to exit after any completed generation. The latter
+is useful for capped benchmark runs.
 
 ## Measured Performance
 

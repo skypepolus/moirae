@@ -12,9 +12,15 @@ Q8_0_DIR = $(MODEL_BUILD_DIR)/q8_0
 Q4_K_M_DIR = $(MODEL_BUILD_DIR)/q4_k_m
 Q4_CPU_PIPELINE_DIR = $(MODEL_BUILD_DIR)/q4_k_m_cpu_pipeline
 Q4_K64_DIR = $(MODEL_BUILD_DIR)/q4_k_m_k64
+DEEPSEEK_BUILD_DIR = build/deepseek-r1-distill-qwen-32b
+DEEPSEEK_FP16_DIR = $(DEEPSEEK_BUILD_DIR)/fp16
+DEEPSEEK_Q8_0_DIR = $(DEEPSEEK_BUILD_DIR)/q8_0
+DEEPSEEK_Q4_K_M_DIR = $(DEEPSEEK_BUILD_DIR)/q4_k_m
 SRC_QWEN = engines/qwen2.5
+SRC_DEEPSEEK = engines/deepseek-r1-distill-qwen-32b
 SRC_SHARED = shared
 QWEN_KERNEL_DIR = $(SRC_QWEN)/kernels
+DEEPSEEK_KERNEL_DIR = $(SRC_DEEPSEEK)/kernels
 Q4_CPU_PIPELINE_SOURCE_DIR = $(SRC_QWEN)/experiments/q4_cpu_weight_pipeline
 Q4_K64_SOURCE_DIR = $(SRC_QWEN)/experiments/q4_k_m_k64
 QWEN_BACKEND_SOURCES = \
@@ -25,18 +31,36 @@ QWEN_BACKEND_SOURCES = \
 	$(SRC_SHARED)/uds_server.c \
 	$(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/qwen_session.c
+DEEPSEEK_BACKEND_SOURCES = \
+	$(SRC_DEEPSEEK)/backend/deepseek_engine.c \
+	$(SRC_DEEPSEEK)/backend/deepseek_weights.c \
+	$(SRC_DEEPSEEK)/backend/metal_bridge_deepseek.m \
+	$(SRC_SHARED)/shm_utils.c \
+	$(SRC_SHARED)/uds_server.c \
+	$(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/qwen_session.c
 QWEN_COMMON_KERNEL_SOURCES = \
 	$(QWEN_KERNEL_DIR)/common/qwen_attention.metal \
 	$(QWEN_KERNEL_DIR)/common/qwen_gemm_common.metal \
 	$(QWEN_KERNEL_DIR)/common/qwen_gemm_types.metal
+DEEPSEEK_COMMON_KERNEL_SOURCES = \
+	$(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal \
+	$(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal \
+	$(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_types.metal
 QWEN_METAL_INCLUDE = -I$(QWEN_KERNEL_DIR)
 QWEN_METAL_FLAGS = -O3 $(QWEN_METAL_INCLUDE)
 QWEN_METAL4_FLAGS = -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 $(QWEN_METAL_INCLUDE)
 FP16_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/fp16/qwen_gemm.metal
+DEEPSEEK_FP16_GEMM_SOURCE = $(DEEPSEEK_KERNEL_DIR)/fp16/deepseek_gemm.metal
+DEEPSEEK_Q8_0_GEMM_SOURCE = $(DEEPSEEK_KERNEL_DIR)/q8_0/deepseek_gemm.metal
+DEEPSEEK_Q4_K_M_GEMM_SOURCE = $(DEEPSEEK_KERNEL_DIR)/q4_k_m/deepseek_gemm.metal
 Q8_0_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q8_0/qwen_gemm.metal
 Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 
 .PHONY: all qwen_all prep qwen_backend qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
+	deepseek_all deepseek_backend_fp16 deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_backend_validate deepseek_session_create deepseek_session_status \
+	deepseek_shutdown deepseek_input_frontend deepseek_output_frontend \
+	test_deepseek_session \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
 	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache \
@@ -49,10 +73,25 @@ all: qwen_all
 qwen_all: prep qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
 	qwen_input_frontend qwen_output_frontend qwen_session_create qwen_session_status qwen_shutdown
 
+deepseek_all: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend \
+	deepseek_session_create deepseek_session_status deepseek_shutdown
+
 prep:
 	mkdir -p $(BUILD_DIR)
 
 $(FP16_DIR) $(Q8_0_DIR) $(Q4_K_M_DIR):
+	mkdir -p $@
+
+$(DEEPSEEK_BUILD_DIR):
+	mkdir -p $@
+
+$(DEEPSEEK_FP16_DIR): | $(DEEPSEEK_BUILD_DIR)
+	mkdir -p $@
+
+$(DEEPSEEK_Q8_0_DIR): | $(DEEPSEEK_BUILD_DIR)
+	mkdir -p $@
+
+$(DEEPSEEK_Q4_K_M_DIR): | $(DEEPSEEK_BUILD_DIR)
 	mkdir -p $@
 
 $(Q4_CPU_PIPELINE_DIR):
@@ -84,6 +123,42 @@ $(FP16_DIR)/qwen_kernels_metal4.metallib: $(QWEN_COMMON_KERNEL_SOURCES) $(FP16_G
 	xcrun -sdk macosx metal $(QWEN_METAL4_FLAGS) -c $(QWEN_KERNEL_DIR)/common/qwen_gemm_common.metal -o $(FP16_DIR)/qwen_gemm_common_metal4.air
 	xcrun -sdk macosx metal $(QWEN_METAL4_FLAGS) -c $(FP16_GEMM_SOURCE) -o $(FP16_DIR)/qwen_gemm_fp16_metal4.air
 	xcrun -sdk macosx metallib $(FP16_DIR)/qwen_attention_metal4.air $(FP16_DIR)/qwen_gemm_common_metal4.air $(FP16_DIR)/qwen_gemm_fp16_metal4.air -o $@
+
+$(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_FP16_GEMM_SOURCE) | $(DEEPSEEK_FP16_DIR)
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_FP16_DIR)/deepseek_attention.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_FP16_DIR)/deepseek_gemm_common.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_FP16_GEMM_SOURCE) -o $(DEEPSEEK_FP16_DIR)/deepseek_gemm_fp16.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_FP16_DIR)/deepseek_attention.air $(DEEPSEEK_FP16_DIR)/deepseek_gemm_common.air $(DEEPSEEK_FP16_DIR)/deepseek_gemm_fp16.air -o $@
+
+$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_FP16_GEMM_SOURCE) | $(DEEPSEEK_FP16_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_FP16_DIR)/deepseek_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_FP16_DIR)/deepseek_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_FP16_GEMM_SOURCE) -o $(DEEPSEEK_FP16_DIR)/deepseek_gemm_fp16_metal4.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_FP16_DIR)/deepseek_attention_metal4.air $(DEEPSEEK_FP16_DIR)/deepseek_gemm_common_metal4.air $(DEEPSEEK_FP16_DIR)/deepseek_gemm_fp16_metal4.air -o $@
+
+$(DEEPSEEK_Q8_0_DIR)/deepseek_kernels.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_Q8_0_GEMM_SOURCE) | $(DEEPSEEK_Q8_0_DIR)
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_Q8_0_DIR)/deepseek_attention.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_common.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_Q8_0_GEMM_SOURCE) -o $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_q8_0.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_Q8_0_DIR)/deepseek_attention.air $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_common.air $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_q8_0.air -o $@
+
+$(DEEPSEEK_Q8_0_DIR)/deepseek_kernels_metal4.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_Q8_0_GEMM_SOURCE) | $(DEEPSEEK_Q8_0_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_Q8_0_DIR)/deepseek_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_Q8_0_GEMM_SOURCE) -o $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_q8_0_metal4.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_Q8_0_DIR)/deepseek_attention_metal4.air $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_common_metal4.air $(DEEPSEEK_Q8_0_DIR)/deepseek_gemm_q8_0_metal4.air -o $@
+
+$(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_Q4_K_M_GEMM_SOURCE) | $(DEEPSEEK_Q4_K_M_DIR)
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_attention.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_common.air
+	xcrun -sdk macosx metal -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_Q4_K_M_GEMM_SOURCE) -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_q4_k_m.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_Q4_K_M_DIR)/deepseek_attention.air $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_common.air $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_q4_k_m.air -o $@
+
+$(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels_metal4.metallib: $(DEEPSEEK_COMMON_KERNEL_SOURCES) $(DEEPSEEK_Q4_K_M_GEMM_SOURCE) | $(DEEPSEEK_Q4_K_M_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_attention.metal -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_KERNEL_DIR)/common/deepseek_gemm_common.metal -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR -O3 -I$(DEEPSEEK_KERNEL_DIR) -c $(DEEPSEEK_Q4_K_M_GEMM_SOURCE) -o $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_q4_k_m_metal4.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_Q4_K_M_DIR)/deepseek_attention_metal4.air $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_common_metal4.air $(DEEPSEEK_Q4_K_M_DIR)/deepseek_gemm_q4_k_m_metal4.air -o $@
 
 $(Q8_0_DIR)/qwen_kernels_metal4.metallib: $(QWEN_COMMON_KERNEL_SOURCES) $(Q8_0_GEMM_SOURCE) | $(Q8_0_DIR)
 	xcrun -sdk macosx metal $(QWEN_METAL4_FLAGS) -c $(QWEN_KERNEL_DIR)/common/qwen_attention.metal -o $(Q8_0_DIR)/qwen_attention_metal4.air
@@ -139,6 +214,55 @@ $(Q8_0_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		-o $@
 
 qwen_backend_fp16: $(FP16_DIR)/qwen_backend
+
+DEEPSEEK_CFLAGS = -DMOIRAE_MODEL_ID=\"deepseek-r1-distill-qwen-32b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"deepseek-r1-distill-qwen-32b\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX -DMOIRAE_DEEPSEEK_CHAT_TEMPLATE=1 \
+	-DMOIRAE_METALLIB_PATH=\"$(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib\" \
+	-DMOIRAE_METALLIB_METAL4_PATH=\"$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib\" \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_DEEPSEEK_WEIGHTS\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"deepseek-r1-distill-qwen-32b\"
+
+$(DEEPSEEK_FP16_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
+		$(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c include/qwen_model_config.h \
+		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
+		$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
+		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c -o $@
+
+deepseek_backend_fp16: $(DEEPSEEK_FP16_DIR)/deepseek_backend
+
+$(DEEPSEEK_Q8_0_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
+		$(SRC_DEEPSEEK)/backend/deepseek_precision_q8_0.c include/qwen_model_config.h \
+		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h $(DEEPSEEK_Q8_0_DIR)/deepseek_kernels.metallib \
+		$(DEEPSEEK_Q8_0_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_Q8_0_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
+		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_q8_0.c -o $@
+
+deepseek_backend_q8_0: $(DEEPSEEK_Q8_0_DIR)/deepseek_backend
+
+$(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
+		$(SRC_DEEPSEEK)/backend/deepseek_precision_q4_k_m.c include/qwen_model_config.h \
+		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h $(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels.metallib \
+		$(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
+		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_q4_k_m.c -o $@
+
+deepseek_backend_q4_k_m: $(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend
+
+$(DEEPSEEK_FP16_DIR)/deepseek_backend_validate: $(DEEPSEEK_BACKEND_SOURCES) \
+		$(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c include/qwen_model_config.h \
+		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
+		include/qwen_session.h $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
+		$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
+		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c -o $@
+
+deepseek_backend_validate: $(DEEPSEEK_FP16_DIR)/deepseek_backend_validate
 
 qwen_backend_q8_0: $(Q8_0_DIR)/qwen_backend
 
@@ -220,6 +344,12 @@ test_qwen_session: tests/test_qwen_session.c shared/qwen_session.c \
 		-o $(BUILD_DIR)/test_qwen_session
 	$(BUILD_DIR)/test_qwen_session
 
+test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) tests/test_qwen_session.c shared/qwen_session.c \
+		-o $(DEEPSEEK_BUILD_DIR)/test_deepseek_session
+	$(DEEPSEEK_BUILD_DIR)/test_deepseek_session
+
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
 
@@ -250,6 +380,7 @@ qwen_backend: $(FP16_DIR)/qwen_backend | prep
 qwen_input_frontend:
 	$(CC) $(CFLAGS) \
 		$(SRC_QWEN)/frontend/input_qwen.c \
+		$(SRC_QWEN)/frontend/qwen_tokens.c \
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
 		$(SRC_SHARED)/qwen_session.c \
@@ -258,11 +389,47 @@ qwen_input_frontend:
 qwen_output_frontend:
 	$(CC) $(CFLAGS) \
 		$(SRC_QWEN)/frontend/output_qwen.c \
+		$(SRC_QWEN)/frontend/qwen_tokens.c \
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
 		$(SRC_SHARED)/uds_server.c \
 		$(SRC_SHARED)/qwen_session.c \
 		-o $(BUILD_DIR)/qwen_output_frontend
+
+deepseek_session_create: tools/qwen_session_create.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) tools/qwen_session_create.c \
+		shared/qwen_session.c -o $(DEEPSEEK_BUILD_DIR)/deepseek_session_create
+
+deepseek_session_status: tools/qwen_session_status.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) tools/qwen_session_status.c \
+		shared/qwen_session.c -o $(DEEPSEEK_BUILD_DIR)/deepseek_session_status
+
+deepseek_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		include/shm_ipc_protocol.h include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $(DEEPSEEK_BUILD_DIR)/deepseek_shutdown
+
+deepseek_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c \
+		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
+		include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) \
+		-I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/input_qwen.c \
+		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		-o $(DEEPSEEK_BUILD_DIR)/deepseek_input_frontend
+
+deepseek_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c \
+		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
+		include/qwen_model_config.h | $(DEEPSEEK_BUILD_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) \
+		-I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/output_qwen.c \
+		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_BUILD_DIR)/deepseek_output_frontend
 
 qwen_kernels_fp16: $(FP16_DIR)/qwen_kernels.metallib
 
@@ -283,3 +450,12 @@ clean:
 		$(Q4_CPU_PIPELINE_DIR)/qwen_backend $(Q4_CPU_PIPELINE_DIR)/test_qwen_cpu_q4_dequant
 	rm -f $(Q4_K64_DIR)/*.air $(Q4_K64_DIR)/*.metallib $(Q4_K64_DIR)/qwen_backend \
 		$(Q4_K64_DIR)/qwen_backend_validate
+	rm -f $(DEEPSEEK_FP16_DIR)/*.air $(DEEPSEEK_FP16_DIR)/*.metallib \
+		$(DEEPSEEK_FP16_DIR)/deepseek_backend $(DEEPSEEK_FP16_DIR)/deepseek_backend_validate
+	rm -f $(DEEPSEEK_Q8_0_DIR)/*.air $(DEEPSEEK_Q8_0_DIR)/*.metallib \
+		$(DEEPSEEK_Q8_0_DIR)/deepseek_backend \
+	rm -f $(DEEPSEEK_Q4_K_M_DIR)/*.air $(DEEPSEEK_Q4_K_M_DIR)/*.metallib \
+		$(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend \
+		$(DEEPSEEK_BUILD_DIR)/deepseek_session_create $(DEEPSEEK_BUILD_DIR)/deepseek_session_status \
+		$(DEEPSEEK_BUILD_DIR)/deepseek_shutdown $(DEEPSEEK_BUILD_DIR)/deepseek_input_frontend \
+		$(DEEPSEEK_BUILD_DIR)/deepseek_output_frontend $(DEEPSEEK_BUILD_DIR)/test_deepseek_session

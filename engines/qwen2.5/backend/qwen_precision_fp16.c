@@ -1,4 +1,5 @@
 #include "qwen_precision.h"
+#include "qwen_model_config.h"
 
 const uint32_t qwen_weight_ggml_type = 1;
 const uint32_t qwen_weight_ggml_type_alt = 0;
@@ -7,8 +8,8 @@ const uint32_t qwen_weight_supports_metal4 = 1;
 const uint32_t qwen_gemm_batched_tile_n = 32;
 const uint32_t qwen_gemm_batched_tile_k = 32;
 const char qwen_weight_format[] = "fp16";
-const char qwen_metallib_path[] = "build/qwen2.5/32b/fp16/qwen_kernels.metallib";
-const char qwen_metallib_metal4_path[] = "build/qwen2.5/32b/fp16/qwen_kernels_metal4.metallib";
+const char qwen_metallib_path[] = MOIRAE_METALLIB_PATH;
+const char qwen_metallib_metal4_path[] = MOIRAE_METALLIB_METAL4_PATH;
 
 const char qwen_embed_kernel_name[] = "qwen_embed_f16";
 const char qwen_embed_batched_kernel_name[] = "qwen_embed_f16_batched";

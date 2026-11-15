@@ -9,6 +9,7 @@
 #include "qwen_weights.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
+#include "qwen_model_config.h"
 #include <sys/time.h>
 #include <stdalign.h>
 
@@ -104,7 +105,7 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
                                                uint64_t rope_start_pos) {
     // 0. Pre-Attention RMSNorm across all M prompt tokens
     metal_dispatch_rmsnorm_batched(s->batched_norm, s->batched_hidden, s->mtl_weights_buffer,
-                                   s->model_weights->layers[0].attn_norm.offset, 1e-6f, 5120, M);
+                                   s->model_weights->layers[0].attn_norm.offset, MOIRAE_RMS_NORM_EPS, 5120, M);
 
     for (uint32_t l = 0; l < 64; l++) {
         const QwenLayerWeights* lw = &s->model_weights->layers[l];
@@ -135,11 +136,11 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
         // 2. RoPE & KV Cache Appending: operates in-place on Q/K and appends to KV pool
         metal_dispatch_rope_batched(s->batched_q, s->batched_k, rope_start_pos, 40, 8, 1000000.0f, M);
         metal_dispatch_kv_append_batched(s->kv_metal_buffer, s->batched_k, s->batched_v,
-                                         l, kv_start_seq_len, 32768, 8, M);
+                                         l, kv_start_seq_len, MOIRAE_CONTEXT_LIMIT, 8, M);
 
         // 3. Batched Causal Attention: reads Q and KV pool, writes batched_attn_out
         metal_dispatch_causal_gqa_batched(s->batched_attn_out, s->batched_q, s->kv_metal_buffer,
-                                          l, kv_start_seq_len, 32768, M);
+                                          l, kv_start_seq_len, MOIRAE_CONTEXT_LIMIT, M);
 
         // 4. Output Projection: M x 5120 -> M x 5120
         metal_dispatch_gemm_batched(s->batched_proj_out, s->batched_attn_out, s->mtl_weights_buffer,
@@ -147,7 +148,7 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
 
         // 5. Fused Residual Addition + MLP RMSNorm: updates batched_hidden and writes batched_norm
         metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_proj_out,
-                                                      s->mtl_weights_buffer, lw->mlp_norm.offset, 1e-6f, 5120, M);
+                                                      s->mtl_weights_buffer, lw->mlp_norm.offset, MOIRAE_RMS_NORM_EPS, 5120, M);
 
         // 6. MLP Gate & Up Projections: read batched_norm concurrently
         metal_dispatch_gemm_batched(s->batched_gate, s->batched_norm, s->mtl_weights_buffer,
@@ -166,7 +167,7 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
         uint64_t next_norm_offset = (l + 1 < 64) ? s->model_weights->layers[l + 1].attn_norm.offset
                                                  : s->model_weights->output_norm.offset;
         metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_down,
-                                                      s->mtl_weights_buffer, next_norm_offset, 1e-6f, 5120, M);
+                                                      s->mtl_weights_buffer, next_norm_offset, MOIRAE_RMS_NORM_EPS, 5120, M);
     }
 
     // Single pipeline synchronization before logits projection
@@ -176,7 +177,7 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
 static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len,
                                       uint64_t rope_position) {
     metal_dispatch_rmsnorm(s->norm_out, s->hidden_state, s->mtl_weights_buffer,
-                           s->model_weights->layers[0].attn_norm.offset, 1e-6f, 5120);
+                           s->model_weights->layers[0].attn_norm.offset, MOIRAE_RMS_NORM_EPS, 5120);
     metal_barrier();
 
     for (uint32_t l = 0; l < 64; l++) {
@@ -192,11 +193,11 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         metal_barrier();
 
         metal_dispatch_rope(s->q_buf, s->k_buf, rope_position, 40, 8, 1000000.0f);
-        metal_dispatch_kv_append(s->kv_metal_buffer, s->k_buf, s->v_buf, l, current_seq_len, 32768, 8);
+        metal_dispatch_kv_append(s->kv_metal_buffer, s->k_buf, s->v_buf, l, current_seq_len, MOIRAE_CONTEXT_LIMIT, 8);
         metal_barrier();
 
         // 2. Attention and Out Projection
-        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, 32768);
+        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, MOIRAE_CONTEXT_LIMIT);
         metal_barrier();
 
         metal_dispatch_gemv_offset(s->proj_out, s->attn_out, 0, s->mtl_weights_buffer, lw->wo.offset, 5120, 5120, 
@@ -205,7 +206,7 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
 
         // 3. Fused Residual Addition + MLP RMSNorm
         metal_dispatch_fused_residual_rmsnorm(s->hidden_state, s->norm_out, s->proj_out, s->mtl_weights_buffer,
-                                              lw->mlp_norm.offset, 1e-6f, 5120);
+                                              lw->mlp_norm.offset, MOIRAE_RMS_NORM_EPS, 5120);
         metal_barrier();
 
         // 4. MLP Gate and Up projections
@@ -226,7 +227,7 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         uint64_t next_norm_offset = (l + 1 < 64) ? s->model_weights->layers[l + 1].attn_norm.offset
                                                  : s->model_weights->output_norm.offset;
         metal_dispatch_fused_residual_rmsnorm(s->hidden_state, s->norm_out, s->down_buf, s->mtl_weights_buffer,
-                                              next_norm_offset, 1e-6f, 5120);
+                                              next_norm_offset, MOIRAE_RMS_NORM_EPS, 5120);
         metal_barrier();
     }
 }
@@ -273,10 +274,35 @@ static void discard_kv_cache_on_exit(void) {
 }
 
 int main(int argc, char** argv) {
-    uint64_t active_session_id;
-    if (argc != 3 || strcmp(argv[1], "--session-id") != 0 ||
-        qwen_session_parse_id(argv[2], &active_session_id) != 0) {
-        fprintf(stderr, "Usage: %s --session-id <16-hex-digits>\n", argv[0]);
+    if (setvbuf(stdout, NULL, _IOLBF, 0) != 0) {
+        fprintf(stderr, "[Backend] Failed to enable line-buffered stdout.\n");
+        return 1;
+    }
+    uint64_t active_session_id = 0;
+    int have_session_id = 0;
+    int shutdown_on_eos = 0;
+    int shutdown_on_complete = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
+            if (have_session_id || qwen_session_parse_id(argv[++i], &active_session_id) != 0) {
+                have_session_id = 0;
+                break;
+            }
+            have_session_id = 1;
+        } else if (strcmp(argv[i], "--shutdown-on-eos") == 0) {
+            shutdown_on_eos = 1;
+        } else if (strcmp(argv[i], "--shutdown-on-complete") == 0) {
+            shutdown_on_complete = 1;
+        } else {
+            have_session_id = 0;
+            break;
+        }
+    }
+    if (!have_session_id) {
+        fprintf(stderr,
+                "Usage: %s --session-id <16-hex-digits> "
+                "[--shutdown-on-eos] [--shutdown-on-complete]\n",
+                argv[0]);
         return 1;
     }
     char backend_path[4096], output_path[4096];
@@ -322,13 +348,13 @@ int main(int argc, char** argv) {
 
     char default_weights_path[4096];
     int weights_path_length = snprintf(default_weights_path, sizeof(default_weights_path),
-                                       "%s/.moirae/bin/qwen2.5/32b/%s/qwen_weights_aot.bin",
+                                       "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
                                        home_dir, qwen_weight_format);
     if (weights_path_length < 0 || (size_t)weights_path_length >= sizeof(default_weights_path)) {
         fprintf(stderr, "[Backend] Default AOT weights path is too long.\n");
         return 1;
     }
-    const char* weights_path = getenv("MOIRAE_QWEN_WEIGHTS");
+    const char* weights_path = getenv(MOIRAE_WEIGHTS_ENV);
     if (!weights_path || !weights_path[0]) {
         weights_path = default_weights_path;
     }
@@ -364,8 +390,8 @@ int main(int argc, char** argv) {
            (model_weights.layers[63].w_down.offset % 16384 == 0) ? "YES" : "NO");
 
     // 4. Map monolithic KV cache pool. Session token history is file-backed.
-    // Monolithic Linear KV Cache: 64 layers * 8 heads * 128 dim * 2 bytes * 32768 tokens * 2 (K and V) = 8.59 GB
-    size_t kv_pool_size = 32768ULL * 131072ULL * 2ULL;
+    // Monolithic Linear KV Cache: 64 layers * 8 heads * 128 dimensions * FP16 * K/V.
+    size_t kv_pool_size = (size_t)MOIRAE_CONTEXT_LIMIT * 131072ULL * 2ULL;
     if (prepare_temp_kv_cache_path(active_session_id, kv_path, sizeof(kv_path)) != 0 ||
         qwen_session_set_backend_info(&session, (uint32_t)getpid(), kv_path) != 0) {
         return 1;
@@ -519,7 +545,9 @@ int main(int argc, char** argv) {
 
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
-            if (chunk_tokens > MAX_PREFILL_TOKENS) chunk_tokens = MAX_PREFILL_TOKENS;
+            if (chunk_tokens > MOIRAE_PREFILL_CHUNK_LIMIT) {
+                chunk_tokens = MOIRAE_PREFILL_CHUNK_LIMIT;
+            }
             uint64_t absolute_position = processed_history_end;
 
             if (chunk_tokens == 1) {
@@ -699,6 +727,8 @@ int main(int argc, char** argv) {
         atomic_store_explicit(&session.metadata->status, final_status, memory_order_release);
         release_session_owner(&session, backend_owner);
         close(out_sock);
+        int generated_eos = has_next_token &&
+            (next_token == QWEN_TOKEN_ENDOFTEXT || next_token == QWEN_TOKEN_IM_END);
         if (final_status == QWEN_SESSION_CONTEXT_FULL ||
             final_status == QWEN_SESSION_HISTORY_FULL) {
             break;
@@ -707,6 +737,7 @@ int main(int argc, char** argv) {
             exit_status = 1;
             break;
         }
+        if (shutdown_on_complete || (shutdown_on_eos && generated_eos)) break;
     }
 
 backend_cleanup:
