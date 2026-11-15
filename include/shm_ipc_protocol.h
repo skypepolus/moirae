@@ -34,6 +34,7 @@ typedef struct __attribute__((packed)) {
     uint64_t off_string_pool;
     uint64_t off_trie;
     uint64_t total_size;
+    uint64_t off_tokenizer; // Version 2: pre-tokenizer rules and BPE merges
 } AOTVocabHeader;
 
 // AOT Weight Header (32 bytes)

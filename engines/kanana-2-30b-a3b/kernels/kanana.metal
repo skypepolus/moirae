@@ -1,0 +1,438 @@
+#include <metal_stdlib>
+#if defined(KANANA_METAL4)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
+using namespace metal;
+
+constant uint HIDDEN = 2048, HEADS = 32, NOPE = 128, ROPE = 64, VALUE = 128;
+constant uint ATTENTION = 4096, LATENT = 512, CACHE_VALUES = 576;
+constant uint EXPERTS = 128, TOPK = 6, EXPERT_WIDTH = 768;
+constant float ROUTED_SCALING = 2.448f;
+
+kernel void kanana_embed(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
+                              device const uint *token [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < HIDDEN) out[i] = weights[(ulong)token[0] * HIDDEN + i];
+}
+
+kernel void kanana_gemv(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                              device const half *weights [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                              constant uint &cols [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    if (row >= rows) return;
+    float sum = 0.0f;
+    device const half *row_weights = weights + (ulong)row * cols;
+    for (uint col = lane * 4; col < cols; col += width * 4) {
+        half4 w = *(device const half4 *)(row_weights + col);
+        half4 x = *(device const half4 *)(in + col);
+        sum += dot(float4(w), float4(x));
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
+kernel void kanana_rmsnorm(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                                device const half *weight [[buffer(2)]], constant uint &n [[buffer(3)]],
+                                constant float &eps [[buffer(4)]], uint lane [[thread_index_in_threadgroup]],
+                                uint width [[threads_per_threadgroup]]) {
+    float sum = 0.0f;
+    for (uint i = lane; i < n; i += width) sum += float(in[i]) * float(in[i]);
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = rsqrt(partial[0] / float(n) + eps);
+    for (uint i = lane; i < n; i += width)
+        out[i] = half(float(in[i]) * scale * float(weight[i]));
+}
+
+kernel void kanana_residual(device half *a [[buffer(0)]], device const half *b [[buffer(1)]],
+                                 constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) a[i] = half(float(a[i]) + float(b[i]));
+}
+
+kernel void kanana_swiglu(device half *out [[buffer(0)]], device const half *gate [[buffer(1)]],
+                                device const half *up [[buffer(2)]], constant uint &n [[buffer(3)]],
+                                uint i [[thread_position_in_grid]]) {
+    if (i < n) {
+        float x = float(gate[i]);
+        out[i] = half((x / (1.0f + exp(-x))) * float(up[i]));
+    }
+}
+
+/* Plain RoPE with base 1,000,000 over the 64 rotary dimensions. */
+static inline float rope_angle(uint pair, ulong position) {
+    return float(position) * pow(1000000.0f, -2.0f * float(pair) / float(ROPE));
+}
+
+kernel void kanana_rope(device half *q_out [[buffer(0)]], device const half *q [[buffer(1)]],
+                                  device half *key_out [[buffer(2)]], device const half *key [[buffer(3)]],
+                                  constant ulong &position [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= HEADS * (NOPE + ROPE)) return;
+    uint group = i / (NOPE + ROPE), dim = i % (NOPE + ROPE);
+    if (dim < NOPE) {
+        q_out[i] = q[i];
+        return;
+    }
+    uint rope_dim = dim - NOPE, pair = rope_dim % (ROPE / 2);
+    float angle = rope_angle(pair, position), c = cos(angle), s = sin(angle);
+    /* Reference layout: interleaved input pairs (2p, 2p+1) rotate into halves (p, p+32). */
+    uint source = pair * 2;
+    device const half *q_rope = q + group * (NOPE + ROPE) + NOPE;
+    float q0 = float(q_rope[source]), q1 = float(q_rope[source + 1]);
+    q_out[i] = rope_dim < ROPE / 2 ? half(q0 * c - q1 * s) : half(q1 * c + q0 * s);
+    if (group == 0 && rope_dim < ROPE) {
+        float k0 = float(key[source]), k1 = float(key[source + 1]);
+        key_out[rope_dim] = rope_dim < ROPE / 2 ? half(k0 * c - k1 * s) : half(k1 * c + k0 * s);
+    }
+}
+
+kernel void kanana_mla_cache_append(device half *cache [[buffer(0)]], device const half *latent [[buffer(1)]],
+                                         device const half *rope_key [[buffer(2)]], constant uint &layer [[buffer(3)]],
+                                         constant ulong &token [[buffer(4)]], constant uint &context [[buffer(5)]],
+                                         uint i [[thread_position_in_grid]]) {
+    if (i < CACHE_VALUES) {
+        ulong base = ((ulong)layer * context + token) * CACHE_VALUES;
+        cache[base + i] = i < LATENT ? latent[i] : rope_key[i - LATENT];
+    }
+}
+
+/* MLA absorption: q_abs[h,z] = sum_d q_nope[h,d] * K_up[h,d,z]. */
+kernel void kanana_mla_absorb(device half *q_abs [[buffer(0)]], device const half *q [[buffer(1)]],
+                                   device const half *kv_b [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+    if (index >= HEADS * LATENT) return;
+    uint h = index / LATENT, z = index % LATENT; float sum = 0.0f;
+    for (uint d = 0; d < NOPE; ++d)
+        sum += float(q[h * (NOPE + ROPE) + d]) * float(kv_b[(ulong)(h * (NOPE + VALUE) + d) * LATENT + z]);
+    q_abs[index] = half(sum);
+}
+
+kernel void kanana_mla_scores(device float *scores [[buffer(0)]], device const half *q_abs [[buffer(1)]],
+                                   device const half *q [[buffer(2)]], device const half *cache [[buffer(3)]],
+                                   constant uint &layer [[buffer(4)]], constant ulong &count [[buffer(5)]],
+                                   constant uint &context [[buffer(6)]], uint index [[thread_position_in_grid]]) {
+    if (index >= HEADS * count) return;
+    uint h = index / count; ulong t = index % count;
+    device const half *c = cache + ((ulong)layer * context + t) * CACHE_VALUES;
+    float score = 0.0f;
+    for (uint z = 0; z < LATENT; ++z) score += float(q_abs[h * LATENT + z]) * float(c[z]);
+    for (uint d = 0; d < ROPE; ++d) score += float(q[h * (NOPE + ROPE) + NOPE + d]) * float(c[LATENT + d]);
+    scores[(ulong)h * context + t] =
+        score * rsqrt(192.0f);
+}
+
+kernel void kanana_mla_softmax(device float *scores [[buffer(0)]], constant ulong &count [[buffer(1)]],
+                                    constant uint &context [[buffer(2)]], uint h [[thread_position_in_grid]]) {
+    if (h >= HEADS) return;
+    device float *row = scores + (ulong)h * context; float maximum = -INFINITY;
+    for (ulong t = 0; t < count; ++t) maximum = max(maximum, row[t]);
+    float denom = 0.0f;
+    for (ulong t = 0; t < count; ++t) { row[t] = exp(row[t] - maximum); denom += row[t]; }
+    for (ulong t = 0; t < count; ++t) row[t] /= denom;
+}
+
+kernel void kanana_mla_latent_attention(device half *out [[buffer(0)]], device const float *scores [[buffer(1)]],
+                                             device const half *cache [[buffer(2)]], constant uint &layer [[buffer(3)]],
+                                             constant ulong &count [[buffer(4)]], constant uint &context [[buffer(5)]],
+                                             uint index [[thread_position_in_grid]]) {
+    if (index >= HEADS * LATENT) return;
+    uint h = index / LATENT, z = index % LATENT; float sum = 0.0f;
+    device const float *row = scores + (ulong)h * context;
+    for (ulong t = 0; t < count; ++t)
+        sum += row[t] * float(cache[((ulong)layer * context + t) * CACHE_VALUES + z]);
+    out[index] = half(sum);
+}
+
+kernel void kanana_mla_value_project(device half *out [[buffer(0)]], device const half *latent [[buffer(1)]],
+                                          device const half *kv_b [[buffer(2)]], uint index [[thread_position_in_grid]]) {
+    if (index >= HEADS * VALUE) return;
+    uint h = index / VALUE, d = index % VALUE; float sum = 0.0f;
+    /* KV-B rows are per head: 128 K rows followed by 128 V rows. */
+    uint row = h * (NOPE + VALUE) + NOPE + d;
+    for (uint z = 0; z < LATENT; ++z) sum += float(kv_b[(ulong)row * LATENT + z]) * float(latent[h * LATENT + z]);
+    out[index] = half(sum);
+}
+
+/* Reference routing: sigmoid scores; the top six are chosen by score plus a
+ * per-expert correction bias, and the chosen scores (without the bias) are
+ * normalized to sum to one and multiplied by the routed scaling factor. */
+static inline void route_top6(device const half *logits, device const half *bias,
+                              device ushort *indices, device half *weights) {
+    float score[EXPERTS];
+    for (uint e = 0; e < EXPERTS; ++e) score[e] = 1.0f / (1.0f + exp(-float(logits[e])));
+    ushort chosen[TOPK];
+    float total = 0.0f;
+    for (uint i = 0; i < TOPK; ++i) {
+        float best = -INFINITY; ushort selected = 0;
+        for (ushort e = 0; e < EXPERTS; ++e) {
+            bool used = false; for (uint j = 0; j < i; ++j) used |= chosen[j] == e;
+            float choice = score[e] + float(bias[e]);
+            if (!used && choice > best) { best = choice; selected = e; }
+        }
+        chosen[i] = selected;
+        total += score[selected];
+    }
+    for (uint i = 0; i < TOPK; ++i) {
+        indices[i] = chosen[i];
+        weights[i] = half(score[chosen[i]] / (total + 1e-20f) * ROUTED_SCALING);
+    }
+}
+
+kernel void kanana_route_top6(device const half *logits [[buffer(0)]], device ushort *indices [[buffer(1)]],
+                              device half *weights [[buffer(2)]], device const half *bias [[buffer(3)]],
+                              uint lane [[thread_position_in_grid]]) {
+    if (lane) return;
+    route_top6(logits, bias, indices, weights);
+}
+
+kernel void kanana_moe_gate_up(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                                    device const half *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                                    device const ulong *offsets [[buffer(4)]], constant uint &layer [[buffer(5)]],
+                                    uint index [[thread_position_in_grid]]) {
+    if (index >= TOPK * EXPERT_WIDTH) return;
+    uint route = index / EXPERT_WIDTH, neuron = index % EXPERT_WIDTH, expert = ids[route];
+    ulong base = ((ulong)layer * EXPERTS + expert) * 3, gate = offsets[base], up = offsets[base + 1];
+    device const half *gw = weights + gate / sizeof(half), *uw = weights + up / sizeof(half);
+    float g = 0.0f, u = 0.0f;
+    for (uint d = 0; d < HIDDEN; ++d) { float x = float(in[d]); g += float(gw[(ulong)neuron * HIDDEN + d]) * x; u += float(uw[(ulong)neuron * HIDDEN + d]) * x; }
+    out[index] = half((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void kanana_moe_down(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
+                                 device const half *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                                 device const half *route_weights [[buffer(4)]], device const ulong *offsets [[buffer(5)]],
+                                 constant uint &layer [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    if (row >= HIDDEN) return;
+    float sum = 0.0f;
+    for (uint k = lane; k < TOPK * EXPERT_WIDTH; k += width) {
+        uint route = k / EXPERT_WIDTH, neuron = k % EXPERT_WIDTH, expert = ids[route];
+        ulong down = offsets[((ulong)layer * EXPERTS + expert) * 3 + 2];
+        sum += float(route_weights[route]) * float(weights[down / sizeof(half) + (ulong)row * EXPERT_WIDTH + neuron]) * float(intermediate[k]);
+    }
+    sum = simd_sum(sum); threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) out[row] = half(partial[0]);
+}
+
+kernel void kanana_argmax(device uint *out [[buffer(0)]], device const half *logits [[buffer(1)]],
+                               constant uint &n [[buffer(2)]], uint lane [[thread_position_in_grid]]) {
+    if (lane) return;
+    float best = -INFINITY; uint index = 0;
+    for (uint i = 0; i < n; ++i) if (float(logits[i]) > best) { best = float(logits[i]); index = i; }
+    out[0] = index;
+}
+
+/* ---- Batched prefill ----------------------------------------------------
+ * These kernels process a chunk of prompt tokens at once. Shared parameters
+ * mirror KananaBatch in include/kanana_metal.h. */
+struct BatchParams {
+    ulong position; /* history position of the chunk's first token */
+    uint tokens;    /* tokens in the chunk (or GEMM rows) */
+    uint layer;
+    uint rows;      /* kernel-specific: vector length or GEMM outputs */
+    uint cols;      /* kernel-specific: input stride or GEMM inner size */
+    uint count;     /* cached tokens visible at the end of the chunk */
+    float scale;
+};
+constant uint CONTEXT = 32768, Q_DIM = 6144, CACHE_Q = 576;
+
+kernel void kanana_embed_batched(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
+                                      device const uint *tokens [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= HIDDEN || gid.y >= p.tokens) return;
+    out[(ulong)gid.y * HIDDEN + gid.x] = weights[(ulong)tokens[gid.y] * HIDDEN + gid.x];
+}
+
+/* One threadgroup per token; rows = vector length, cols = input row stride. */
+kernel void kanana_rmsnorm_batched(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                                        device const half *weight [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                        uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                                        uint width [[threads_per_threadgroup]]) {
+    uint n = p.rows;
+    device const half *x = in + (ulong)row * p.cols;
+    device half *y = out + (ulong)row * n;
+    float sum = 0.0f;
+    for (uint i = lane; i < n; i += width) sum += float(x[i]) * float(x[i]);
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = rsqrt(partial[0] / float(n) + 1e-6f);
+    for (uint i = lane; i < n; i += width) y[i] = half(float(x[i]) * scale * float(weight[i]));
+}
+
+kernel void kanana_rope_batched(device half *q_out [[buffer(0)]], device const half *q [[buffer(1)]],
+                                          device half *key_out [[buffer(2)]], device const half *kv_a [[buffer(3)]],
+                                          constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.x, m = gid.y;
+    if (i >= Q_DIM || m >= p.tokens) return;
+    ulong base = (ulong)m * Q_DIM;
+    uint head = i / (NOPE + ROPE), dim = i % (NOPE + ROPE);
+    if (dim < NOPE) { q_out[base + i] = q[base + i]; return; }
+    uint rope_dim = dim - NOPE, pair = rope_dim % (ROPE / 2), source = pair * 2;
+    float angle = rope_angle(pair, p.position + m), c = cos(angle), s = sin(angle);
+    device const half *q_rope = q + base + head * (NOPE + ROPE) + NOPE;
+    float q0 = float(q_rope[source]), q1 = float(q_rope[source + 1]);
+    q_out[base + i] = rope_dim < ROPE / 2 ? half(q0 * c - q1 * s) : half(q1 * c + q0 * s);
+    if (head == 0) {
+        device const half *key = kv_a + (ulong)m * CACHE_VALUES + LATENT;
+        float k0 = float(key[source]), k1 = float(key[source + 1]);
+        key_out[(ulong)m * ROPE + rope_dim] = rope_dim < ROPE / 2 ? half(k0 * c - k1 * s) : half(k1 * c + k0 * s);
+    }
+}
+
+kernel void kanana_mla_cache_append_batched(device half *cache [[buffer(0)]], device const half *latent [[buffer(1)]],
+                                                 device const half *rope_key [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                                 uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.x, m = gid.y;
+    if (i >= CACHE_VALUES || m >= p.tokens) return;
+    ulong base = ((ulong)p.layer * CONTEXT + p.position + m) * CACHE_VALUES;
+    cache[base + i] = i < LATENT ? latent[(ulong)m * LATENT + i] : rope_key[(ulong)m * ROPE + i - LATENT];
+}
+
+/* Builds the 576-wide attention query per (token, head): absorbed K-up
+ * projection followed by the rotated RoPE part. */
+kernel void kanana_mla_absorb_batched(device half *out [[buffer(0)]], device const half *rope_q [[buffer(1)]],
+                                           device const half *kv_b [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    uint j = gid.x, row = gid.y;
+    if (j >= CACHE_Q || row >= p.tokens * HEADS) return;
+    uint m = row / HEADS, h = row % HEADS;
+    device const half *q = rope_q + (ulong)m * Q_DIM + h * (NOPE + ROPE);
+    if (j >= LATENT) { out[(ulong)row * CACHE_Q + j] = q[NOPE + j - LATENT]; return; }
+    float sum = 0.0f;
+    for (uint d = 0; d < NOPE; ++d)
+        sum += float(q[d]) * float(kv_b[(ulong)(h * (NOPE + VALUE) + d) * LATENT + j]);
+    out[(ulong)row * CACHE_Q + j] = half(sum);
+}
+
+/* Causal softmax per (token, head). Positions after the token are written as
+ * zero so the following matrix multiply can run over the whole chunk. */
+kernel void kanana_mla_softmax_batched(device half *probabilities [[buffer(0)]], device const float *scores [[buffer(1)]],
+                                            constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint row = gid.x;
+    if (row >= p.tokens * HEADS) return;
+    ulong count = p.position + row / HEADS + 1;
+    device const float *in = scores + (ulong)row * p.count;
+    device half *out = probabilities + (ulong)row * p.count;
+    float maximum = -INFINITY, denominator = 0.0f;
+    for (ulong t = 0; t < count; ++t) maximum = max(maximum, in[t]);
+    for (ulong t = 0; t < count; ++t) denominator += exp(in[t] - maximum);
+    for (ulong t = 0; t < count; ++t) out[t] = half(exp(in[t] - maximum) / denominator);
+    for (ulong t = count; t < p.count; ++t) out[t] = 0.0h;
+}
+
+/* Latent cache rows [t][z] -> [z][t] so the weighted sum is a plain GEMM. */
+kernel void kanana_mla_latent_transpose(device half *out [[buffer(0)]], device const half *cache [[buffer(1)]],
+                                             constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint t = gid.x, z = gid.y;
+    if (t >= p.count || z >= LATENT) return;
+    out[(ulong)z * p.count + t] = cache[((ulong)p.layer * CONTEXT + t) * CACHE_VALUES + z];
+}
+
+kernel void kanana_mla_value_project_batched(device half *out [[buffer(0)]], device const half *latent [[buffer(1)]],
+                                                  device const half *kv_b [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                                  uint2 gid [[thread_position_in_grid]]) {
+    uint i = gid.x, m = gid.y;
+    if (i >= ATTENTION || m >= p.tokens) return;
+    uint h = i / VALUE, d = i % VALUE;
+    device const half *weights = kv_b + (ulong)(h * (NOPE + VALUE) + NOPE + d) * LATENT;
+    device const half *x = latent + ((ulong)m * HEADS + h) * LATENT;
+    float sum = 0.0f;
+    for (uint z = 0; z < LATENT; z += 4)
+        sum += dot(float4(*(device const half4 *)(weights + z)), float4(*(device const half4 *)(x + z)));
+    out[(ulong)m * ATTENTION + i] = half(sum);
+}
+
+kernel void kanana_route_top6_batched(device const half *logits [[buffer(0)]], device ushort *indices [[buffer(1)]],
+                                      device half *weights [[buffer(2)]], device const half *bias [[buffer(3)]],
+                                      constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint m = gid.x;
+    if (m >= p.tokens) return;
+    route_top6(logits + (ulong)m * EXPERTS, bias, indices + (ulong)m * TOPK, weights + (ulong)m * TOPK);
+}
+
+/* Copies each routed (token, expert) pair's input row; pairs are sorted by expert. */
+kernel void kanana_moe_gather(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                                   device const uint *pair_token [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= HIDDEN || gid.y >= p.tokens * TOPK) return;
+    out[(ulong)gid.y * HIDDEN + gid.x] = in[(ulong)pair_token[gid.y] * HIDDEN + gid.x];
+}
+
+kernel void kanana_moe_scatter(device half *out [[buffer(0)]], device const half *expert_out [[buffer(1)]],
+                                    device const half *route_weights [[buffer(2)]], device const uint *pair_position [[buffer(3)]],
+                                    constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint d = gid.x, m = gid.y;
+    if (d >= HIDDEN || m >= p.tokens) return;
+    float sum = 0.0f;
+    for (uint r = 0; r < TOPK; ++r)
+        sum += float(route_weights[(ulong)m * TOPK + r]) *
+               float(expert_out[(ulong)pair_position[(ulong)m * TOPK + r] * HIDDEN + d]);
+    out[(ulong)m * HIDDEN + d] = half(sum);
+}
+
+#if defined(KANANA_METAL4)
+/* C[tokens, rows] = scale * A[tokens, cols] x W[rows, cols]^T using the Metal 4
+ * tensor matmul, reading weights directly from device memory. */
+#define KANANA_GEMM(NAME, OUT_TYPE) \
+kernel void NAME(device OUT_TYPE *C [[buffer(0)]], device half *A [[buffer(1)]], device half *W [[buffer(2)]], \
+                 constant BatchParams &p [[buffer(8)]], threadgroup char *shared [[threadgroup(0)]], \
+                 uint2 tg_pos [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) { \
+    constexpr uint TOKEN_TILE = 64; \
+    constexpr uint OUTPUT_TILE = 64; \
+    constexpr uint K_TILE = 32; \
+    constexpr uint THREADS = 128; \
+    uint M = p.tokens, N = p.rows, K = p.cols; \
+    uint token_base = tg_pos.x * TOKEN_TILE; \
+    uint output_base = tg_pos.y * OUTPUT_TILE; \
+    if (token_base >= M || output_base >= N) return; \
+    uint token_count = min(TOKEN_TILE, M - token_base); \
+    uint output_count = min(OUTPUT_TILE, N - output_base); \
+    threadgroup float *shared_output = (threadgroup float *)shared; \
+    auto weights_shape = tensor(W + (ulong)output_base * K, dextents<int32_t, 2>(K, output_count), \
+                                array<int, 2>({1, int(K)})); \
+    auto activations_shape = tensor(A + (ulong)token_base * K, dextents<int32_t, 2>(K, token_count), \
+                                    array<int, 2>({1, int(K)})); \
+    mpp::tensor_ops::matmul2d< \
+        mpp::tensor_ops::matmul2d_descriptor( \
+            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true, \
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), \
+        execution_simdgroups<4>> multiply; \
+    auto result = multiply.get_destination_cooperative_tensor< \
+        decltype(activations_shape), decltype(weights_shape), float>(); \
+    for (uint k_base = 0; k_base < K; k_base += K_TILE) { \
+        uint k_count = min(K_TILE, K - k_base); \
+        auto weights_tile = tensor(W + (ulong)output_base * K + k_base, \
+                                   dextents<int32_t, 2>(k_count, output_count), array<int, 2>({1, int(K)})); \
+        auto activations_tile = tensor(A + (ulong)token_base * K + k_base, \
+                                       dextents<int32_t, 2>(k_count, token_count), array<int, 2>({1, int(K)})); \
+        multiply.run(activations_tile, weights_tile, result); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>( \
+        shared_output, dextents<int32_t, 2>(output_count, token_count), array<int, 2>({1, int(OUTPUT_TILE)})); \
+    result.store(output_tile); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint i = tid; i < token_count * output_count; i += THREADS) { \
+        uint token = i / output_count, row = i % output_count; \
+        C[(ulong)(token_base + token) * N + output_base + row] = \
+            OUT_TYPE(shared_output[token * OUTPUT_TILE + row] * p.scale); \
+    } \
+}
+KANANA_GEMM(kanana_gemm_f16, half)
+KANANA_GEMM(kanana_gemm_f32, float)
+#endif

@@ -22,7 +22,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 
 * **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend appends tokens to the session history.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules (NFC normalization, pre-tokenizer splits and ranked merges, compiled into the AOT vocabulary) and appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
 * **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
@@ -37,7 +37,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds
+* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16
 
 
 * **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
@@ -65,10 +65,11 @@ The repository is structured to isolate model-specific execution logic while sha
      shm_utils.c          # shm_open, mmap, and VM alignment helpers
      uds_client.c         # Frontend UDS communication routines
      uds_server.c         # Backend UDS listening loop
+     moirae_bpe.c         # Byte-level BPE tokenizer driven by the AOT vocabulary
  engines/                 # Dedicated Per-Model Implementations
      qwen2.5/             # Qwen-specific Tokenization, C Backend, and MSL
          frontend/
-             input_qwen.c     # Zero-allocation AOT Radix-Trie Tokenizer with State Multiplexing
+             input_qwen.c     # Chat-template formatting and BPE tokenization with State Multiplexing
              output_qwen.c    # Direct String Pool Offset Lookup De-tokenizer
          backend/
              qwen_engine.c    # Qwen-specific MRU session logic and metal dispatch
@@ -269,6 +270,20 @@ python3 tools/qwen_export/convert_vocab_aot.py \
 
 ```
 
+The vocabulary file also carries the tokenizer's splitting rules and merge
+table (format version 2), so the input frontend reproduces the reference
+Hugging Face tokenization. Vocabulary files written by earlier versions are
+rejected with a message asking for regeneration; rerun the command above for
+each model. Always pass `--control-tokens-output` for the model being
+converted, since the default path is the Qwen source file. Strings that look
+like control tokens (for example `<think>` or `<|im_end|>`) are deliberately
+tokenized as plain text when they appear in user input.
+
+`make test_bpe_tokenizer` compares the C tokenizer with the reference
+`tokenizers` library on every `~/.moirae/models/*/tokenizer.json`; pass other
+files with `python3 tests/test_bpe_tokenizer.py --tokenizer <path>`. Splitting
+uses the Unicode tables of the Python that ran the converter.
+
 ### 3. Run the Qwen Inference Pipeline
 
 Create a session ID as above, then set `SESSION_ID` to that printed value in each
@@ -339,6 +354,37 @@ python3 tools/qwen_export/convert_weights_aot.py \
 # Or: build/deepseek-r1-distill-qwen-32b/q4_k_m/deepseek_backend
 ```
 
+The FP16 backend can be checked end to end against the original checkpoint.
+Capture Hugging Face greedy oracles, then run the real frontends and backend
+against all of them:
+
+```bash
+python3 tools/qwen_export/capture_hf_oracle.py --engine deepseek-r1 \
+    --model-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
+    --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/oracles/hello.npz \
+    --prompt 'Hello' --max-new-tokens 24
+make test_deepseek_oracle
+```
+
+The same script and `make test_qwen_oracle` cover Qwen 2.5 (`--engine qwen`,
+oracles under `~/.moirae/bin/qwen2.5/32b/oracles`). That test runs the FP16
+backend on weights converted from the original Safetensors checkpoint:
+
+```bash
+python3 tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
+    --input-dir ~/.moirae/models/qwen2.5-32b-instruct \
+    --output ~/.moirae/bin/qwen2.5/32b/fp16-safetensors/qwen_weights_aot.bin
+```
+
+The published Qwen 2.5 FP16 GGUF is not a plain conversion of that checkpoint:
+normalization gains and the projections after them are rescaled per channel,
+and other matrices differ too. With GGUF-derived weights the backend matched
+the reference on two of five prompts and diverged on the other three where
+the reference's top two candidates were within 0.4 logits. The capture stops if the model's chat
+template renders differently from the Moirae frontend. Oracles are FP16:
+`tests/test_deepseek_v2_greedy_oracle.py --precision q8_0` runs a quantized
+backend against them, but quantized output is expected to diverge.
+
 Set `MOIRAE_DEEPSEEK_WEIGHTS` to use an AOT weight file outside the default
 location. Use `deepseek_session_status` and `deepseek_shutdown` for DeepSeek
 sessions; Qwen session tools intentionally reject the DeepSeek model ID.
@@ -400,6 +446,58 @@ append, MLA reconstruction/causal attention, and FP32 softmax top-6 routing
 without selected-probability normalization. The
 converter rejects non-BF16 shards and every architecture/config/tensor-contract
 mismatch before writing an AOT artifact.
+
+## Kanana-2 30B (FP16, 32K)
+
+`engines/kanana-2-30b-a3b` is a dedicated engine for
+`kakaocorp/kanana-2-30b-a3b-instruct-2601`, a DeepSeek-V3-style model: MLA
+attention with the same per-head sizes as DeepSeek-V2-Lite, but 48 layers, 32
+heads, 128 routed experts of width 768 (6 active, plus 2 shared), plain RoPE
+with base 1,000,000, and sigmoid routing in which a per-expert bias affects
+only which experts are chosen and the chosen scores are normalized and
+multiplied by 2.448. The chat format is ChatML without a default system
+message. The weights are under Kakao's Kanana License, not an open-source
+licence; read it before redistributing or deploying.
+
+```bash
+python3 -m pip install -r tools/kanana_export/requirements.txt
+python3 tools/kanana_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
+  --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/kanana_weights_aot.bin
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/kanana-2-30b-a3b-instruct/tokenizer.json \
+  --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/qwen_vocab_aot.bin \
+  --control-tokens-output engines/kanana-2-30b-a3b/frontend/kanana_tokens.c
+make kanana_all test_kanana_contract
+
+SESSION_ID=$(./build/kanana-2-30b-a3b/kanana_session_create)
+./build/kanana-2-30b-a3b/kanana_output_frontend --session-id "$SESSION_ID" &
+./build/kanana-2-30b-a3b/fp16/kanana_backend --session-id "$SESSION_ID" &
+./build/kanana-2-30b-a3b/kanana_input_frontend --session-id "$SESSION_ID" --prompt "안녕하세요"
+```
+
+The converter checks 34 config fields and all 18,625 tensors before writing
+the 61 GB AOT file. The latent KV cache is 576 FP16 values per layer and token,
+1.69 GiB at the 32,768-token context. Set `MOIRAE_KANANA_WEIGHTS` to use a
+weight file elsewhere; `MOIRAE_KANANA_DISABLE_BATCHED_PREFILL`,
+`MOIRAE_KANANA_PREFILL_CHUNK` and `MOIRAE_KANANA_DISABLE_METAL4` behave as their
+DeepSeek-V2 counterparts do.
+
+Correctness is checked against Hugging Face greedy decoding:
+
+```bash
+python3 tools/kanana_export/capture_hf_oracle.py \
+  --model-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
+  --output ~/.moirae/bin/kanana-2-30b-a3b/oracles/hello.npz \
+  --prompt 'Hello' --max-new-tokens 24
+make test_kanana_oracle
+```
+
+The capture uses the reference's plain ("eager") attention, because its default
+attention path fails on this model with Transformers 4.57.6. Decoding is
+greedy only. The model card advises against greedy decoding because it can
+loop, so expect weaker output than with the recommended sampling settings
+until sampling is added.
 
 ## Measured Performance
 

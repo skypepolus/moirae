@@ -97,6 +97,28 @@ the weight file already in memory. The numbers are not a model-to-model
 comparison: DeepSeek-V2-Lite activates about 2.4B of its 15.7B parameters per
 token, against a dense 32B model above.
 
+### Kanana-2 30B (MLA + MoE, FP16)
+
+Fresh backends were run one at a time on an M5 Max with the repeated-sentence
+prompt (1,441 prompt tokens with this tokenizer and chat template), a 32-token
+generation cap, and `--shutdown-on-complete`. The weight file was already in
+memory. The default path matched Hugging Face greedy token IDs on five oracle
+prompts in eight consecutive runs (`make test_kanana_oracle`).
+
+| Prefill path | Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| Batched (default) | 1 | 683.25 | 20.20 |
+| Batched (default) | 2 | 681.71 | 20.20 |
+| Batched (default) | 3 | 681.00 | 20.19 |
+| Batched (default) | 4 | 679.86 | 20.19 |
+| Per-token (`MOIRAE_KANANA_DISABLE_BATCHED_PREFILL=1`) | 1 | 32.38 | 20.13 |
+
+The model activates about 3B of its 30B parameters per token. The kernels are
+the DeepSeek-V2-Lite ones with new sizes and routing; nothing has been tuned
+for this model. On the per-token path one oracle prompt diverged from the
+reference after 23 matching tokens, at a step where the reference scored the
+engine's token 0.23 logits below its own choice.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

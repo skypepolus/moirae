@@ -11,6 +11,8 @@ import argparse
 import sys
 from typing import Dict, List, Tuple
 
+from bpe_tokenizer_aot import build_tokenizer_section
+
 PAGE_SIZE_BYTES = 16384
 DEFAULT_CONTROL_TOKENS_OUTPUT = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
@@ -189,6 +191,13 @@ def main():
         print("Error: Could not find 'model.vocab' in tokenizer.json")
         sys.exit(1)
 
+    print("Compiling pre-tokenizer rules and BPE merges...")
+    try:
+        tokenizer_section = build_tokenizer_section(tokenizer_data, get_byte_decoder())
+    except ValueError as error:
+        print(f"Error: {error}")
+        sys.exit(1)
+
     # Extract added control tokens so their sparse IDs stay out of the AOT vocabulary.
     control_tokens = {}
     added_tokens = tokenizer_data.get("added_tokens", [])
@@ -243,26 +252,30 @@ def main():
 
     # 3. Calculate Layout & Alignment
     # Header: Magic(4), Version(4), VocabSize(4), StringPoolSize(8),
-    #         OffsetTableOff(8), StringPoolOff(8), TrieOff(8), TotalSize(8) = 52 bytes
+    #         OffsetTableOff(8), StringPoolOff(8), TrieOff(8), TotalSize(8),
+    #         TokenizerOff(8) = 60 bytes
     HEADER_SIZE = 64
     
     off_offset_table = HEADER_SIZE
     off_string_pool = align_offset(off_offset_table + len(offset_table_bytes), 256)
     off_trie = align_offset(off_string_pool + len(string_pool), 256)
     
-    total_unaligned_size = off_trie + len(trie_bytes)
+    off_tokenizer = align_offset(off_trie + len(trie_bytes), 256)
+
+    total_unaligned_size = off_tokenizer + len(tokenizer_section)
     total_aligned_size = align_offset(total_unaligned_size, PAGE_SIZE_BYTES)
     
     # 4. Write Header
-    header = struct.pack("<4sIIQQQQQ",
+    header = struct.pack("<4sIIQQQQQQ",
         b"AOTV",                  # Magic
-        1,                        # Version
+        2,                        # Version (2 adds the tokenizer section)
         vocab_size,               # Vocab Size
         len(string_pool),         # String Pool Size
         off_offset_table,
         off_string_pool,
         off_trie,
-        total_aligned_size
+        total_aligned_size,
+        off_tokenizer
     )
     header = header.ljust(HEADER_SIZE, b'\0')
 
@@ -275,6 +288,7 @@ def main():
     out_binary[off_offset_table:off_offset_table+len(offset_table_bytes)] = offset_table_bytes
     out_binary[off_string_pool:off_string_pool+len(string_pool)] = string_pool
     out_binary[off_trie:off_trie+len(trie_bytes)] = trie_bytes
+    out_binary[off_tokenizer:off_tokenizer+len(tokenizer_section)] = tokenizer_section
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, 'wb') as f:

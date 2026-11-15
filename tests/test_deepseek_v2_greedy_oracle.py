@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""End-to-end check of the DeepSeek-V2-Lite engine against Hugging Face oracles.
+"""End-to-end check of the MLA/MoE engines against Hugging Face oracles.
 
-For every oracle captured by tools/deepseek_v2_export/capture_hf_oracle.py this
+For every oracle captured by tools/<engine>_export/capture_hf_oracle.py this
 runs the real input frontend, backend and output frontend, then compares the
 prompt and generated token IDs in the session history with the oracle.
 
-A mismatch is reported as a near-tie only when the oracle's own top-two logit
-margin at that step is below NEAR_TIE; anything else is a failure.
+A mismatch is reported as a near-tie only when the oracle itself scored the
+engine's token within NEAR_TIE logits of its own choice at that step; anything
+else is a failure.
 """
 
 import argparse
@@ -20,7 +21,21 @@ from pathlib import Path
 
 import numpy as np
 
-BUILD = Path("build/deepseek-v2-lite-chat")
+# engine -> build directory, binary prefix, backend path, AOT directory holding
+# the oracles, and (for engines with several precisions) the weights variable.
+ENGINES = {
+    "deepseek-v2": dict(build="build/deepseek-v2-lite-chat", prefix="deepseek_v2",
+                        backend="build/deepseek-v2-lite-chat/fp16/deepseek_v2_backend",
+                        aot="deepseek-v2-lite-chat"),
+    "kanana": dict(build="build/kanana-2-30b-a3b", prefix="kanana",
+                   backend="build/kanana-2-30b-a3b/fp16/kanana_backend", aot="kanana-2-30b-a3b"),
+    "qwen": dict(build="build/qwen2.5", prefix="qwen",
+                 backend="build/qwen2.5/32b/{precision}/qwen_backend", aot="qwen2.5/32b",
+                 weights_env="MOIRAE_QWEN_WEIGHTS"),
+    "deepseek-r1": dict(build="build/deepseek-r1-distill-qwen-32b", prefix="deepseek",
+                        backend="build/deepseek-r1-distill-qwen-32b/{precision}/deepseek_backend",
+                        aot="deepseek-r1-distill-qwen-32b", weights_env="MOIRAE_DEEPSEEK_WEIGHTS"),
+}
 NEAR_TIE = 0.25
 
 
@@ -33,7 +48,7 @@ def wait_for(path, seconds):
     raise RuntimeError(f"timed out waiting for {path}")
 
 
-def run_case(oracle_path, timeout):
+def run_case(oracle_path, timeout, engine, precision, weights):
     oracle = np.load(oracle_path)
     meta = json.loads(Path(str(oracle_path) + ".json").read_text())
     if "user_prompt" not in meta:
@@ -41,30 +56,36 @@ def run_case(oracle_path, timeout):
     expected_prompt = oracle["prompt_ids"].tolist()
     expected = oracle["generated_ids"].tolist()
     limit = len(expected) if not meta["ended_with_eos"] else min(512, len(expected) + 8)
+    build, prefix = Path(engine["build"]), engine["prefix"]
+    env = dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(limit))
+    if "weights_env" in engine:
+        env[engine["weights_env"]] = str(weights or (
+            Path.home() / ".moirae/bin" / engine["aot"] / precision / "qwen_weights_aot.bin"))
 
-    session_id = subprocess.run([BUILD / "deepseek_v2_session_create"], check=True,
+    session_id = subprocess.run([build / f"{prefix}_session_create"], check=True,
                                 capture_output=True, text=True).stdout.strip()
     session = Path.home() / ".moirae" / "session" / session_id
-    output = subprocess.Popen([BUILD / "deepseek_v2_output_frontend", "--session-id", session_id],
+    output = subprocess.Popen([build / f"{prefix}_output_frontend", "--session-id", session_id],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     backend = None
     try:
         wait_for(session / "output.sock", 30)
         backend = subprocess.Popen(
-            [BUILD / "fp16" / "deepseek_v2_backend", "--session-id", session_id,
-             "--shutdown-on-complete"],
-            env=dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(limit)),
+            [engine["backend"].format(precision=precision), "--session-id", session_id,
+             "--shutdown-on-complete"], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        wait_for(session / "backend.sock", 120)
+        wait_for(session / "backend.sock", 300)
         frontend = subprocess.run(
-            [BUILD / "deepseek_v2_input_frontend", "--session-id", session_id,
+            [build / f"{prefix}_input_frontend", "--session-id", session_id,
              "--prompt", meta["user_prompt"]], check=True, capture_output=True, text=True)
         prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stdout).group(1))
         log, _ = backend.communicate(timeout=timeout)
-        done = re.search(r"Generation complete: (\d+) tokens( \(EOS\))? in ([\d.]+) seconds", log)
+        done = re.search(r"Generation complete: (\d+) tokens( \(EOS\))? in ([\d.]+) s", log)
         if not done:
             raise RuntimeError("backend did not complete:\n" + log)
-        count, eos, seconds = int(done.group(1)), bool(done.group(2)), float(done.group(3))
+        count, seconds = int(done.group(1)), float(done.group(3))
+        # The 32B backends do not log EOS; stopping short of the cap implies it.
+        eos = bool(done.group(2)) or ("weights_env" in engine and count < limit)
         tokens = np.fromfile(session / "history.tokens", dtype=np.uint32,
                              count=prompt_count + count).tolist()
     finally:
@@ -81,14 +102,15 @@ def run_case(oracle_path, timeout):
     actual = tokens[prompt_count:]
     for step, (a, e) in enumerate(zip(actual, expected)):
         if a != e:
-            top = oracle["top_logits"][step]
-            margin = float(top[0] - top[1])
-            runner_up = int(oracle["top_ids"][step][1])
-            if margin < NEAR_TIE and a == runner_up:
+            top, ids = oracle["top_logits"][step], oracle["top_ids"][step].tolist()
+            # Margin between the oracle's choice and the token the engine chose.
+            margin = float(top[0] - top[ids.index(a)]) if a in ids else None
+            if margin is not None and margin < NEAR_TIE:
                 print(f"NEAR-TIE {name}: {step} tokens match, then oracle margin "
                       f"{margin:.3f} between {e} and {a}")
                 return True
-            print(f"FAIL {name}: step {step} got {a}, expected {e} (oracle margin {margin:.3f})")
+            detail = f"oracle margin {margin:.3f}" if margin is not None else "not in oracle top 5"
+            print(f"FAIL {name}: step {step} got {a}, expected {e} ({detail})")
             return False
     if len(actual) != len(expected) or eos != meta["ended_with_eos"]:
         print(f"FAIL {name}: generated {len(actual)} tokens (EOS={eos}), "
@@ -101,14 +123,23 @@ def run_case(oracle_path, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=sorted(ENGINES), default="deepseek-v2")
+    parser.add_argument("--precision", choices=("fp16", "q8_0", "q4_k_m"), default="fp16",
+                        help="backend precision for the 32B engines; oracles are FP16, so "
+                             "quantized backends are expected to diverge")
+    parser.add_argument("--weights", type=Path,
+                        help="AOT weight file for the 32B engines (default: the installed one)")
     parser.add_argument("--oracle-dir", type=Path,
-                        default=Path.home() / ".moirae/bin/deepseek-v2-lite-chat/oracles")
+                        help="default: ~/.moirae/bin/<model>/oracles")
     parser.add_argument("--timeout", type=float, default=900)
     args = parser.parse_args()
-    oracles = sorted(args.oracle_dir.glob("*.npz"))
+    engine = ENGINES[args.engine]
+    oracle_dir = args.oracle_dir or Path.home() / ".moirae/bin" / engine["aot"] / "oracles"
+    oracles = sorted(oracle_dir.glob("*.npz"))
     if not oracles:
-        sys.exit(f"no oracles in {args.oracle_dir}; run capture_hf_oracle.py first")
-    results = [run_case(path, args.timeout) for path in oracles]
+        sys.exit(f"no oracles in {oracle_dir}; run capture_hf_oracle.py first")
+    results = [run_case(path, args.timeout, engine, args.precision, args.weights)
+               for path in oracles]
     if not all(results):
         sys.exit(1)
     print(f"All {len(results)} oracle cases passed")

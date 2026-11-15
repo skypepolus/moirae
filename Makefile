@@ -18,6 +18,8 @@ DEEPSEEK_Q8_0_DIR = $(DEEPSEEK_BUILD_DIR)/q8_0
 DEEPSEEK_Q4_K_M_DIR = $(DEEPSEEK_BUILD_DIR)/q4_k_m
 DEEPSEEK_V2_BUILD_DIR = build/deepseek-v2-lite-chat
 DEEPSEEK_V2_FP16_DIR = $(DEEPSEEK_V2_BUILD_DIR)/fp16
+KANANA_BUILD_DIR = build/kanana-2-30b-a3b
+KANANA_FP16_DIR = $(KANANA_BUILD_DIR)/fp16
 SRC_QWEN = engines/qwen2.5
 SRC_DEEPSEEK = engines/deepseek-r1-distill-qwen-32b
 SRC_SHARED = shared
@@ -64,7 +66,9 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 	deepseek_shutdown deepseek_input_frontend deepseek_output_frontend \
 	deepseek_v2_all deepseek_v2_contract deepseek_v2_kernels deepseek_v2_input_frontend deepseek_v2_output_frontend deepseek_v2_session_create deepseek_v2_session_status deepseek_v2_shutdown \
 	deepseek_v2_backend \
-	test_deepseek_v2_contract test_deepseek_v2_oracle \
+	test_deepseek_v2_contract test_deepseek_v2_oracle test_bpe_tokenizer test_qwen_oracle test_deepseek_oracle \
+	kanana_all kanana_contract kanana_kernels kanana_backend kanana_input_frontend kanana_output_frontend \
+	kanana_session_create kanana_session_status kanana_shutdown test_kanana_contract test_kanana_oracle \
 	test_deepseek_session \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
@@ -139,7 +143,7 @@ deepseek_v2_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_sess
 		shared/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_shutdown
 
 deepseek_v2_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
-	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_input_frontend
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_input_frontend
 
 deepseek_v2_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ \
@@ -173,6 +177,82 @@ test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2
 # tools/deepseek_v2_export/capture_hf_oracle.py.
 test_deepseek_v2_oracle: deepseek_v2_all
 	python3 tests/test_deepseek_v2_greedy_oracle.py
+
+# ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
+$(KANANA_FP16_DIR):
+	mkdir -p $@
+
+KANANA_CFLAGS = -DMOIRAE_MODEL_ID=\"kanana-2-30b-a3b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"kanana-2-30b-a3b/fp16\" \
+	-DMOIRAE_CONTEXT_LIMIT=32768u -DMOIRAE_RMS_NORM_EPS=1e-6f \
+	-DMOIRAE_EOS_TOKEN=128010u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_KANANA_CHAT_TEMPLATE=1 \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_KANANA_WEIGHTS\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"kanana-2-30b-a3b\"
+
+$(KANANA_FP16_DIR)/kanana_kernels.metallib: engines/kanana-2-30b-a3b/kernels/kanana.metal | $(KANANA_FP16_DIR)
+	xcrun -sdk macosx metal -O3 -c $< -o $(KANANA_FP16_DIR)/kanana.air
+	xcrun -sdk macosx metallib $(KANANA_FP16_DIR)/kanana.air -o $@
+
+$(KANANA_FP16_DIR)/kanana_kernels_metal4.metallib: engines/kanana-2-30b-a3b/kernels/kanana.metal | $(KANANA_FP16_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DKANANA_METAL4 -O3 -c $< -o $(KANANA_FP16_DIR)/kanana_metal4.air
+	xcrun -sdk macosx metallib $(KANANA_FP16_DIR)/kanana_metal4.air -o $@
+
+kanana_kernels: $(KANANA_FP16_DIR)/kanana_kernels.metallib \
+	$(KANANA_FP16_DIR)/kanana_kernels_metal4.metallib
+
+$(KANANA_BUILD_DIR)/kanana_contract: engines/kanana-2-30b-a3b/backend/kanana_contract.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c include/kanana_config.h include/kanana_weights.h | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) engines/kanana-2-30b-a3b/backend/kanana_contract.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c -o $@
+
+kanana_contract: $(KANANA_BUILD_DIR)/kanana_contract
+
+kanana_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) $< shared/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_session_create
+
+kanana_session_status: tools/qwen_session_status.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) $< shared/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_session_status
+
+kanana_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_shutdown
+
+kanana_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c engines/kanana-2-30b-a3b/frontend/kanana_tokens.c | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_input_frontend
+
+kanana_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/kanana-2-30b-a3b/frontend/kanana_tokens.c | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -I$(SRC_QWEN)/frontend $^ \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_output_frontend
+
+$(KANANA_FP16_DIR)/kanana_backend: engines/kanana-2-30b-a3b/backend/kanana_engine.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c \
+		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
+		include/kanana_config.h include/kanana_weights.h include/kanana_metal.h \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(KANANA_FP16_DIR)/kanana_kernels.metallib \
+		$(KANANA_FP16_DIR)/kanana_kernels_metal4.metallib | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) \
+		engines/kanana-2-30b-a3b/backend/kanana_engine.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c \
+		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(LDFLAGS) -o $@
+
+kanana_backend: $(KANANA_FP16_DIR)/kanana_backend
+
+kanana_all: kanana_kernels kanana_contract kanana_backend kanana_session_create kanana_session_status kanana_shutdown kanana_input_frontend kanana_output_frontend
+
+test_kanana_contract: tests/test_kanana_contract.c include/kanana_config.h | $(KANANA_FP16_DIR)
+	$(CC) $(CFLAGS) $< -o $(KANANA_BUILD_DIR)/test_kanana_contract
+	$(KANANA_BUILD_DIR)/test_kanana_contract
+	python3 tests/test_convert_kanana_safetensors_aot.py
+
+# Requires the local AOT weights, vocabulary and oracles captured by
+# tools/kanana_export/capture_hf_oracle.py.
+test_kanana_oracle: kanana_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine kanana
 
 $(Q4_CPU_PIPELINE_DIR):
 	mkdir -p $@
@@ -430,6 +510,25 @@ test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
 		-o $(DEEPSEEK_BUILD_DIR)/test_deepseek_session
 	$(DEEPSEEK_BUILD_DIR)/test_deepseek_session
 
+# Compares the C BPE tokenizer with the reference `tokenizers` library for every
+# ~/.moirae/models/*/tokenizer.json (pass others with --tokenizer).
+test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c include/moirae_bpe.h | prep
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c \
+		-o build/bpe_tokenize_cli
+	python3 tests/test_bpe_tokenizer.py
+
+# FP16 backends against Hugging Face greedy oracles captured with
+# tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
+# The Qwen test uses weights converted from the original Safetensors checkpoint:
+# the published GGUF files hold differently scaled weights and diverge at close calls.
+test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwen_session_create
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine qwen \
+		--weights $(HOME)/.moirae/bin/qwen2.5/32b/fp16-safetensors/qwen_weights_aot.bin
+
+test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine deepseek-r1
+
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
 
@@ -461,6 +560,7 @@ qwen_input_frontend:
 	$(CC) $(CFLAGS) \
 		$(SRC_QWEN)/frontend/input_qwen.c \
 		$(SRC_QWEN)/frontend/qwen_tokens.c \
+		$(SRC_SHARED)/moirae_bpe.c \
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
 		$(SRC_SHARED)/qwen_session.c \
@@ -498,6 +598,7 @@ deepseek_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c \
 		-I$(SRC_QWEN)/frontend \
 		$(SRC_QWEN)/frontend/input_qwen.c \
 		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
+		$(SRC_SHARED)/moirae_bpe.c \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		-o $(DEEPSEEK_BUILD_DIR)/deepseek_input_frontend
 
@@ -519,6 +620,8 @@ qwen_kernels: qwen_kernels_fp16
 
 clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
+	rm -rf $(KANANA_BUILD_DIR)
+	rm -f build/bpe_tokenize_cli
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
 		$(BUILD_DIR)/qwen_shutdown $(BUILD_DIR)/test_qwen_kv_cache $(BUILD_DIR)/qwen_session_status

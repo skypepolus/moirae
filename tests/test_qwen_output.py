@@ -32,9 +32,17 @@ def main():
         env = dict(os.environ, HOME=temp)
         vocab = home / ".moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin"
         vocab.parent.mkdir(parents=True)
+        # Minimal version 2 vocabulary: one token, an empty trie, and a tokenizer
+        # section with no split stages, one empty merge slot and no byte tokens.
+        tokenizer = (
+            struct.pack("<4s15I", b"AOTB", 0, 0, 1, 64, 64, 64, 64, 80,
+                        1104, 0, 1104, 1104, 0, 1104, 0)
+            + b"\xff" * 16 + b"\xff" * 1024
+        )
         vocab.write_bytes(
-            struct.pack("<4sIIQQQQQ", b"AOTV", 1, 1, 2, 52, 56, 58, 70)
+            struct.pack("<4sIIQQQQQQ", b"AOTV", 2, 1, 2, 60, 64, 66, 78 + len(tokenizer), 78)
             + struct.pack("<I", 0) + b"Z\0" + struct.pack("<iHHI", -1, 0, 0, 0)
+            + tokenizer
         )
         sessions = []
         outputs = []

@@ -9,26 +9,13 @@
 #include "qwen_session.h"
 #include "qwen_tokens.h"
 #include "qwen_model_config.h"
+#include "moirae_bpe.h"
 
 // External declarations from shared utilities
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 void* create_shared_memory(const char* name, size_t size, int* fd_out);
 int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
-
-// Trie Struct Layouts
-typedef struct __attribute__((packed)) {
-    int32_t token_id;
-    uint16_t num_children;
-    uint16_t padding;
-    uint32_t children_offset; 
-} AOTTrieNode;
-
-typedef struct __attribute__((packed)) {
-    uint8_t byte_val;
-    uint8_t padding[3];
-    uint32_t child_node_offset; 
-} AOTTrieEdge;
 
 enum {
 	SOH = 0x01,
@@ -47,65 +34,6 @@ uint32_t decimal_tokenize(const char* text, int text_len) {
 		token_id += text[i] - '0';
 	}
 	return token_id;
-}
-
-// Greedy Prefix Match using the mapped AOT Trie
-int greedy_tokenize(const char* text, int text_len, uint8_t* trie_base, uint32_t* token_out, uint32_t max_tokens) {
-    uint32_t token_count = 0;
-    int text_idx = 0;
-
-    while (text_idx < text_len && token_count < max_tokens) {
-        // Traverse down the trie as long as bytes match
-        AOTTrieNode* current_node = (AOTTrieNode*)trie_base;
-        int longest_match_len = 0;
-        int32_t best_token_id = -1;
-        int current_match_len = 0;
-
-        while (1) {
-            if (current_node->token_id != -1) {
-                best_token_id = current_node->token_id;
-                longest_match_len = current_match_len;
-            }
-
-            if (text_idx + current_match_len >= text_len || current_node->num_children == 0) {
-                break;
-            }
-
-            uint8_t target_byte = (uint8_t)text[text_idx + current_match_len];
-            AOTTrieEdge* edges = (AOTTrieEdge*)(trie_base + current_node->children_offset);
-            
-			// Binary search of sorted edges
-			int found = 0;
-			int left = 0;
-			int right = current_node->num_children - 1;
-
-			while (left <= right) {
-				int mid = left + (right - left) / 2;
-				if (edges[mid].byte_val == target_byte) {
-					current_node = (AOTTrieNode*)(trie_base + edges[mid].child_node_offset);
-					current_match_len++;
-					found = 1;
-					break;
-				} else if (edges[mid].byte_val < target_byte) {
-					left = mid + 1;
-				} else {
-					right = mid - 1;
-				}
-			}
-
-            if (!found) break;
-        }
-
-        // Fallback if no valid token is found (should not happen with proper BPE byte fallbacks)
-        if (best_token_id == -1) {
-            text_idx++; 
-            continue;
-        }
-
-        token_out[token_count++] = (uint32_t)best_token_id;
-        text_idx += longest_match_len;
-    }
-    return token_count;
 }
 
 int main(int argc, char** argv) {
@@ -131,7 +59,15 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
+#if MOIRAE_KANANA_CHAT_TEMPLATE
+    /* ChatML without a default system message, as in the model's chat template. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
+            "\x03",
+            prompt);
+#elif MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"
             "\x1D""<｜begin▁of▁sentence｜>""\x1A"
@@ -185,9 +121,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    AOTVocabHeader* header = (AOTVocabHeader*)vocab_map;
-    uint8_t* trie_base = (uint8_t*)vocab_map + header->off_trie;
-
     // 3. Tokenize Formatted Prompt
     uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
 	char state = SOH;
@@ -206,8 +139,13 @@ int main(int argc, char** argv) {
 				switch (state) {
 				case STX:
 				case RS:
-					token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
-                                                   QWEN_SESSION_CONTEXT_LIMIT - token_count);
+					{
+						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
+						                                token_ids + token_count,
+						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
+						if (added < 0) return 1;
+						token_count += added;
+					}
 					break;
 				case GS:
 					if (0 < (token_ids[token_count] = control_tokenize(text, text_len))) {
@@ -234,8 +172,13 @@ int main(int argc, char** argv) {
 				}
 				break;
 			case RS:
-				token_count += greedy_tokenize(text, text_len, trie_base, token_ids + token_count,
-                                               QWEN_SESSION_CONTEXT_LIMIT - token_count);
+				{
+						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
+						                                token_ids + token_count,
+						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
+						if (added < 0) return 1;
+						token_count += added;
+					}
 				break;
 			case US:
 				if(0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {

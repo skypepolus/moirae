@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Capture a greedy-decoding oracle for the Qwen 2.5 32B or DeepSeek-R1 32B engine.
+
+Runs the original Hugging Face checkpoint in FP16 on the same prompt layout the
+Moirae input frontend produces and records the greedy token IDs.  Each step
+recomputes the full prefix without a KV cache.  The output format matches
+tools/deepseek_v2_export/capture_hf_oracle.py and is consumed by
+tests/test_deepseek_v2_greedy_oracle.py.
+
+The capture refuses to run if the model's own chat template renders the
+conversation differently from the Moirae frontend.
+"""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+TOP = 5
+# engine -> (messages before the user turn, the frontend's rendering, stop token IDs)
+ENGINES = {
+    "qwen": (
+        [{"role": "system", "content": "You are a helpful assistant."}],
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n",
+        (151643, 151645),
+    ),
+    "deepseek-r1": (
+        [],
+        "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>{prompt}"
+        "<\uff5cAssistant\uff5c><think>\n",
+        (151643,),
+    ),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=sorted(ENGINES), required=True)
+    parser.add_argument("--model-dir", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path, help="Output .npz path")
+    parser.add_argument("--prompt", default="Hello", help="User message text")
+    parser.add_argument("--max-new-tokens", type=int, default=16)
+    parser.add_argument("--device", choices=("mps", "cpu"), default="mps")
+    args = parser.parse_args()
+    if not 1 <= args.max_new_tokens <= 512:
+        raise SystemExit("--max-new-tokens must be 1..512")
+
+    prefix, layout, stop_ids = ENGINES[args.engine]
+    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
+    messages = prefix + [{"role": "user", "content": args.prompt}]
+    rendered = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+    expected = layout.format(prompt=args.prompt)
+    if rendered != expected:
+        raise SystemExit("chat template differs from the Moirae frontend layout:\n"
+                         f"  template: {rendered!r}\n  frontend: {expected!r}")
+    prompt_ids = tokenizer(rendered, add_special_tokens=False)["input_ids"]
+
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model_dir, local_files_only=True, dtype=torch.float16,
+        low_cpu_mem_usage=True).to(args.device).eval()
+
+    token_ids = torch.tensor([prompt_ids], dtype=torch.long, device=args.device)
+    generated, top_ids, top_logits = [], [], []
+    ended_with_eos = False
+    with torch.inference_mode():
+        for _ in range(args.max_new_tokens):
+            last = model(input_ids=token_ids, use_cache=False).logits[0, -1].float()
+            best = torch.topk(last, TOP)
+            top_ids.append(best.indices.cpu().numpy())
+            top_logits.append(best.values.cpu().numpy())
+            next_token = int(best.indices[0].item())
+            if next_token in stop_ids:
+                ended_with_eos = True
+                break
+            generated.append(next_token)
+            token_ids = torch.cat(
+                (token_ids, torch.tensor([[next_token]], dtype=torch.long, device=args.device)), dim=1)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        args.output,
+        prompt_ids=np.asarray(prompt_ids, dtype=np.uint32),
+        generated_ids=np.asarray(generated, dtype=np.uint32),
+        top_ids=np.asarray(top_ids, dtype=np.uint32),
+        top_logits=np.asarray(top_logits, dtype=np.float32))
+    metadata = {
+        "user_prompt": args.prompt,
+        "rendered_prompt": rendered,
+        "config_sha256": hashlib.sha256((args.model_dir / "config.json").read_bytes()).hexdigest(),
+        "device": args.device,
+        "dtype": "float16",
+        "greedy": True,
+        "max_new_tokens": args.max_new_tokens,
+        "ended_with_eos": ended_with_eos,
+    }
+    args.output.with_suffix(args.output.suffix + ".json").write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False) + "\n")
+    print(f"Captured HF oracle: {args.output}")
+    print(f"Prompt tokens: {len(prompt_ids)}; generated: {len(generated)}"
+          f"{' (EOS)' if ended_with_eos else ''}")
+    print("Text: " + tokenizer.decode(generated))
+
+
+if __name__ == "__main__":
+    main()

@@ -245,7 +245,11 @@ def main() -> None:
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--rms-norm-eps", type=float, default=EXPECTED_CONFIG["rms_norm_eps"],
+                        help="expected config rms_norm_eps: 1e-5 for DeepSeek-R1 (default), "
+                             "1e-6 for the same-shaped Qwen 2.5 32B checkpoint")
     args = parser.parse_args()
+    EXPECTED_CONFIG["rms_norm_eps"] = args.rms_norm_eps
     try:
         convert(args.input_dir, args.output, args.chunk_mib * 1024 * 1024)
     except (OSError, ValueError) as error:
