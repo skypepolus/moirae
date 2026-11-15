@@ -38,6 +38,28 @@ configuration, not a repeated or interleaved comparison. In particular,
 short-prompt prefill results are not representative because batches below 64
 tokens use the legacy SIMD path rather than Metal 4 MPP GEMM.
 
+### DeepSeek-V2-Lite-Chat (MLA + MoE, FP16)
+
+Three fresh backends were run one at a time on an M5 Max with the same
+repeated-sentence prompt as the serialized comparison above (1,438 prompt
+tokens), a 32-token generation cap, and `--shutdown-on-complete`. Before
+measuring, the engine matched Hugging Face greedy token IDs on four oracle
+prompts (`make test_deepseek_v2_oracle`).
+
+| Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| 1 | 53.29 | 32.71 |
+| 2 | 53.22 | 32.71 |
+| 3 | 52.98 | 32.56 |
+
+All three trials generated the same 32 tokens. Prefill here is not batched:
+the backend runs one decode-style forward pass per prompt token, so the figure
+reflects per-token dispatch rather than GEMM throughput and is not comparable
+with the batched Qwen and DeepSeek-R1 prefill numbers. Prefill time includes
+computing the first output token. These numbers are also not a model-to-model
+comparison: DeepSeek-V2-Lite activates about 2.4B of its 15.7B parameters per
+token, against a dense 32B model above.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

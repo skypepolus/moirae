@@ -131,7 +131,15 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_DEEPSEEK_CHAT_TEMPLATE
+#if MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<｜begin▁of▁sentence｜>""\x1A"
+            "\x1E""User: %s\n\n""\x1A"
+            "\x1E""Assistant:""\x1A"
+            "\x03",
+            prompt);
+#elif MOIRAE_DEEPSEEK_CHAT_TEMPLATE
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"
             "\x1D""<｜begin▁of▁sentence｜>""\x1A"

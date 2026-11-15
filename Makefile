@@ -16,6 +16,8 @@ DEEPSEEK_BUILD_DIR = build/deepseek-r1-distill-qwen-32b
 DEEPSEEK_FP16_DIR = $(DEEPSEEK_BUILD_DIR)/fp16
 DEEPSEEK_Q8_0_DIR = $(DEEPSEEK_BUILD_DIR)/q8_0
 DEEPSEEK_Q4_K_M_DIR = $(DEEPSEEK_BUILD_DIR)/q4_k_m
+DEEPSEEK_V2_BUILD_DIR = build/deepseek-v2-lite-chat
+DEEPSEEK_V2_FP16_DIR = $(DEEPSEEK_V2_BUILD_DIR)/fp16
 SRC_QWEN = engines/qwen2.5
 SRC_DEEPSEEK = engines/deepseek-r1-distill-qwen-32b
 SRC_SHARED = shared
@@ -60,6 +62,9 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 .PHONY: all qwen_all prep qwen_backend qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
 	deepseek_all deepseek_backend_fp16 deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_backend_validate deepseek_session_create deepseek_session_status \
 	deepseek_shutdown deepseek_input_frontend deepseek_output_frontend \
+	deepseek_v2_all deepseek_v2_contract deepseek_v2_kernels deepseek_v2_input_frontend deepseek_v2_output_frontend deepseek_v2_session_create deepseek_v2_session_status deepseek_v2_shutdown \
+	deepseek_v2_backend \
+	test_deepseek_v2_contract test_deepseek_v2_oracle \
 	test_deepseek_session \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
@@ -93,6 +98,75 @@ $(DEEPSEEK_Q8_0_DIR): | $(DEEPSEEK_BUILD_DIR)
 
 $(DEEPSEEK_Q4_K_M_DIR): | $(DEEPSEEK_BUILD_DIR)
 	mkdir -p $@
+
+$(DEEPSEEK_V2_FP16_DIR):
+	mkdir -p $@
+
+DEEPSEEK_V2_CFLAGS = -DMOIRAE_MODEL_ID=\"deepseek-v2-lite-chat\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"deepseek-v2-lite-chat/fp16\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-6f \
+	-DMOIRAE_EOS_TOKEN=100001u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE=1 \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_DEEPSEEK_V2_WEIGHTS\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"deepseek-v2-lite-chat\"
+
+$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib: engines/deepseek-v2-lite-chat/kernels/deepseek_v2.metal | $(DEEPSEEK_V2_FP16_DIR)
+	xcrun -sdk macosx metal -O3 -c $< -o $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2.air -o $@
+
+deepseek_v2_kernels: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib
+
+$(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_contract: engines/deepseek-v2-lite-chat/backend/deepseek_v2_contract.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c include/deepseek_v2_config.h include/deepseek_v2_weights.h | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) engines/deepseek-v2-lite-chat/backend/deepseek_v2_contract.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c -o $@
+
+deepseek_v2_contract: $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_contract
+
+deepseek_v2_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) $< shared/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_session_create
+
+deepseek_v2_session_status: tools/qwen_session_status.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) $< shared/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_session_status
+
+deepseek_v2_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_shutdown
+
+deepseek_v2_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_input_frontend
+
+deepseek_v2_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_output_frontend
+
+$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c \
+		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
+		include/deepseek_v2_config.h include/deepseek_v2_weights.h include/deepseek_v2_metal.h \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c \
+		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(LDFLAGS) -o $@
+
+deepseek_v2_backend: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend
+
+deepseek_v2_all: deepseek_v2_kernels deepseek_v2_contract deepseek_v2_backend deepseek_v2_session_create deepseek_v2_session_status deepseek_v2_shutdown deepseek_v2_input_frontend deepseek_v2_output_frontend
+
+test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2_config.h | $(DEEPSEEK_V2_FP16_DIR)
+	$(CC) $(CFLAGS) $< -o $(DEEPSEEK_V2_BUILD_DIR)/test_deepseek_v2_contract
+	$(DEEPSEEK_V2_BUILD_DIR)/test_deepseek_v2_contract
+	python3 tests/test_convert_deepseek_v2_safetensors_aot.py
+
+# Requires the local AOT weights, vocabulary and oracles captured by
+# tools/deepseek_v2_export/capture_hf_oracle.py.
+test_deepseek_v2_oracle: deepseek_v2_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py
 
 $(Q4_CPU_PIPELINE_DIR):
 	mkdir -p $@

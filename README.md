@@ -347,6 +347,53 @@ All Qwen and DeepSeek backends accept `--shutdown-on-eos` to exit after EOS,
 or `--shutdown-on-complete` to exit after any completed generation. The latter
 is useful for capped benchmark runs.
 
+## DeepSeek-V2-Lite-Chat (FP16, 131K)
+
+The DeepSeek-V2-Lite target is separate from the Qwen and DeepSeek-R1 engines:
+it validates the `DeepseekV2ForCausalLM` contract, has the V2 conversation
+template (`<BOS>User: …\n\nAssistant:`), and compiles MLA/MoE-specific Metal
+kernels. Convert the selected BF16 checkpoint to FP16 AOT:
+
+```bash
+python3 -m pip install -r tools/deepseek_v2_export/requirements.txt
+python3 tools/deepseek_v2_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/deepseek-v2-lite-chat \
+  --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/deepseek_v2_weights_aot.bin
+# Keep V2 controls in its dedicated source instead of overwriting Qwen controls.
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/deepseek-v2-lite-chat/tokenizer.json \
+  --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/qwen_vocab_aot.bin \
+  --control-tokens-output engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c
+make deepseek_v2_all test_deepseek_v2_contract
+./build/deepseek-v2-lite-chat/deepseek_v2_contract \
+  ~/.moirae/bin/deepseek-v2-lite-chat/fp16/deepseek_v2_weights_aot.bin
+```
+
+Correctness is checked end to end against Hugging Face greedy decoding. Capture
+one oracle per prompt, then run the real frontends and backend against all of
+them:
+
+```bash
+python3 tools/deepseek_v2_export/capture_hf_oracle.py \
+  --model-dir ~/.moirae/models/deepseek-v2-lite-chat \
+  --output ~/.moirae/bin/deepseek-v2-lite-chat/oracles/hello.npz \
+  --prompt 'Hello' --max-new-tokens 16
+make test_deepseek_v2_oracle
+```
+
+The test compares prompt tokenization and every generated token ID. A mismatch
+passes only as a near-tie, when the oracle's own top-two logit margin at that
+step is below 0.25. `tests/test_deepseek_v2_yarn_reference.py` separately
+checks the YaRN reference math against the checkpoint's own module.
+
+The V2 cache is MLA compressed KV plus the RoPE key: 576 FP16 values per
+layer/token. At 131,072 tokens it is exactly 4,076,863,488 bytes (3.80 GiB);
+all cache offsets are `uint64_t`. The Metal library includes latent-cache
+append, MLA reconstruction/causal attention, and FP32 softmax top-6 routing
+without selected-probability normalization. The
+converter rejects non-BF16 shards and every architecture/config/tensor-contract
+mismatch before writing an AOT artifact.
+
 ## Measured Performance
 
 On an M5 Max, a 418-token FP16 prefill measured a median of **306.36 tok/s**

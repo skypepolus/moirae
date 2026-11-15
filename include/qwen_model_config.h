@@ -31,6 +31,10 @@
 #define MOIRAE_DEEPSEEK_CHAT_TEMPLATE 0
 #endif
 
+#ifndef MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
+#define MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE 0
+#endif
+
 #ifndef MOIRAE_METALLIB_PATH
 #define MOIRAE_METALLIB_PATH "build/qwen2.5/32b/fp16/qwen_kernels.metallib"
 #endif
