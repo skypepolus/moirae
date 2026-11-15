@@ -21,4 +21,41 @@ void deepseek_v2_route(void *, void *, void *);
 void deepseek_v2_moe(void *, void *, void *, void *, void *, void *, void *, uint32_t);
 void deepseek_v2_argmax(void *, void *, uint32_t);
 
+/* Batched prefill. Kernel order matches the name table in the Metal bridge. */
+typedef enum {
+    DEEPSEEK_V2_EMBED_BATCHED,
+    DEEPSEEK_V2_RMSNORM_BATCHED,
+    DEEPSEEK_V2_ROPE_BATCHED,
+    DEEPSEEK_V2_APPEND_BATCHED,
+    DEEPSEEK_V2_ABSORB_BATCHED,
+    DEEPSEEK_V2_SOFTMAX_BATCHED,
+    DEEPSEEK_V2_LATENT_TRANSPOSE,
+    DEEPSEEK_V2_VALUE_BATCHED,
+    DEEPSEEK_V2_ROUTE_BATCHED,
+    DEEPSEEK_V2_MOE_GATHER,
+    DEEPSEEK_V2_MOE_SCATTER,
+    DEEPSEEK_V2_GEMM_F16,
+    DEEPSEEK_V2_GEMM_F32,
+    DEEPSEEK_V2_BATCH_KERNELS
+} DeepseekV2BatchKernel;
+
+/* Mirrors BatchParams in deepseek_v2.metal. */
+typedef struct {
+    uint64_t position;
+    uint32_t tokens, layer, rows, cols, count;
+    float scale;
+} DeepseekV2Batch;
+
+typedef struct {
+    void *buffer;
+    uint64_t offset;
+} DeepseekV2Binding;
+
+/* Nonzero when the Metal 4 library with the tensor GEMM kernels was loaded. */
+int deepseek_v2_batched_available(void);
+void deepseek_v2_batched(DeepseekV2BatchKernel kernel, const DeepseekV2Binding *bindings,
+                         uint32_t binding_count, const DeepseekV2Batch *parameters,
+                         uint32_t grid_x, uint32_t grid_y);
+void deepseek_v2_metal_release(void *buffer);
+
 #endif

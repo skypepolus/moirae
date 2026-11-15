@@ -381,6 +381,13 @@ python3 tools/deepseek_v2_export/capture_hf_oracle.py \
 make test_deepseek_v2_oracle
 ```
 
+Prompts are prefilled in chunks of up to 512 tokens with the Metal 4 tensor
+GEMM when the device supports it; otherwise, and whenever a tensor dump is
+requested, the backend runs one forward pass per prompt token. Set
+`MOIRAE_DEEPSEEK_V2_DISABLE_BATCHED_PREFILL=1` to force the per-token path,
+`MOIRAE_DEEPSEEK_V2_PREFILL_CHUNK=<2..512>` to change the chunk size, or
+`MOIRAE_DEEPSEEK_V2_DISABLE_METAL4=1` to load the non-Metal-4 kernel library.
+
 The test compares prompt tokenization and every generated token ID. A mismatch
 passes only as a near-tie, when the oracle's own top-two logit margin at that
 step is below 0.25. `tests/test_deepseek_v2_yarn_reference.py` separately

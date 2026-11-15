@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,7 +22,21 @@ int connect_uds(const char *);
 int send_control_frame(int, const UDSControlFrame *);
 void *map_readonly_aot_file(const char *, size_t *);
 
+#define BATCH_MAX 512u
+/* Bound on chunk tokens x visible tokens; caps the score buffers near 1.6 GiB. */
+#define BATCH_SCORE_BUDGET (1ull << 24)
+
 typedef struct {
+    void *tokens, *hidden, *norm, *q, *rope_q, *kv_a, *key, *latent, *query, *latent_out, *attn, *projection;
+    void *gate, *up, *intermediate, *down, *router, *expert_ids, *expert_weights;
+    void *pair_token, *pair_position, *expert_in, *expert_gate, *expert_up, *expert_mid, *expert_out;
+    void *scores, *probabilities, *latent_t;
+    uint64_t score_capacity, latent_capacity;
+} Batch;
+
+typedef struct {
+    Batch b;
+    int batched;
     void *weights, *cache, *hidden, *norm, *q, *rope_q, *kv_a, *rope_key, *latent, *attn, *latent_attn, *projection;
     void *gate, *up, *intermediate, *expert_intermediate, *down, *router, *expert_ids, *expert_weights, *expert_offsets;
     void *q_abs, *attention_scores;
@@ -112,6 +127,157 @@ static void forward(State *s, uint64_t position) {
         deepseek_v2_residual(s->hidden, s->down, 2048);
         dump_tensor(s, "layer_output", layer, s->hidden, 2048, sizeof(uint16_t));
     }
+}
+
+#define BIND(...) (DeepseekV2Binding[]){__VA_ARGS__}, \
+    (uint32_t)(sizeof((DeepseekV2Binding[]){__VA_ARGS__}) / sizeof(DeepseekV2Binding))
+
+static void gemm(DeepseekV2BatchKernel kernel, void *c, uint64_t c_offset, void *a, uint64_t a_offset,
+                 void *w, uint64_t w_offset, uint32_t m, uint32_t n, uint32_t k, float scale) {
+    DeepseekV2Batch p = {.tokens = m, .rows = n, .cols = k, .scale = scale};
+    deepseek_v2_batched(kernel, BIND({c, c_offset}, {a, a_offset}, {w, w_offset}), &p, m, n);
+}
+#define GEMM(c, a, w, w_offset, m, n, k) gemm(DEEPSEEK_V2_GEMM_F16, c, 0, a, 0, w, w_offset, m, n, k, 1.0f)
+
+/* Runs all layers for m prompt tokens starting at history position `position`. */
+static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position) {
+    Batch *b = &s->b;
+    const DeepseekV2Weights *w = s->model;
+    void *W = s->weights;
+    uint32_t count = (uint32_t)(position + m);
+    uint64_t needed = (uint64_t)m * count;
+    if (needed > b->score_capacity || count > b->latent_capacity) {
+        deepseek_v2_metal_wait();
+        if (needed > b->score_capacity) {
+            deepseek_v2_metal_release(b->scores); deepseek_v2_metal_release(b->probabilities);
+            b->scores = deepseek_v2_metal_allocate(needed * DEEPSEEK_V2_Q_HEADS * sizeof(float));
+            b->probabilities = deepseek_v2_metal_allocate(needed * DEEPSEEK_V2_Q_HEADS * sizeof(uint16_t));
+            b->score_capacity = b->scores && b->probabilities ? needed : 0;
+        }
+        if (count > b->latent_capacity) {
+            deepseek_v2_metal_release(b->latent_t);
+            b->latent_t = deepseek_v2_metal_allocate((uint64_t)count * DEEPSEEK_V2_KV_LORA_RANK * sizeof(uint16_t));
+            b->latent_capacity = b->latent_t ? count : 0;
+        }
+        if (!b->score_capacity || !b->latent_capacity) return -1;
+    }
+    memcpy(deepseek_v2_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
+    DeepseekV2Batch p = {.position = position, .tokens = m, .count = count};
+    deepseek_v2_batched(DEEPSEEK_V2_EMBED_BATCHED,
+                        BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &p, 2048, m);
+    float attention_scale = DEEPSEEK_V2_YARN_ATTENTION_SCALE / sqrtf((float)DEEPSEEK_V2_Q_HEAD_DIM);
+    uint32_t rows = m * DEEPSEEK_V2_Q_HEADS, pairs = m * DEEPSEEK_V2_ACTIVE_EXPERTS;
+    for (uint32_t layer = 0; layer < DEEPSEEK_V2_LAYERS; ++layer) {
+        p.layer = layer;
+        p.rows = 2048; p.cols = 2048;
+        deepseek_v2_batched(DEEPSEEK_V2_RMSNORM_BATCHED,
+                            BIND({b->norm, 0}, {b->hidden, 0}, {W, w->attention_norm[layer].offset}), &p, m, 1);
+        GEMM(b->q, b->norm, W, w->q[layer].offset, m, 3072, 2048);
+        GEMM(b->kv_a, b->norm, W, w->kv_a[layer].offset, m, 576, 2048);
+        p.rows = 512; p.cols = 576;
+        deepseek_v2_batched(DEEPSEEK_V2_RMSNORM_BATCHED,
+                            BIND({b->latent, 0}, {b->kv_a, 0}, {W, w->kv_norm[layer].offset}), &p, m, 1);
+        deepseek_v2_batched(DEEPSEEK_V2_ROPE_BATCHED,
+                            BIND({b->rope_q, 0}, {b->q, 0}, {b->key, 0}, {b->kv_a, 0}), &p, 3072, m);
+        deepseek_v2_batched(DEEPSEEK_V2_APPEND_BATCHED,
+                            BIND({s->cache, 0}, {b->latent, 0}, {b->key, 0}), &p, 576, m);
+        /* Scores for every (token, head) against all cached rows are one GEMM
+         * over the 576-wide latent cache; the softmax applies the causal mask. */
+        deepseek_v2_batched(DEEPSEEK_V2_ABSORB_BATCHED,
+                            BIND({b->query, 0}, {b->rope_q, 0}, {W, w->kv_b[layer].offset}), &p, 576, rows);
+        gemm(DEEPSEEK_V2_GEMM_F32, b->scores, 0, b->query, 0, s->cache,
+             deepseek_v2_kv_index(layer, 0, 0) * sizeof(uint16_t), rows, count, 576, attention_scale);
+        deepseek_v2_batched(DEEPSEEK_V2_SOFTMAX_BATCHED,
+                            BIND({b->probabilities, 0}, {b->scores, 0}), &p, rows, 1);
+        deepseek_v2_batched(DEEPSEEK_V2_LATENT_TRANSPOSE,
+                            BIND({b->latent_t, 0}, {s->cache, 0}), &p, count, 512);
+        GEMM(b->latent_out, b->probabilities, b->latent_t, 0, rows, 512, count);
+        deepseek_v2_batched(DEEPSEEK_V2_VALUE_BATCHED,
+                            BIND({b->attn, 0}, {b->latent_out, 0}, {W, w->kv_b[layer].offset}), &p, 2048, m);
+        GEMM(b->projection, b->attn, W, w->o[layer].offset, m, 2048, 2048);
+        deepseek_v2_residual(b->hidden, b->projection, m * 2048);
+        p.rows = 2048; p.cols = 2048;
+        deepseek_v2_batched(DEEPSEEK_V2_RMSNORM_BATCHED,
+                            BIND({b->norm, 0}, {b->hidden, 0}, {W, w->ffn_norm[layer].offset}), &p, m, 1);
+        if (layer == 0) {
+            GEMM(b->gate, b->norm, W, w->dense_gate.offset, m, 10944, 2048);
+            GEMM(b->up, b->norm, W, w->dense_up.offset, m, 10944, 2048);
+            deepseek_v2_swiglu(b->intermediate, b->gate, b->up, m * 10944);
+            GEMM(b->down, b->intermediate, W, w->dense_down.offset, m, 2048, 10944);
+            deepseek_v2_residual(b->hidden, b->down, m * 2048);
+            continue;
+        }
+        GEMM(b->router, b->norm, W, w->router[layer].offset, m, 64, 2048);
+        deepseek_v2_batched(DEEPSEEK_V2_ROUTE_BATCHED,
+                            BIND({b->router, 0}, {b->expert_ids, 0}, {b->expert_weights, 0}), &p, m, 1);
+        /* One readback per MoE layer per chunk: group the routed (token, expert)
+         * pairs by expert so each expert runs as a single GEMM. */
+        deepseek_v2_metal_wait();
+        const uint16_t *ids = deepseek_v2_metal_contents(b->expert_ids);
+        uint32_t *pair_token = deepseek_v2_metal_contents(b->pair_token);
+        uint32_t *pair_position = deepseek_v2_metal_contents(b->pair_position);
+        uint32_t counts[DEEPSEEK_V2_ROUTED_EXPERTS] = {0}, starts[DEEPSEEK_V2_ROUTED_EXPERTS];
+        uint32_t filled[DEEPSEEK_V2_ROUTED_EXPERTS] = {0};
+        for (uint32_t i = 0; i < pairs; ++i) {
+            if (ids[i] >= DEEPSEEK_V2_ROUTED_EXPERTS) return -1;
+            ++counts[ids[i]];
+        }
+        for (uint32_t e = 0, total = 0; e < DEEPSEEK_V2_ROUTED_EXPERTS; total += counts[e++]) starts[e] = total;
+        for (uint32_t i = 0; i < pairs; ++i) {
+            uint32_t e = ids[i], slot = starts[e] + filled[e]++;
+            pair_token[slot] = i / DEEPSEEK_V2_ACTIVE_EXPERTS;
+            pair_position[i] = slot;
+        }
+        deepseek_v2_batched(DEEPSEEK_V2_MOE_GATHER,
+                            BIND({b->expert_in, 0}, {b->norm, 0}, {b->pair_token, 0}), &p, 2048, pairs);
+        for (uint32_t e = 0; e < DEEPSEEK_V2_ROUTED_EXPERTS; ++e) {
+            if (!counts[e]) continue;
+            uint64_t wide = (uint64_t)starts[e] * 2048 * sizeof(uint16_t);
+            uint64_t narrow = (uint64_t)starts[e] * DEEPSEEK_V2_MOE_INTERMEDIATE * sizeof(uint16_t);
+            gemm(DEEPSEEK_V2_GEMM_F16, b->expert_gate, narrow, b->expert_in, wide, W,
+                 w->expert_gate[layer][e].offset, counts[e], DEEPSEEK_V2_MOE_INTERMEDIATE, 2048, 1.0f);
+            gemm(DEEPSEEK_V2_GEMM_F16, b->expert_up, narrow, b->expert_in, wide, W,
+                 w->expert_up[layer][e].offset, counts[e], DEEPSEEK_V2_MOE_INTERMEDIATE, 2048, 1.0f);
+        }
+        deepseek_v2_swiglu(b->expert_mid, b->expert_gate, b->expert_up, pairs * DEEPSEEK_V2_MOE_INTERMEDIATE);
+        for (uint32_t e = 0; e < DEEPSEEK_V2_ROUTED_EXPERTS; ++e) {
+            if (!counts[e]) continue;
+            uint64_t wide = (uint64_t)starts[e] * 2048 * sizeof(uint16_t);
+            uint64_t narrow = (uint64_t)starts[e] * DEEPSEEK_V2_MOE_INTERMEDIATE * sizeof(uint16_t);
+            gemm(DEEPSEEK_V2_GEMM_F16, b->expert_out, wide, b->expert_mid, narrow, W,
+                 w->expert_down[layer][e].offset, counts[e], 2048, DEEPSEEK_V2_MOE_INTERMEDIATE, 1.0f);
+        }
+        deepseek_v2_batched(DEEPSEEK_V2_MOE_SCATTER,
+                            BIND({b->down, 0}, {b->expert_out, 0}, {b->expert_weights, 0}, {b->pair_position, 0}),
+                            &p, 2048, m);
+        /* The two shared experts are stored as a single 2816-wide SwiGLU MLP. */
+        GEMM(b->gate, b->norm, W, w->shared_gate[layer].offset, m, 2816, 2048);
+        GEMM(b->up, b->norm, W, w->shared_up[layer].offset, m, 2816, 2048);
+        deepseek_v2_swiglu(b->intermediate, b->gate, b->up, m * 2816);
+        GEMM(b->projection, b->intermediate, W, w->shared_down[layer].offset, m, 2048, 2816);
+        deepseek_v2_residual(b->down, b->projection, m * 2048);
+        deepseek_v2_residual(b->hidden, b->down, m * 2048);
+    }
+    /* Later CPU writes to the token and pair buffers must not race this chunk. */
+    deepseek_v2_metal_wait();
+    return 0;
+}
+
+static int allocate_batch(Batch *b) {
+    size_t h = sizeof(uint16_t), m = BATCH_MAX, pairs = BATCH_MAX * DEEPSEEK_V2_ACTIVE_EXPERTS;
+    void **all[] = {&b->tokens, &b->hidden, &b->norm, &b->q, &b->rope_q, &b->kv_a, &b->key, &b->latent, &b->query,
+                    &b->latent_out, &b->attn, &b->projection, &b->gate, &b->up, &b->intermediate, &b->down,
+                    &b->router, &b->expert_ids, &b->expert_weights, &b->pair_token, &b->pair_position,
+                    &b->expert_in, &b->expert_gate, &b->expert_up, &b->expert_mid, &b->expert_out};
+    size_t bytes[] = {m * sizeof(uint32_t), m * 2048 * h, m * 2048 * h, m * 3072 * h, m * 3072 * h, m * 576 * h,
+                      m * 64 * h, m * 512 * h, m * 16 * 576 * h, m * 16 * 512 * h, m * 2048 * h, m * 2048 * h,
+                      m * 10944 * h, m * 10944 * h, m * 10944 * h, m * 2048 * h, m * 64 * h, pairs * h, pairs * h,
+                      pairs * sizeof(uint32_t), pairs * sizeof(uint32_t), pairs * 2048 * h,
+                      pairs * DEEPSEEK_V2_MOE_INTERMEDIATE * h, pairs * DEEPSEEK_V2_MOE_INTERMEDIATE * h,
+                      pairs * DEEPSEEK_V2_MOE_INTERMEDIATE * h, pairs * 2048 * h};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+        if (!(*all[i] = deepseek_v2_metal_allocate(bytes[i]))) return -1;
+    return 0;
 }
 
 static uint32_t next_token(State *s) {
@@ -209,6 +375,21 @@ int main(int argc, char **argv) {
             expert_offsets[base + 1] = model.expert_up[layer][expert].offset;
             expert_offsets[base + 2] = model.expert_down[layer][expert].offset;
         }
+    /* Batched prefill needs the Metal 4 kernels; tensor dumps follow the per-token path. */
+    s.batched = deepseek_v2_batched_available() && !s.dump &&
+                !getenv("MOIRAE_DEEPSEEK_V2_DISABLE_BATCHED_PREFILL") && allocate_batch(&s.b) == 0;
+    /* MOIRAE_DEEPSEEK_V2_PREFILL_CHUNK (2..512) shrinks chunks, mainly to test chunk boundaries. */
+    uint32_t chunk_limit = BATCH_MAX;
+    const char *chunk_env = getenv("MOIRAE_DEEPSEEK_V2_PREFILL_CHUNK");
+    if (chunk_env && *chunk_env) {
+        char *tail; unsigned long parsed = strtoul(chunk_env, &tail, 10);
+        if (*tail || parsed < 2 || parsed > BATCH_MAX) {
+            fprintf(stderr, "[DeepSeek-V2] Invalid prefill chunk: %s\n", chunk_env);
+            return 1;
+        }
+        chunk_limit = (uint32_t)parsed;
+    }
+    printf("[DeepSeek-V2] Prefill path: %s.\n", s.batched ? "batched Metal 4 GEMM" : "per-token");
     int server = setup_uds_server(backend_path);
     if (server < 0) return 1;
     qwen_session_record_precision(&session, MOIRAE_MODEL_ID, "fp16");
@@ -244,6 +425,28 @@ int main(int argc, char **argv) {
         struct timespec generation_start, first_token_time, generation_end;
         uint64_t prompt_tokens = end - processed;
         clock_gettime(CLOCK_MONOTONIC, &generation_start);
+        int batch_failed = 0;
+        while (s.batched && end - processed >= 2 && !batch_failed) {
+            uint32_t m = end - processed < chunk_limit ? (uint32_t)(end - processed) : chunk_limit;
+            while (m > 1 && (uint64_t)m * (sequence + m) > BATCH_SCORE_BUDGET) m /= 2;
+            if (m < 2) break;
+            if (prefill_chunk(&s, &session.tokens[processed], m, sequence) != 0) {
+                fprintf(stderr, "[DeepSeek-V2] Batched prefill failed; session state is invalid.\n");
+                batch_failed = 1;
+                break;
+            }
+            processed += m; sequence += m;
+            if (processed == end)
+                memcpy(deepseek_v2_metal_contents(s.hidden),
+                       (uint16_t *)deepseek_v2_metal_contents(s.b.hidden) + (size_t)(m - 1) * 2048,
+                       2048 * sizeof(uint16_t));
+        }
+        if (batch_failed) {
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            atomic_store(&session.metadata->owner, qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0));
+            result = 1;
+            continue;
+        }
         for (; processed < end; ++processed, ++sequence) {
             *(uint32_t *)deepseek_v2_metal_contents(s.token) = session.tokens[processed];
             dump_tensor(&s, "token", UINT32_MAX, s.token, 1, sizeof(uint32_t));

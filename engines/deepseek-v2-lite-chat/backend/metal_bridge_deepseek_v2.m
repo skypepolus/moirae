@@ -9,6 +9,16 @@ static id<MTLCommandBuffer> command;
 static id<MTLComputeCommandEncoder> encoder;
 static id<MTLComputePipelineState> embed, gemv, rmsnorm, residual, swiglu, rope, cache_append, absorb, scores, softmax, latent_attention, value_project, route, moe_gate_up, moe_down, argmax;
 
+static id<MTLComputePipelineState> batch_pso[DEEPSEEK_V2_BATCH_KERNELS];
+static const char *const batch_names[DEEPSEEK_V2_BATCH_KERNELS] = {
+    "deepseek_v2_embed_batched", "deepseek_v2_rmsnorm_batched", "deepseek_v2_yarn_rope_batched",
+    "deepseek_v2_mla_cache_append_batched", "deepseek_v2_mla_absorb_batched",
+    "deepseek_v2_mla_softmax_batched", "deepseek_v2_mla_latent_transpose",
+    "deepseek_v2_mla_value_project_batched", "deepseek_v2_route_top6_batched",
+    "deepseek_v2_moe_gather", "deepseek_v2_moe_scatter", "deepseek_v2_gemm_f16", "deepseek_v2_gemm_f32",
+};
+static BOOL batched_available = NO;
+
 static void start(void) {
     if (!command) command = [queue commandBuffer];
     if (!encoder) encoder = [command computeCommandEncoder];
@@ -36,7 +46,21 @@ int deepseek_v2_metal_init(const char *path) {
     if (!device) return -1;
     queue = [device newCommandQueue];
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]] error:&error];
+    NSString *base = [NSString stringWithUTF8String:path];
+    id<MTLLibrary> lib = nil;
+    /* The Metal 4 build of the same kernels adds the tensor GEMM used by batched prefill. */
+    if ([device supportsFamily:(MTLGPUFamily)5002] && !getenv("MOIRAE_DEEPSEEK_V2_DISABLE_METAL4")) {
+        NSString *metal4 = [[base stringByDeletingPathExtension] stringByAppendingString:@"_metal4.metallib"];
+        lib = [device newLibraryWithURL:[NSURL fileURLWithPath:metal4] error:&error];
+        if (lib) {
+            batched_available = YES;
+            for (int k = 0; k < DEEPSEEK_V2_BATCH_KERNELS; ++k) {
+                batch_pso[k] = pipeline(lib, [NSString stringWithUTF8String:batch_names[k]]);
+                if (!batch_pso[k]) batched_available = NO;
+            }
+        }
+    }
+    if (!lib) lib = [device newLibraryWithURL:[NSURL fileURLWithPath:base] error:&error];
     if (!lib) { NSLog(@"[DeepSeek-V2] Cannot load Metal library: %@", error); return -1; }
 #define LOAD(x, name) if (!(x = pipeline(lib, @name))) { NSLog(@"[DeepSeek-V2] Missing Metal kernel %s", name); return -1; }
     LOAD(embed, "deepseek_v2_embed"); LOAD(gemv, "deepseek_v2_gemv"); LOAD(rmsnorm, "deepseek_v2_rmsnorm");
@@ -52,6 +76,29 @@ int deepseek_v2_metal_init(const char *path) {
 void *deepseek_v2_metal_bind(void *p, size_t n) { return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n options:MTLResourceStorageModeShared deallocator:nil]; }
 void *deepseek_v2_metal_allocate(size_t n) { return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared]; }
 void *deepseek_v2_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
+void deepseek_v2_metal_release(void *p) { if (p) CFRelease(p); }
+int deepseek_v2_batched_available(void) { return batched_available; }
+void deepseek_v2_batched(DeepseekV2BatchKernel kernel, const DeepseekV2Binding *bindings, uint32_t binding_count,
+                         const DeepseekV2Batch *parameters, uint32_t grid_x, uint32_t grid_y) {
+    start();
+    id<MTLComputePipelineState> pso = batch_pso[kernel];
+    for (uint32_t i = 0; i < binding_count; ++i)
+        [encoder setBuffer:(__bridge id<MTLBuffer>)bindings[i].buffer offset:bindings[i].offset atIndex:i];
+    [encoder setBytes:parameters length:sizeof(*parameters) atIndex:8];
+    [encoder setComputePipelineState:pso];
+    if (kernel == DEEPSEEK_V2_GEMM_F16 || kernel == DEEPSEEK_V2_GEMM_F32) {
+        /* grid = (tokens, outputs); each threadgroup covers a 64 x 64 tile. */
+        [encoder setThreadgroupMemoryLength:64 * 64 * sizeof(float) atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake((grid_x + 63) / 64, (grid_y + 63) / 64, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (kernel == DEEPSEEK_V2_RMSNORM_BATCHED) {
+        [encoder dispatchThreadgroups:MTLSizeMake(grid_x, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, pso.maxTotalThreadsPerThreadgroup), 1, 1)];
+    } else {
+        [encoder dispatchThreads:MTLSizeMake(grid_x, grid_y, 1)
+           threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, pso.maxTotalThreadsPerThreadgroup), 1, 1)];
+    }
+}
 void deepseek_v2_metal_wait(void) { if (encoder) { [encoder endEncoding]; encoder = nil; } if (command) { [command commit]; [command waitUntilCompleted]; command = nil; } }
 /* The token ID is copied at encode time: prompt tokens are encoded before the GPU runs. */
 void deepseek_v2_embed(void *o, void *w, uint64_t off, uint32_t token) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)w offset:off atIndex:1]; [encoder setBytes:&token length:4 atIndex:2]; dispatch(embed, DEEPSEEK_V2_HIDDEN); }

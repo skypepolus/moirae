@@ -114,7 +114,12 @@ $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib: engines/deepseek-v2-lite-c
 	xcrun -sdk macosx metal -O3 -c $< -o $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2.air
 	xcrun -sdk macosx metallib $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2.air -o $@
 
-deepseek_v2_kernels: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib
+$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels_metal4.metallib: engines/deepseek-v2-lite-chat/kernels/deepseek_v2.metal | $(DEEPSEEK_V2_FP16_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DDEEPSEEK_V2_METAL4 -O3 -c $< -o $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_metal4.air
+	xcrun -sdk macosx metallib $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_metal4.air -o $@
+
+deepseek_v2_kernels: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib \
+	$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels_metal4.metallib
 
 $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_contract: engines/deepseek-v2-lite-chat/backend/deepseek_v2_contract.c \
 		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c include/deepseek_v2_config.h include/deepseek_v2_weights.h | $(DEEPSEEK_V2_FP16_DIR)
@@ -146,7 +151,8 @@ $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backe
 		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
 		include/deepseek_v2_config.h include/deepseek_v2_weights.h include/deepseek_v2_metal.h \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
-		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib | $(DEEPSEEK_V2_FP16_DIR)
+		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib \
+		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels_metal4.metallib | $(DEEPSEEK_V2_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) \
 		engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
 		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c \
