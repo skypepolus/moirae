@@ -38,25 +38,62 @@ configuration, not a repeated or interleaved comparison. In particular,
 short-prompt prefill results are not representative because batches below 64
 tokens use the legacy SIMD path rather than Metal 4 MPP GEMM.
 
+### Decode kernel rework (Qwen 2.5 32B and DeepSeek-R1 32B)
+
+Three decode-path changes, measured on an M5 Max with `tests/decode_regression.py`
+(48 generated tokens per prompt, fresh backend per prompt, one run each):
+
+- **Q8_0 GEMV:** each lane loads four weight bytes and four activations at a
+  time instead of one.
+- **Q4_K_M GEMV (Q4_K and Q6_K):** block scales are read once into registers
+  and weights are loaded four bytes at a time; the per-weight arithmetic is
+  unchanged.
+- **Decode attention:** the serial per-head walk over cached tokens became
+  three parallel passes (scores, softmax, weighted value sum).
+
+Decode throughput in tok/s, before -> after. "Short" is the three short
+prompts (all within 0.4 tok/s of each other); "long" is the 1,452-token
+(Qwen) or 1,438-token (DeepSeek-R1) repeated-sentence prompt.
+
+| Model | Precision | Short context | Long context |
+| --- | --- | ---: | ---: |
+| Qwen 2.5 32B | FP16 | 7.5 -> 7.7 | 6.70 -> 7.12–7.52 |
+| Qwen 2.5 32B | Q8_0 | 10.6 -> 15.4 | 8.21 -> 14.57 |
+| Qwen 2.5 32B | Q4_K_M | 12.8 -> 19.8 | 9.51 -> 18.21 |
+| DeepSeek-R1-Distill-Qwen-32B | FP16 | 7.7 -> 7.9 | 6.62 -> 7.08–7.52 |
+| DeepSeek-R1-Distill-Qwen-32B | Q8_0 | 10.5 -> 15.4 | 8.01 -> 14.57 |
+| DeepSeek-R1-Distill-Qwen-32B | Q4_K_M | 12.9 -> 19.6 | 9.35 -> 17.41 |
+
+The FP16 long-context range covers two separate runs; the other figures
+repeated within about 2%. All six backends generated exactly the same token
+IDs as before on all four prompts. That is a regression check against the previous kernels, not against
+a reference implementation. The decode figures in the serialized comparison
+above predate this change. Removing the per-stage memory barriers was also
+tried and made no measurable difference, so they were kept.
+
 ### DeepSeek-V2-Lite-Chat (MLA + MoE, FP16)
 
-Three fresh backends were run one at a time on an M5 Max with the same
+Fresh backends were run one at a time on an M5 Max with the same
 repeated-sentence prompt as the serialized comparison above (1,438 prompt
-tokens), a 32-token generation cap, and `--shutdown-on-complete`. Before
-measuring, the engine matched Hugging Face greedy token IDs on four oracle
-prompts (`make test_deepseek_v2_oracle`).
+tokens), a 32-token generation cap, and `--shutdown-on-complete`. Both prefill
+paths matched Hugging Face greedy token IDs on five oracle prompts, including
+this one (`make test_deepseek_v2_oracle`).
 
-| Trial | Prefill (tok/s) | Decode (tok/s) |
-| --- | ---: | ---: |
-| 1 | 53.29 | 32.71 |
-| 2 | 53.22 | 32.71 |
-| 3 | 52.98 | 32.56 |
+| Prefill path | Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| Batched (default) | 1 | 1452.00 | 32.89 |
+| Batched (default) | 2 | 1363.61 | 32.96 |
+| Batched (default) | 3 | 1423.15 | 32.88 |
+| Batched (default) | 4 | 1439.31 | 32.96 |
+| Per-token (`MOIRAE_DEEPSEEK_V2_DISABLE_BATCHED_PREFILL=1`) | 1 | 53.32 | 32.82 |
 
-All three trials generated the same 32 tokens. Prefill here is not batched:
-the backend runs one decode-style forward pass per prompt token, so the figure
-reflects per-token dispatch rather than GEMM throughput and is not comparable
-with the batched Qwen and DeepSeek-R1 prefill numbers. Prefill time includes
-computing the first output token. These numbers are also not a model-to-model
+Batched prefill processes up to 512 prompt tokens per chunk. Dense
+projections, attention scores and the latent weighted sum use the Metal 4
+tensor GEMM; routed experts are grouped by expert with one CPU readback per
+MoE layer per chunk. The per-token path runs one decode-style forward pass per
+prompt token and is kept for devices without Metal 4 and for tensor dumps.
+Prefill time includes computing the first output token, and these runs had
+the weight file already in memory. The numbers are not a model-to-model
 comparison: DeepSeek-V2-Lite activates about 2.4B of its 15.7B parameters per
 token, against a dense 32B model above.
 

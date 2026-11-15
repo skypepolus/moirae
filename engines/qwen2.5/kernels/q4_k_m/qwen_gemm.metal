@@ -98,6 +98,22 @@ kernel void qwen_embed_q4_k_m_batched(
         qwen_q4_k_weight(row, type, 0, dim, d / 256, (d % 256) / 32, d % 32);
 }
 
+// Scale and minimum for one group, decoded from the 12 packed scale bytes held
+// in registers (three little-endian words) rather than re-read from memory.
+inline uint qwen_q4_k_scale_byte(uint3 packed, uint index) {
+    return (packed[index >> 2] >> ((index & 3) * 8)) & 255u;
+}
+
+inline uint2 qwen_q4_k_scale_min_packed(uint3 packed, uint group) {
+    if (group < 4) {
+        return uint2(qwen_q4_k_scale_byte(packed, group) & 63,
+                     qwen_q4_k_scale_byte(packed, group + 4) & 63);
+    }
+    uint high = qwen_q4_k_scale_byte(packed, group + 4);
+    return uint2((high & 15) | ((qwen_q4_k_scale_byte(packed, group - 4) >> 6) << 4),
+                 (high >> 4) | ((qwen_q4_k_scale_byte(packed, group) >> 6) << 4));
+}
+
 kernel void qwen_gemv_q4_k_m(
     device half* y [[buffer(0)]],
     device const half* x [[buffer(1)]],
@@ -119,61 +135,62 @@ kernel void qwen_gemv_q4_k_m(
     uint blocks_per_row = K / 256;
 
     if (type == 12) {
+        // Each lane owns four consecutive packed bytes of one group pair: eight
+        // weights per block from one 4-byte load, with the block's scales and
+        // d/dmin each read once. The per-weight arithmetic is unchanged.
+        uint pair = lane / 8;
+        uint element = (lane % 8) * 4;
+        uint group = pair * 2;
         device const block_q4_K* row_weights =
             (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
         for (uint b = 0; b < blocks_per_row; ++b) {
             device const block_q4_K& block = row_weights[b];
-            float d = float(block.d);
-            float dmin = float(block.dmin);
-            uint k_base = b * 256;
-            for (uint pair = 0; pair < 4; ++pair) {
-                uint group = pair * 2;
-                uint packed = block.qs[pair * 32 + lane];
-                uint2 scale_min0 = qwen_q4_k_scale_min(block.scales, group);
-                uint2 scale_min1 = qwen_q4_k_scale_min(block.scales, group + 1);
-                half w0 = half(d * float(scale_min0.x) * float(packed & 15) -
-                               dmin * float(scale_min0.y));
-                half w1 = half(d * float(scale_min1.x) * float(packed >> 4) -
-                               dmin * float(scale_min1.y));
-                float2 weights = float2(float(w0), float(w1));
-                float2 activations = float2(
-                    float(x[k_base + group * 32 + lane]),
-                    float(x[k_base + (group + 1) * 32 + lane]));
-                lane_accum += dot(weights, activations);
-            }
+            float2 d_dmin = float2(*(device const packed_half2*)&block.d);
+            uint3 scales = uint3(*(device const packed_uint3*)block.scales);
+            uint2 scale_min0 = qwen_q4_k_scale_min_packed(scales, group);
+            uint2 scale_min1 = qwen_q4_k_scale_min_packed(scales, group + 1);
+            uint4 packed = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
+            half4 w0 = half4(d_dmin.x * float(scale_min0.x) * float4(packed & 15u) -
+                             d_dmin.y * float(scale_min0.y));
+            half4 w1 = half4(d_dmin.x * float(scale_min1.x) * float4(packed >> 4u) -
+                             d_dmin.y * float(scale_min1.y));
+            uint k = b * 256 + group * 32 + element;
+            float4 x0 = float4(*(device const packed_half4*)(x + k));
+            float4 x1 = float4(*(device const packed_half4*)(x + k + 32));
+            lane_accum += dot(float4(w0), x0) + dot(float4(w1), x1);
         }
     } else {
+        // Q6_K: each lane owns four consecutive positions of one half block,
+        // which is 16 weights, so a SIMD group covers two blocks per step.
+        uint block_offset = lane / 16;
+        uint half_block = (lane / 8) % 2;
+        uint position = (lane % 8) * 4;
+        uint scale_index = position / 16;
         device const block_q6_K* row_weights =
             (device const block_q6_K*)(W + ulong(row) * blocks_per_row * 210);
-        for (uint b = 0; b < blocks_per_row; ++b) {
-            device const block_q6_K& block = row_weights[b];
+        for (uint b = 0; b < blocks_per_row; b += 2) {
+            uint index = b + block_offset;
+            if (index >= blocks_per_row) continue;
+            device const block_q6_K& block = row_weights[index];
             float d = float(block.d);
-            uint k_base = b * 256;
-            for (uint half_block = 0; half_block < 2; ++half_block) {
-                uint ql_index = half_block * 64 + lane;
-                uint ql0 = block.ql[ql_index];
-                uint ql1 = block.ql[ql_index + 32];
-                uint qh = block.qh[half_block * 32 + lane];
-                uint scale_base = half_block * 8 + lane / 16;
-                int q0 = int((ql0 & 15) | ((qh & 3) << 4)) - 32;
-                int q1 = int((ql1 & 15) | (((qh >> 2) & 3) << 4)) - 32;
-                int q2 = int((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32;
-                int q3 = int((ql1 >> 4) | (((qh >> 6) & 3) << 4)) - 32;
-                float4 scales = float4(
-                    float(block.scales[scale_base + 0]),
-                    float(block.scales[scale_base + 2]),
-                    float(block.scales[scale_base + 4]),
-                    float(block.scales[scale_base + 6]));
-                float4 quantized = float4(float(q0), float(q1), float(q2), float(q3));
-                float4 weights = d * scales * quantized;
-                half4 rounded_weights = half4(weights);
-                float4 activations = float4(
-                    float(x[k_base + half_block * 128 + lane]),
-                    float(x[k_base + half_block * 128 + 32 + lane]),
-                    float(x[k_base + half_block * 128 + 64 + lane]),
-                    float(x[k_base + half_block * 128 + 96 + lane]));
-                lane_accum += dot(float4(rounded_weights), activations);
-            }
+            uint4 ql0 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position));
+            uint4 ql1 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position));
+            uint4 qh = uint4(*(device const packed_uchar4*)(block.qh + half_block * 32 + position));
+            char4 scales_low = *(device const packed_char4*)(block.scales + half_block * 8);
+            char4 scales_high = *(device const packed_char4*)(block.scales + half_block * 8 + 4);
+            float4 q0 = float4(int4((ql0 & 15u) | ((qh & 3u) << 4u)) - 32);
+            float4 q1 = float4(int4((ql1 & 15u) | (((qh >> 2u) & 3u) << 4u)) - 32);
+            float4 q2 = float4(int4((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+            float4 q3 = float4(int4((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+            half4 w0 = half4(d * float(scales_low[scale_index]) * q0);
+            half4 w1 = half4(d * float(scales_low[scale_index + 2]) * q1);
+            half4 w2 = half4(d * float(scales_high[scale_index]) * q2);
+            half4 w3 = half4(d * float(scales_high[scale_index + 2]) * q3);
+            uint k = index * 256 + half_block * 128 + position;
+            lane_accum += dot(float4(w0), float4(*(device const packed_half4*)(x + k))) +
+                          dot(float4(w1), float4(*(device const packed_half4*)(x + k + 32))) +
+                          dot(float4(w2), float4(*(device const packed_half4*)(x + k + 64))) +
+                          dot(float4(w3), float4(*(device const packed_half4*)(x + k + 96)));
         }
     }
     float row_accum = simd_sum(lane_accum);

@@ -22,7 +22,10 @@ static id<MTLComputePipelineState> pso_embed = nil;
 static id<MTLComputePipelineState> pso_rmsnorm = nil;
 static id<MTLComputePipelineState> pso_rope = nil;
 static id<MTLComputePipelineState> pso_kv_append = nil;
-static id<MTLComputePipelineState> pso_gqa_decode = nil;
+static id<MTLComputePipelineState> pso_gqa_scores = nil;
+static id<MTLComputePipelineState> pso_gqa_softmax = nil;
+static id<MTLComputePipelineState> pso_gqa_values = nil;
+static id<MTLBuffer> gqa_scores = nil;
 static id<MTLComputePipelineState> pso_gemv = nil;
 static id<MTLComputePipelineState> pso_swiglu = nil;
 static id<MTLComputePipelineState> pso_residual_add = nil;
@@ -164,7 +167,9 @@ int metal_build_pipelines(const char* metallib_path) {
     pso_rmsnorm           = load_pipeline(device, lib, @"qwen_rmsnorm");
     pso_rope              = load_pipeline(device, lib, @"qwen_rope");
     pso_kv_append         = load_pipeline(device, lib, @"qwen_kv_cache_append");
-    pso_gqa_decode        = load_pipeline(device, lib, @"qwen_linear_gqa_decode");
+    pso_gqa_scores        = load_pipeline(device, lib, @"qwen_gqa_decode_scores");
+    pso_gqa_softmax       = load_pipeline(device, lib, @"qwen_gqa_decode_softmax");
+    pso_gqa_values        = load_pipeline(device, lib, @"qwen_gqa_decode_values");
     pso_gemv               = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_gemv_kernel_name]);
     pso_swiglu            = load_pipeline(device, lib, @"qwen_swiglu");
     pso_residual_add      = load_pipeline(device, lib, @"qwen_residual_add");
@@ -646,18 +651,49 @@ void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t 
 }
 
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
+    NSUInteger score_bytes = (NSUInteger)40 * max_seq_len * sizeof(float);
+    if (!gqa_scores || gqa_scores.length < score_bytes) {
+        gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
+        if (!gqa_scores) {
+            NSLog(@"[Metal Bridge] Failed to allocate decode attention scores.");
+            exit(1);
+        }
+    }
     ensure_encoder();
-    [active_encoder setComputePipelineState:pso_gqa_decode];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
+
+    // Pass 1: scores for every (cached token, KV head).
+    [active_encoder setComputePipelineState:pso_gqa_scores];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
     [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder dispatchThreads:MTLSizeMake(seq_len, 8, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    metal_barrier();
+    ensure_encoder();
 
-    MTLSize tg = MTLSizeMake(32, 1, 1);
-    MTLSize tg_count = MTLSizeMake(40, 1, 1);
-    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+    // Pass 2: softmax per query head.
+    [active_encoder setComputePipelineState:pso_gqa_softmax];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:0];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:1];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:2];
+    [active_encoder dispatchThreadgroups:MTLSizeMake(40, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    metal_barrier();
+    ensure_encoder();
+
+    // Pass 3: weighted value sum.
+    [active_encoder setComputePipelineState:pso_gqa_values];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder dispatchThreadgroups:MTLSizeMake(32, 40, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {

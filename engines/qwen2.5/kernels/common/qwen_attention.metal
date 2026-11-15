@@ -123,59 +123,93 @@ kernel void qwen_kv_cache_append(
 // 4. Linear Grouped-Query Attention (GQA 5:1 Single-Pass Online Softmax Decode)
 // ==============================================================================
 
-kernel void qwen_linear_gqa_decode(
-    device half*                 attn_out     [[buffer(0)]], // [40, 128]
+// Single-token decode attention in three parallel passes. The earlier kernel
+// walked every cached token serially inside one SIMD group per query head.
+
+// Pass 1: one thread per (cached token, KV head) reads the key once and scores
+// the five query heads that share it.
+kernel void qwen_gqa_decode_scores(
+    device float*                scores       [[buffer(0)]], // [40, max_seq_len]
     device const half*           q_heads      [[buffer(1)]], // [40, 128]
-    device const half*           kv_pool      [[buffer(2)]], // Monolithic KV pool
+    device const half*           kv_pool      [[buffer(2)]],
     constant uint&               layer_idx    [[buffer(3)]],
-    constant uint&               seq_len      [[buffer(4)]], // Active context tokens
-    constant uint&               max_seq_len  [[buffer(5)]], // 32768
-    uint                         head_idx     [[threadgroup_position_in_grid]], // 0..39
-    uint                         tid          [[thread_index_in_threadgroup]]
+    constant uint&               seq_len      [[buffer(4)]],
+    constant uint&               max_seq_len  [[buffer(5)]],
+    uint2                        gid          [[thread_position_in_grid]]
+) {
+    uint t = gid.x;
+    uint kv_head = gid.y;
+    if (t >= seq_len || kv_head >= 8) return;
+
+    constexpr float q_scale = 0.088388347648f; // 1.0f / sqrt(128.0f)
+    ulong layer_stride = (ulong)max_seq_len * 1024;
+    device const half4* key = (device const half4*)(
+        kv_pool + (ulong)layer_idx * layer_stride + (ulong)t * 1024 + kv_head * 128);
+    device const half4* query = (device const half4*)(q_heads + kv_head * 5 * 128);
+
+    float sums[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint i = 0; i < 32; ++i) {
+        float4 k = float4(key[i]);
+        for (uint j = 0; j < 5; ++j) sums[j] += dot(float4(query[j * 32 + i]), k);
+    }
+    for (uint j = 0; j < 5; ++j) {
+        scores[(ulong)(kv_head * 5 + j) * max_seq_len + t] = sums[j] * q_scale;
+    }
+}
+
+// Pass 2: one SIMD group per query head normalizes its scores in place.
+kernel void qwen_gqa_decode_softmax(
+    device float*                scores       [[buffer(0)]],
+    constant uint&               seq_len      [[buffer(1)]],
+    constant uint&               max_seq_len  [[buffer(2)]],
+    uint                         head_idx     [[threadgroup_position_in_grid]],
+    uint                         lane         [[thread_index_in_threadgroup]]
 ) {
     if (head_idx >= 40) return;
+    device float* row = scores + (ulong)head_idx * max_seq_len;
 
-    uint kv_head_idx = head_idx / 5;
-    constexpr float q_scale = 0.088388347648f; // 1.0f / sqrt(128.0f)
+    float maximum = -INFINITY;
+    for (uint t = lane; t < seq_len; t += 32) maximum = max(maximum, row[t]);
+    maximum = simd_max(maximum);
 
-    uint head_stride = 128;
-    uint seq_stride = 8 * head_stride;
-    uint layer_stride = max_seq_len * seq_stride;
-    uint v_base_offset = 64 * layer_stride;
-
-    float q_values[4];
-    float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint i = 0; i < 4; ++i) {
-        q_values[i] = float(q_heads[head_idx * 128 + tid + i * 32]);
+    float sum = 0.0f;
+    for (uint t = lane; t < seq_len; t += 32) {
+        float e = exp(row[t] - maximum);
+        row[t] = e;
+        sum += e;
     }
+    float inv = 1.0f / simd_sum(sum);
+    for (uint t = lane; t < seq_len; t += 32) row[t] *= inv;
+}
 
-    float m_prev = -1e9f;
-    float d_prev = 0.0f;
+// Pass 3: one SIMD group per (query head, four value dimensions) splits the
+// cached tokens across its lanes.
+kernel void qwen_gqa_decode_values(
+    device half*                 attn_out     [[buffer(0)]], // [40, 128]
+    device const float*          scores       [[buffer(1)]],
+    device const half*           kv_pool      [[buffer(2)]],
+    constant uint&               layer_idx    [[buffer(3)]],
+    constant uint&               seq_len      [[buffer(4)]],
+    constant uint&               max_seq_len  [[buffer(5)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    uint                         lane         [[thread_index_in_threadgroup]]
+) {
+    uint chunk = tg_pos.x;
+    uint head_idx = tg_pos.y;
+    if (chunk >= 32 || head_idx >= 40) return;
 
-    for (uint t = 0; t < seq_len; ++t) {
-        uint k_offset = layer_idx * layer_stride + t * seq_stride + kv_head_idx * head_stride;
-        float lane_dot = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-            lane_dot += q_values[i] * float(kv_pool[k_offset + tid + i * 32]);
-        }
-        float score = simd_sum(lane_dot) * q_scale;
-        float m_new = max(m_prev, score);
-        float alpha = exp(m_prev - m_new);
-        float beta = exp(score - m_new);
-        d_prev = d_prev * alpha + beta;
-        m_prev = m_new;
+    ulong layer_stride = (ulong)max_seq_len * 1024;
+    device const half* value = kv_pool + 64 * layer_stride + (ulong)layer_idx * layer_stride +
+                               (head_idx / 5) * 128 + chunk * 4;
+    device const float* row = scores + (ulong)head_idx * max_seq_len;
 
-        uint v_offset = v_base_offset + layer_idx * layer_stride +
-                        t * seq_stride + kv_head_idx * head_stride;
-        for (uint i = 0; i < 4; ++i) {
-            float v_val = float(kv_pool[v_offset + tid + i * 32]);
-            accum[i] = accum[i] * alpha + beta * v_val;
-        }
+    float4 accum = float4(0.0f);
+    for (uint t = lane; t < seq_len; t += 32) {
+        accum += row[t] * float4(*(device const half4*)(value + (ulong)t * 1024));
     }
-
-    float inv_denom = 1.0f / (d_prev + 1e-6f);
-    for (uint i = 0; i < 4; ++i) {
-        attn_out[head_idx * 128 + tid + i * 32] = half(accum[i] * inv_denom);
+    accum = float4(simd_sum(accum.x), simd_sum(accum.y), simd_sum(accum.z), simd_sum(accum.w));
+    if (lane == 0) {
+        *(device half4*)(attn_out + head_idx * 128 + chunk * 4) = half4(accum);
     }
 }
 

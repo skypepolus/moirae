@@ -28,32 +28,35 @@ kernel void qwen_gemv_q8_0(
     uint blocks_per_row = K / 32;
     device const block_q8_0* row_blocks = W + row * blocks_per_row;
 
+    // Each lane owns four consecutive weights of one block, so a SIMD group
+    // covers four blocks per step with one 4-byte weight load, one 4-wide
+    // activation load and one scale load per lane.
+    uint block_in_step = lane / 8;
+    uint element = (lane % 8) * 4;
+
     float lane_accum = 0.0f;
     uint b = 0;
 
-    // 4-way unrolled loop: issues multiple burst memory requests per thread
-    for (; b + 3 < blocks_per_row; b += 4) {
-        device const block_q8_0& b0 = row_blocks[b + 0];
-        device const block_q8_0& b1 = row_blocks[b + 1];
-        device const block_q8_0& b2 = row_blocks[b + 2];
-        device const block_q8_0& b3 = row_blocks[b + 3];
-
-        float4 d = float4(float(b0.d), float(b1.d), float(b2.d), float(b3.d));
-        float4 w = float4(float(b0.qs[lane]), float(b1.qs[lane]), float(b2.qs[lane]), float(b3.qs[lane]));
-        float4 xv = float4(
-            float(x[(b + 0) * 32 + lane]),
-            float(x[(b + 1) * 32 + lane]),
-            float(x[(b + 2) * 32 + lane]),
-            float(x[(b + 3) * 32 + lane])
-        );
-
-        lane_accum += dot(w * d, xv);
+    // Two steps (eight blocks) per iteration keep several loads in flight.
+    for (; b + 7 < blocks_per_row; b += 8) {
+        uint block0 = b + block_in_step;
+        uint block1 = block0 + 4;
+        device const block_q8_0& b0 = row_blocks[block0];
+        device const block_q8_0& b1 = row_blocks[block1];
+        float4 w0 = float4(*(device const packed_char4*)(b0.qs + element));
+        float4 w1 = float4(*(device const packed_char4*)(b1.qs + element));
+        float4 x0 = float4(*(device const packed_half4*)(x + block0 * 32 + element));
+        float4 x1 = float4(*(device const packed_half4*)(x + block1 * 32 + element));
+        lane_accum += float(b0.d) * dot(w0, x0) + float(b1.d) * dot(w1, x1);
     }
 
-    // Scalar cleanup loop
-    for (; b < blocks_per_row; ++b) {
-        device const block_q8_0& blk = row_blocks[b];
-        lane_accum += (float(blk.qs[lane]) * float(blk.d)) * float(x[b * 32 + lane]);
+    for (; b < blocks_per_row; b += 4) {
+        uint block = b + block_in_step;
+        if (block >= blocks_per_row) continue;
+        device const block_q8_0& blk = row_blocks[block];
+        float4 w = float4(*(device const packed_char4*)(blk.qs + element));
+        float4 xv = float4(*(device const packed_half4*)(x + block * 32 + element));
+        lane_accum += float(blk.d) * dot(w, xv);
     }
 
     // Single reduction across the SIMDgroup at the end of the entire row
