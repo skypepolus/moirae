@@ -10,6 +10,17 @@
 #include "qwen_precision.h"
 #include "qwen_session.h"
 #include "qwen_model_config.h"
+/* Sampling defaults recommended for DeepSeek-R1. Override with -D; temperature 0 is greedy. */
+#ifndef MOIRAE_TEMPERATURE
+#define MOIRAE_TEMPERATURE 0.6
+#endif
+#ifndef MOIRAE_TOP_P
+#define MOIRAE_TOP_P 0.95
+#endif
+#ifndef MOIRAE_TOP_K
+#define MOIRAE_TOP_K 0
+#endif
+#include "moirae_sampler.h"
 #include <sys/time.h>
 #include <stdalign.h>
 
@@ -232,13 +243,18 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
     }
 }
 
+static MoiraeSampler sampler;
+
 static uint32_t sample_next_token(QwenForwardState* s, void* logits, void* out_token_id) {
     metal_dispatch_gemv_offset(logits, s->norm_out, 0, s->mtl_weights_buffer,
                                s->model_weights->lm_head.offset, 5120, 152064, 
                                0, 0, s->model_weights->lm_head.ggml_type);
     metal_dispatch_argmax(out_token_id, logits, 152064);
     metal_commit_and_wait();
-    return *(uint32_t*)metal_buffer_contents(out_token_id);
+    uint32_t* token = (uint32_t*)metal_buffer_contents(out_token_id);
+    /* The next embedding reads this buffer, so a sampled token replaces the argmax. */
+    if (MOIRAE_SAMPLING) *token = moirae_sampler_pick(&sampler, metal_buffer_contents(logits), 152064);
+    return *token;
 }
 
 static char kv_path[QWEN_SESSION_KV_PATH_SIZE];
@@ -305,6 +321,7 @@ int main(int argc, char** argv) {
                 argv[0]);
         return 1;
     }
+    if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, "[Backend]");
     char backend_path[4096], output_path[4096];
     if (qwen_session_backend_socket_path(active_session_id, backend_path, sizeof(backend_path)) != 0 ||
         qwen_session_output_socket_path(active_session_id, output_path, sizeof(output_path)) != 0) {

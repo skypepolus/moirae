@@ -11,6 +11,17 @@
 #include "deepseek_v2_config.h"
 #include "deepseek_v2_metal.h"
 #include "deepseek_v2_weights.h"
+/* Sampling defaults recommended for DeepSeek-V2. Override with -D; temperature 0 is greedy. */
+#ifndef MOIRAE_TEMPERATURE
+#define MOIRAE_TEMPERATURE 0.3
+#endif
+#ifndef MOIRAE_TOP_P
+#define MOIRAE_TOP_P 1.0
+#endif
+#ifndef MOIRAE_TOP_K
+#define MOIRAE_TOP_K 0
+#endif
+#include "moirae_sampler.h"
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
 
@@ -280,6 +291,8 @@ static int allocate_batch(Batch *b) {
     return 0;
 }
 
+static MoiraeSampler sampler;
+
 static uint32_t next_token(State *s) {
     deepseek_v2_rmsnorm(s->norm, s->hidden, s->weights, s->model->output_norm.offset, 2048);
     dump_tensor(s, "final_norm", DEEPSEEK_V2_LAYERS, s->norm, 2048, sizeof(uint16_t));
@@ -287,6 +300,7 @@ static uint32_t next_token(State *s) {
     dump_tensor(s, "logits", DEEPSEEK_V2_LAYERS, s->logits, DEEPSEEK_V2_VOCAB, sizeof(uint16_t));
     deepseek_v2_argmax(s->token, s->logits, DEEPSEEK_V2_VOCAB);
     deepseek_v2_metal_wait();
+    if (MOIRAE_SAMPLING) return moirae_sampler_pick(&sampler, deepseek_v2_metal_contents(s->logits), DEEPSEEK_V2_VOCAB);
     return *(uint32_t *)deepseek_v2_metal_contents(s->token);
 }
 
@@ -307,6 +321,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--shutdown-on-eos] [--shutdown-on-complete]\n", argv[0]);
         return 2;
     }
+    if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, "[DeepSeek-V2]");
     QwenSession session;
     if (qwen_session_open(id, 0, &session) != 0) {
         fprintf(stderr, "[DeepSeek-V2] Session %016llX is not initialized; create it with deepseek_v2_session_create.\n",

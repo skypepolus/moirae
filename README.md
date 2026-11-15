@@ -367,20 +367,25 @@ make test_deepseek_oracle
 ```
 
 The same script and `make test_qwen_oracle` cover Qwen 2.5 (`--engine qwen`,
-oracles under `~/.moirae/bin/qwen2.5/32b/oracles`). That test runs the FP16
-backend on weights converted from the original Safetensors checkpoint:
+oracles under `~/.moirae/bin/qwen2.5/32b/oracles`). The Qwen FP16 weights
+should be converted from the original Safetensors checkpoint, not from GGUF:
 
 ```bash
 python3 tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
     --input-dir ~/.moirae/models/qwen2.5-32b-instruct \
-    --output ~/.moirae/bin/qwen2.5/32b/fp16-safetensors/qwen_weights_aot.bin
+    --output ~/.moirae/bin/qwen2.5/32b/fp16/qwen_weights_aot.bin
 ```
 
-The published Qwen 2.5 FP16 GGUF is not a plain conversion of that checkpoint:
-normalization gains and the projections after them are rescaled per channel,
-and other matrices differ too. With GGUF-derived weights the backend matched
-the reference on two of five prompts and diverged on the other three where
-the reference's top two candidates were within 0.4 logits. The capture stops if the model's chat
+The published Qwen 2.5 FP16 GGUF is not a plain conversion of that checkpoint.
+Normalization gains and the projections after them are rescaled per channel,
+and the result is not just a rescaling: run in double precision on the same
+input, layers 0 and 1 produce updates that differ by 2-4% between the two
+weight sets, against about 0.1% for rounding-sized noise. With GGUF-derived
+FP16 weights the backend matched the reference on two of five oracle prompts
+and diverged on the other three where the reference's top candidates were
+within 0.4 logits; pass such a file with `--weights` to reproduce that. The
+Q8_0 and Q4_K_M weights still come from the published GGUF files.
+The capture stops if the model's chat
 template renders differently from the Moirae frontend. Oracles are FP16:
 `tests/test_deepseek_v2_greedy_oracle.py --precision q8_0` runs a quantized
 backend against them, but quantized output is expected to diverge.
@@ -392,6 +397,41 @@ sessions; Qwen session tools intentionally reject the DeepSeek model ID.
 All Qwen and DeepSeek backends accept `--shutdown-on-eos` to exit after EOS,
 or `--shutdown-on-complete` to exit after any completed generation. The latter
 is useful for capped benchmark runs.
+
+### Sampling
+
+Sampling is chosen when a backend is built, not when it is started. Each
+engine source defines its model's recommended settings with `#ifndef`, so a
+plain `make` uses them:
+
+| Model | `MOIRAE_TEMPERATURE` | `MOIRAE_TOP_P` | `MOIRAE_TOP_K` |
+| --- | --- | --- | --- |
+| Qwen 2.5 32B | 0.7 | 0.8 | 20 |
+| DeepSeek-R1-Distill-Qwen-32B | 0.6 | 0.95 | off |
+| DeepSeek-V2-Lite-Chat | 0.3 | off | off |
+| Kanana-2 30B | 0.6 | 0.95 | 20 |
+
+Override any of them through `make`; the rest keep their defaults:
+
+```sh
+make kanana_all SAMPLING="-DMOIRAE_TEMPERATURE=0.8 -DMOIRAE_SEED=7"
+make kanana_all SAMPLING=-DMOIRAE_TEMPERATURE=0     # greedy
+```
+
+Temperature is applied first, then top-k (0 is off), then top-p (1 is off; the
+smallest set of most likely tokens whose probability reaches `p`). Temperature
+0 is greedy decoding and ignores the other settings. `MOIRAE_SEED` has no
+default: without it a new seed is chosen and printed at each start; with it,
+the same prompt reproduces the same tokens. Changing `SAMPLING` rebuilds the
+backends. Sampling runs on the CPU over the logits and costs under 1% of decode
+speed.
+
+The oracle test targets rebuild the backends greedy, so run `make` again
+afterwards to get the sampling build back. Benchmarks in
+[PERFORMANCE.md](PERFORMANCE.md) were measured with greedy decoding. Qwen also
+recommends a 1.05 repetition penalty, which Moirae does not implement.
+
+Kanana's model card advises against greedy decoding because it can loop.
 
 ## DeepSeek-V2-Lite-Chat (FP16, 131K)
 
@@ -494,10 +534,9 @@ make test_kanana_oracle
 ```
 
 The capture uses the reference's plain ("eager") attention, because its default
-attention path fails on this model with Transformers 4.57.6. Decoding is
-greedy only. The model card advises against greedy decoding because it can
-loop, so expect weaker output than with the recommended sampling settings
-until sampling is added.
+attention path fails on this model with Transformers 4.57.6. The model card
+advises against greedy decoding; see [Sampling](#sampling) for its recommended
+settings.
 
 ## Measured Performance
 

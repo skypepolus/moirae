@@ -5,6 +5,14 @@ CC = xcrun --sdk macosx clang
 CFLAGS = -Wall -O3 -I./include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal
 
+# Sampling is fixed at compile time. Empty uses each model's defaults (see the
+# top of its engine source); override any of them, or build greedy backends:
+#   make kanana_all SAMPLING="-DMOIRAE_TEMPERATURE=0.8 -DMOIRAE_SEED=7"
+#   make kanana_all SAMPLING=-DMOIRAE_TEMPERATURE=0
+SAMPLING ?=
+CFLAGS += $(SAMPLING)
+SAMPLING_STAMP = build/sampling.flags
+
 BUILD_DIR = build/qwen2.5
 MODEL_BUILD_DIR = $(BUILD_DIR)/32b
 FP16_DIR = $(MODEL_BUILD_DIR)/fp16
@@ -34,6 +42,7 @@ QWEN_BACKEND_SOURCES = \
 	$(SRC_SHARED)/shm_utils.c \
 	$(SRC_SHARED)/uds_server.c \
 	$(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/moirae_sampler.c \
 	$(SRC_SHARED)/qwen_session.c
 DEEPSEEK_BACKEND_SOURCES = \
 	$(SRC_DEEPSEEK)/backend/deepseek_engine.c \
@@ -42,6 +51,7 @@ DEEPSEEK_BACKEND_SOURCES = \
 	$(SRC_SHARED)/shm_utils.c \
 	$(SRC_SHARED)/uds_server.c \
 	$(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/moirae_sampler.c \
 	$(SRC_SHARED)/qwen_session.c
 QWEN_COMMON_KERNEL_SOURCES = \
 	$(QWEN_KERNEL_DIR)/common/qwen_attention.metal \
@@ -66,7 +76,7 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 	deepseek_shutdown deepseek_input_frontend deepseek_output_frontend \
 	deepseek_v2_all deepseek_v2_contract deepseek_v2_kernels deepseek_v2_input_frontend deepseek_v2_output_frontend deepseek_v2_session_create deepseek_v2_session_status deepseek_v2_shutdown \
 	deepseek_v2_backend \
-	test_deepseek_v2_contract test_deepseek_v2_oracle test_bpe_tokenizer test_qwen_oracle test_deepseek_oracle \
+	test_deepseek_v2_contract test_deepseek_v2_oracle test_bpe_tokenizer test_qwen_oracle test_deepseek_oracle test_sampler \
 	kanana_all kanana_contract kanana_kernels kanana_backend kanana_input_frontend kanana_output_frontend \
 	kanana_session_create kanana_session_status kanana_shutdown test_kanana_contract test_kanana_oracle \
 	test_deepseek_session \
@@ -151,7 +161,7 @@ deepseek_v2_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/deepseek
 		$(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_output_frontend
 
 $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
-		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
 		include/deepseek_v2_config.h include/deepseek_v2_weights.h include/deepseek_v2_metal.h \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
@@ -159,7 +169,7 @@ $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backe
 		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels_metal4.metallib | $(DEEPSEEK_V2_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) \
 		engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
-		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(LDFLAGS) -o $@
@@ -227,7 +237,7 @@ kanana_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/kanana-2-30b-
 		$(SRC_SHARED)/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_output_frontend
 
 $(KANANA_FP16_DIR)/kanana_backend: engines/kanana-2-30b-a3b/backend/kanana_engine.c \
-		engines/kanana-2-30b-a3b/backend/kanana_weights.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
 		include/kanana_config.h include/kanana_weights.h include/kanana_metal.h \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
@@ -235,7 +245,7 @@ $(KANANA_FP16_DIR)/kanana_backend: engines/kanana-2-30b-a3b/backend/kanana_engin
 		$(KANANA_FP16_DIR)/kanana_kernels_metal4.metallib | $(KANANA_FP16_DIR)
 	$(CC) $(CFLAGS) $(KANANA_CFLAGS) \
 		engines/kanana-2-30b-a3b/backend/kanana_engine.c \
-		engines/kanana-2-30b-a3b/backend/kanana_weights.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(LDFLAGS) -o $@
@@ -520,14 +530,43 @@ test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c include/
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
-# The Qwen test uses weights converted from the original Safetensors checkpoint:
-# the published GGUF files hold differently scaled weights and diverge at close calls.
+# The Qwen FP16 weights must be converted from the original Safetensors checkpoint:
+# the published FP16 GGUF holds slightly different weights and diverges at close calls.
 test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwen_session_create
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine qwen \
-		--weights $(HOME)/.moirae/bin/qwen2.5/32b/fp16-safetensors/qwen_weights_aot.bin
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine qwen
 
 test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
 	python3 tests/test_deepseek_v2_greedy_oracle.py --engine deepseek-r1
+
+SAMPLER_TEST_CFLAGS = $(filter-out -DMOIRAE_%,$(CFLAGS))
+test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae_sampler.h
+	mkdir -p build
+	$(CC) $(SAMPLER_TEST_CFLAGS) tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c -o build/test_sampler
+	build/test_sampler
+	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=-1 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
+	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
+
+# The oracles are greedy, so these targets rebuild the backends without sampling.
+test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+
+# Rebuild the backends when the sampling flags change.
+$(SAMPLING_STAMP): FORCE
+	@mkdir -p build
+	@echo '$(SAMPLING)' | cmp -s - $@ || echo '$(SAMPLING)' > $@
+FORCE:
+$(DEEPSEEK_FP16_DIR)/deepseek_backend \
+	$(DEEPSEEK_FP16_DIR)/deepseek_backend_validate \
+	$(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend \
+	$(DEEPSEEK_Q8_0_DIR)/deepseek_backend \
+	$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend \
+	$(FP16_DIR)/qwen_backend \
+	$(KANANA_FP16_DIR)/kanana_backend \
+	$(Q4_CPU_PIPELINE_DIR)/qwen_backend \
+	$(Q4_K64_DIR)/qwen_backend \
+	$(Q4_K64_DIR)/qwen_backend_validate \
+	$(Q4_K_M_DIR)/qwen_backend \
+	$(Q4_K_M_DIR)/qwen_backend_validate \
+	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP)
 
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
@@ -621,7 +660,7 @@ qwen_kernels: qwen_kernels_fp16
 clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
 	rm -rf $(KANANA_BUILD_DIR)
-	rm -f build/bpe_tokenize_cli
+	rm -f build/bpe_tokenize_cli build/test_sampler $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
 		$(BUILD_DIR)/qwen_shutdown $(BUILD_DIR)/test_qwen_kv_cache $(BUILD_DIR)/qwen_session_status

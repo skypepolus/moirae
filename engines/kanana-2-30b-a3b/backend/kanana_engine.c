@@ -11,6 +11,17 @@
 #include "kanana_config.h"
 #include "kanana_metal.h"
 #include "kanana_weights.h"
+/* Sampling defaults recommended for Kanana-2. Override with -D; temperature 0 is greedy. */
+#ifndef MOIRAE_TEMPERATURE
+#define MOIRAE_TEMPERATURE 0.6
+#endif
+#ifndef MOIRAE_TOP_P
+#define MOIRAE_TOP_P 0.95
+#endif
+#ifndef MOIRAE_TOP_K
+#define MOIRAE_TOP_K 20
+#endif
+#include "moirae_sampler.h"
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
 
@@ -283,6 +294,8 @@ static int allocate_batch(Batch *b) {
     return 0;
 }
 
+static MoiraeSampler sampler;
+
 static uint32_t next_token(State *s) {
     kanana_rmsnorm(s->norm, s->hidden, s->weights, s->model->output_norm.offset, 2048);
     dump_tensor(s, "final_norm", KANANA_LAYERS, s->norm, 2048, sizeof(uint16_t));
@@ -290,6 +303,7 @@ static uint32_t next_token(State *s) {
     dump_tensor(s, "logits", KANANA_LAYERS, s->logits, KANANA_VOCAB, sizeof(uint16_t));
     kanana_argmax(s->token, s->logits, KANANA_VOCAB);
     kanana_metal_wait();
+    if (MOIRAE_SAMPLING) return moirae_sampler_pick(&sampler, kanana_metal_contents(s->logits), KANANA_VOCAB);
     return *(uint32_t *)kanana_metal_contents(s->token);
 }
 
@@ -310,6 +324,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--shutdown-on-eos] [--shutdown-on-complete]\n", argv[0]);
         return 2;
     }
+    if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, "[Kanana-2]");
     QwenSession session;
     if (qwen_session_open(id, 0, &session) != 0) {
         fprintf(stderr, "[Kanana-2] Session %016llX is not initialized; create it with kanana_session_create.\n",
