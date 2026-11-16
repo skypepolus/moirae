@@ -4,6 +4,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #endif
 using namespace metal;
+#include "moirae_kquant.metal"
 
 constant uint HIDDEN = 2048, HEADS = 16, NOPE = 128, ROPE = 64, VALUE = 128;
 constant uint LATENT = 512, CACHE_VALUES = 576, EXPERTS = 64, TOPK = 6;
@@ -87,6 +88,72 @@ kernel void deepseek_v2_moe_down_q8(device half *out [[buffer(0)]], device const
         uint route = k / 1408u, neuron = k % 1408u, expert = ids[route];
         ulong down = offsets[((ulong)layer * EXPERTS + expert) * 3 + 2];
         sum += float(route_weights[route]) * q8_value(weights + down, (ulong)row * 1408u + neuron) * float(intermediate[k]);
+    }
+    sum = simd_sum(sum); threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) out[row] = half(partial[0]);
+}
+
+/* ---- Q4_K / Q6_K weights (see moirae_kquant.metal) --------------------------- */
+kernel void deepseek_v2_embed_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                        device const uint *token [[buffer(2)]], constant uint &type [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i < HIDDEN) out[i] = half(kq_value(weights, type, (ulong)token[0] * HIDDEN + i));
+}
+
+/* One threadgroup per row; lanes split the row's groups of 32 weights. */
+kernel void deepseek_v2_gemv_k(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                       device const uchar *weights [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                       constant uint &cols [[buffer(4)]], constant uint &type [[buffer(5)]],
+                       uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                       uint width [[threads_per_threadgroup]]) {
+    if (row >= rows) return;
+    float sum = 0.0f;
+    for (uint group = lane; group < cols / 32; group += width)
+        sum += kq_dot32(weights, type, (ulong)row * cols + group * 32, in + group * 32);
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
+kernel void deepseek_v2_moe_gate_up_k(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                              device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                              device const ulong *offsets [[buffer(4)]], constant uint &layer [[buffer(5)]],
+                              constant uint &type [[buffer(6)]], uint index [[thread_position_in_grid]]) {
+    if (index >= TOPK * 1408u) return;
+    uint route = index / 1408u, neuron = index % 1408u, expert = ids[route];
+    ulong base = ((ulong)layer * EXPERTS + expert) * 3;
+    float g = 0.0f, u = 0.0f;
+    for (uint group = 0; group < HIDDEN / 32; ++group) {
+        ulong at = (ulong)neuron * HIDDEN + group * 32;
+        g += kq_dot32(weights + offsets[base], type, at, in + group * 32);
+        u += kq_dot32(weights + offsets[base + 1], type, at, in + group * 32);
+    }
+    out[index] = half((g / (1.0f + exp(-g))) * u);
+}
+
+/* One threadgroup per output row; lanes split the (route, group of 32) pairs. */
+kernel void deepseek_v2_moe_down_k(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
+                           device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                           device const half *route_weights [[buffer(4)]], device const ulong *offsets [[buffer(5)]],
+                           constant uint &layer [[buffer(6)]], constant uint &type [[buffer(7)]],
+                           uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                           uint width [[threads_per_threadgroup]]) {
+    if (row >= HIDDEN) return;
+    const uint groups = 1408u / 32;
+    float sum = 0.0f;
+    for (uint k = lane; k < TOPK * groups; k += width) {
+        uint route = k / groups, group = k % groups, expert = ids[route];
+        ulong down = offsets[((ulong)layer * EXPERTS + expert) * 3 + 2];
+        sum += float(route_weights[route]) *
+               kq_dot32(weights + down, type, (ulong)row * 1408u + group * 32, intermediate + route * 1408u + group * 32);
     }
     sum = simd_sum(sum); threadgroup float partial[8];
     if ((lane & 31) == 0) partial[lane >> 5] = sum;
@@ -339,6 +406,25 @@ kernel void deepseek_v2_dequantize(device half *out [[buffer(0)]], device const 
     device const char *q = q8_values(weights, block);
     device half *o = out + (ulong)block * 32;
     for (uint i = 0; i < 32; ++i) o[i] = half(scale * float(q[i]));
+}
+
+/* For the two K-quant kernels below, p.count carries the GGML type. */
+kernel void deepseek_v2_embed_batched_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                                device const uint *tokens [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= HIDDEN || gid.y >= p.tokens) return;
+    out[(ulong)gid.y * HIDDEN + gid.x] = half(kq_value(weights, p.count, (ulong)tokens[gid.y] * HIDDEN + gid.x));
+}
+
+/* Writes rows x cols FP16 values for the batched matrix product to read; one thread per 32 weights. */
+kernel void deepseek_v2_dequantize_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                             constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint group = gid.x;
+    if (group >= p.rows * (p.cols / 32)) return;
+    float w[32];
+    kq_decode32(weights, p.count, (ulong)group * 32, w);
+    device half *o = out + (ulong)group * 32;
+    for (uint i = 0; i < 32; ++i) o[i] = half(w[i]);
 }
 
 kernel void deepseek_v2_embed_batched(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],

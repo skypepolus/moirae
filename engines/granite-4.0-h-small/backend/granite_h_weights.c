@@ -6,18 +6,21 @@
 #include "granite_h_weights.h"
 #include "shm_ipc_protocol.h"
 
-/* GGML types, plus MATRIX for tensors that may be FP16 or Q8_0. */
-enum { F32 = 0, F16 = 1, Q8_0 = 8, MATRIX = 1000 };
+/* GGML types, plus MATRIX for tensors that may be FP16 or quantized. */
+enum { F32 = 0, F16 = 1, Q8_0 = 8, Q4_K = 12, Q6_K = 14, MATRIX = 1000 };
 
 static void copy_ref(GhTensor *dst, const AOTTensorEntry *entry, size_t size, uint32_t type, uint64_t elements) {
     uint32_t stored = entry->ggml_type;
-    if (type == MATRIX ? stored != F16 && stored != Q8_0 : stored != type) return;
-    uint64_t bytes = stored == Q8_0 ? elements / 32 * 34 : elements * (stored == F16 ? sizeof(uint16_t) : sizeof(float));
+    int k_quant = stored == Q4_K || stored == Q6_K;
+    if (type == MATRIX ? stored != F16 && stored != Q8_0 && !k_quant : stored != type) return;
+    uint64_t bytes = stored == Q8_0 ? elements / 32 * 34 : stored == Q4_K ? elements / 256 * 144 :
+                     stored == Q6_K ? elements / 256 * 210 : elements * (stored == F16 ? sizeof(uint16_t) : sizeof(float));
     if (entry->offset % PAGE_SIZE_BYTES || entry->offset > size || entry->size_bytes > size - entry->offset ||
         entry->size_bytes != bytes) return;
     dst->offset = entry->offset;
     dst->bytes = entry->size_bytes;
     dst->q8 = stored == Q8_0;
+    dst->kq = k_quant ? stored : 0;
 }
 
 int gh_map_weights(void *map, size_t size, GhWeights *w) {

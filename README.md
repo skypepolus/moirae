@@ -788,6 +788,44 @@ from them. `--precision q8_0-as-fp16` in the same converters writes the
 quantized values back as FP16, so the FP16 backend can serve as a reference
 for the Q8_0 kernels.
 
+## Q4_K_M weights
+
+The same five engines also run a Q4_K_M-style mix of GGML Q4_K and Q6_K
+blocks. `tools/moirae_quantize.c` makes it from a model's FP16 AOT file, so it
+needs neither llama.cpp nor a GGUF file:
+
+```bash
+make moirae_quantize kanana_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/kanana-2-30b-a3b/fp16/kanana_weights_aot.bin \
+  --output ~/.moirae/bin/kanana-2-30b-a3b/q4_k_m/kanana_weights_aot.bin
+./build/kanana-2-30b-a3b/q4_k_m/kanana_backend --session-id "$SESSION_ID" &
+```
+
+The output goes in the model's `q4_k_m` directory with the same file name as
+the FP16 file, and each engine has a `q4_k_m` backend next to `fp16` and
+`q8_0` (for Granite 4.2, `build/granite-4.2/<size>/q4_k_m/granite_backend`).
+
+The quantizer follows llama.cpp's reference block formats and scale searches,
+and its choice of which tensors get more bits:
+
+- Q6_K for the output projection (the embedding where the two are tied) and,
+  in the layers llama.cpp's `use_more_bits` rule selects, for attention value
+  projections and the MLP, expert and Mamba output projections;
+- FP16 for norm gains, expert routers, the MLA KV-B matrix and any tensor
+  whose size is not a multiple of 256 values;
+- Q4_K for everything else.
+
+It is a separate implementation, so its files are not bit-identical to
+llama.cpp's and its output quality has not been compared with them. The Qwen
+2.5 and DeepSeek-R1 Q4_K_M builds still come from GGUF files.
+
+Granite 4.2 uses the DeepSeek-R1 Q4_K_M kernels. The other three decode with
+`shared/kernels/moirae_kquant.metal`, 32 weights at a time, and batched
+prefill writes each quantized matrix out as FP16 first, as for Q8_0.
+`--as-fp16` makes the quantizer write the quantized values back as FP16, so
+the FP16 backend can serve as a reference for the K-quant kernels.
+
 ## Measured Performance
 
 On an M5 Max, a 418-token FP16 prefill measured a median of **306.36 tok/s**

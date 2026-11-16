@@ -257,6 +257,40 @@ expert, which changes that token's expert output by 4-8% and accounts for the
 two runs choosing different tokens later. The same sensitivity explains why
 these two models diverge from the FP16 oracle more readily than the dense ones.
 
+### Q4_K_M quantized with moirae_quantize
+
+Measured as for Q8_0 above (about 1.44K prompt tokens, warm, greedy).
+
+| Engine | Weights FP16 / Q8_0 / Q4_K_M (GB) | Prefill (tok/s) | Decode FP16 / Q8_0 / Q4_K_M (tok/s) |
+| --- | --- | --- | --- |
+| Granite 4.2 8B | 17.6 / 9.3 / 5.3 | ~830 | ~26 / ~49.6 / ~59 |
+| Granite 4.2 30B | 58.6 / 31.1 / 17.7 | ~290 | ~7.8 / ~16.3 / ~20.2 |
+| Granite 4.0 H Small | 64.4 / 34.2 / 19.6 | ~895 | 20.3 / 26.8 / 32.5 |
+| Kanana-2 30B | 61.3 / 32.8 / 18.9 | ~760 | 20.0 / 21.6 / 22.5 |
+| DeepSeek-V2-Lite | 31.4 / 16.7 / 9.6 | ~1,650 | 32.8 / 36.1 / 40.0 |
+
+Granite 4.2 prefill is slower than in FP16 and Q8_0 (about 1,100 and 380
+tok/s), as the K-quant matrices are decoded before each matrix product. The
+quantizer converts the 8B model in about 20 seconds.
+
+A 4-bit model is a different model, so its greedy output leaves the FP16
+oracle within a few to a few dozen tokens on most prompts; that is expected
+and is not what was tested. The kernels were tested against the FP16 backend
+running the same quantized values written back as FP16 (`--as-fp16`):
+
+- Kanana-2 and DeepSeek-V2-Lite: on all 12 oracle prompts the Q4_K_M backend
+  and that reference stopped matching the oracle at the same step with the
+  same token. Per stage, the dense first layer agreed to within 0.16% and the
+  first expert layer to within 0.18%, with every token routed to the same
+  experts.
+- Granite 4.0 H Small: identical outcomes on all four prompts for both prefill
+  paths.
+- Granite 4.2 8B: identical outcomes on four of five prompts; on the fifth the
+  two left the oracle at different steps (10 and 13).
+
+An independent decoder (the `gguf` Python package) reads the quantizer's
+blocks back with a relative error of about 7% for Q4_K and 1.9% for Q6_K.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

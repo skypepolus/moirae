@@ -85,7 +85,8 @@ static void dump_tensor(State *s, const char *stage, uint32_t layer,
 }
 
 static void gemv(State *s, void *out, void *in, const KananaTensor *weight, uint32_t rows, uint32_t cols) {
-    (weight->q8 ? kanana_gemv_q8 : kanana_gemv)(out, in, s->weights, weight->offset, rows, cols);
+    if (weight->kq) kanana_gemv_k(out, in, s->weights, weight->offset, rows, cols, weight->kq);
+    else (weight->q8 ? kanana_gemv_q8 : kanana_gemv)(out, in, s->weights, weight->offset, rows, cols);
 }
 
 static void forward(State *s, uint64_t position) {
@@ -135,7 +136,12 @@ static void forward(State *s, uint64_t position) {
         dump_tensor(s, "router_logits", layer, s->router, KANANA_ROUTED_EXPERTS, sizeof(uint16_t));
         dump_tensor(s, "router_topk", layer, s->expert_ids, 6, sizeof(uint16_t));
         dump_tensor(s, "router_probs", layer, s->expert_weights, 6, sizeof(uint16_t));
-        (w->expert_gate[layer][0].q8 ? kanana_moe_q8 : kanana_moe)(s->down, s->expert_intermediate, s->norm, s->weights,
+        if (w->expert_gate[layer][0].kq)
+            kanana_moe_k(s->down, s->expert_intermediate, s->norm, s->weights,
+                        s->expert_ids, s->expert_weights, s->expert_offsets, layer,
+                      w->expert_gate[layer][0].kq, w->expert_down[layer][0].kq);
+        else
+            (w->expert_gate[layer][0].q8 ? kanana_moe_q8 : kanana_moe)(s->down, s->expert_intermediate, s->norm, s->weights,
                         s->expert_ids, s->expert_weights, s->expert_offsets, layer);
         /* The two shared experts are stored as a single 1536-wide SwiGLU MLP. */
         gemv(s, s->gate, s->norm, &w->shared_gate[layer], KANANA_SHARED_INTERMEDIATE, 2048);
@@ -159,12 +165,16 @@ static void gemm(KananaBatchKernel kernel, void *c, uint64_t c_offset, void *a, 
 }
 #define GEMM(c, a, w, w_offset, m, n, k) gemm(KANANA_GEMM_F16, c, 0, a, 0, w, w_offset, m, n, k, 1.0f)
 
-/* A product with a model matrix. A Q8_0 matrix is first written out as FP16;
+/* A product with a model matrix. A quantized matrix is first written out as FP16;
  * dispatches run in order, so one staging buffer serves every product. */
 static void weight_gemm(void *weights, void *stage, void *c, uint64_t c_offset, void *a, uint64_t a_offset,
                         const KananaTensor *weight, uint32_t m, uint32_t n, uint32_t k) {
     uint64_t offset = weight->offset;
-    if (weight->q8) {
+    if (weight->kq) {
+        KananaBatch p = {.rows = n, .cols = k, .count = weight->kq};
+        kanana_batched(KANANA_DEQUANTIZE_K, BIND({stage, 0}, {weights, weight->offset}), &p, n * (k / 32), 1);
+        weights = stage; offset = 0;
+    } else if (weight->q8) {
         KananaBatch p = {.rows = n, .cols = k};
         kanana_batched(KANANA_DEQUANTIZE, BIND({stage, 0}, {weights, weight->offset}), &p, n * (k / 32), 1);
         weights = stage; offset = 0;
@@ -197,8 +207,13 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
     }
     memcpy(kanana_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
     KananaBatch p = {.position = position, .tokens = m, .count = count};
-    kanana_batched(w->token_embedding.q8 ? KANANA_EMBED_BATCHED_Q8 : KANANA_EMBED_BATCHED,
-                        BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &p, 2048, m);
+    if (w->token_embedding.kq) {
+        KananaBatch typed = p;
+        typed.count = w->token_embedding.kq;
+        kanana_batched(KANANA_EMBED_BATCHED_K, BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &typed, 2048, m);
+    } else
+        kanana_batched(w->token_embedding.q8 ? KANANA_EMBED_BATCHED_Q8 : KANANA_EMBED_BATCHED,
+                    BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &p, 2048, m);
     float attention_scale = 1.0f / sqrtf((float)KANANA_Q_HEAD_DIM);
     uint32_t rows = m * KANANA_Q_HEADS, pairs = m * KANANA_ACTIVE_EXPERTS;
     for (uint32_t layer = 0; layer < KANANA_LAYERS; ++layer) {
@@ -314,6 +329,12 @@ static int allocate_batch(Batch *b) {
     /* Room for the largest matrix. */
     if (!(b->stage = kanana_metal_allocate((size_t)KANANA_DENSE_INTERMEDIATE * KANANA_HIDDEN * h))) return -1;
     return 0;
+}
+
+static void embed_token(State *s, uint32_t token) {
+    const KananaTensor *e = &s->model->token_embedding;
+    if (e->kq) kanana_embed_k(s->hidden, s->weights, e->offset, token, e->kq);
+    else (e->q8 ? kanana_embed_q8 : kanana_embed)(s->hidden, s->weights, e->offset, token);
 }
 
 static MoiraeSampler sampler;
@@ -432,8 +453,8 @@ int main(int argc, char **argv) {
     printf("[Kanana-2] Prefill path: %s.\n", s.batched ? "batched Metal 4 GEMM" : "per-token");
     int server = setup_uds_server(backend_path);
     if (server < 0) return 1;
-    qwen_session_record_precision(&session, MOIRAE_MODEL_ID, model.q[0].q8 ? "q8_0" : "fp16");
-    printf("[Kanana-2] Ready: session %016llX, 48-layer MLA/MoE %s backend.\n", (unsigned long long)id, model.q[0].q8 ? "Q8_0" : "FP16"); fflush(stdout);
+    qwen_session_record_precision(&session, MOIRAE_MODEL_ID, model.q[0].kq ? "q4_k_m" : model.q[0].q8 ? "q8_0" : "fp16");
+    printf("[Kanana-2] Ready: session %016llX, 48-layer MLA/MoE %s backend.\n", (unsigned long long)id, model.q[0].kq ? "Q4_K_M" : model.q[0].q8 ? "Q8_0" : "FP16"); fflush(stdout);
     uint64_t processed = atomic_load(&session.metadata->start_offset), start = processed;
     uint32_t sequence = 0; int result = 0;
     uint64_t backend_owner =
@@ -490,7 +511,7 @@ int main(int argc, char **argv) {
         for (; processed < end; ++processed, ++sequence) {
             *(uint32_t *)kanana_metal_contents(s.token) = session.tokens[processed];
             dump_tensor(&s, "token", UINT32_MAX, s.token, 1, sizeof(uint32_t));
-            (model.token_embedding.q8 ? kanana_embed_q8 : kanana_embed)(s.hidden, s.weights, model.token_embedding.offset, session.tokens[processed]);
+            embed_token(&s, session.tokens[processed]);
             dump_tensor(&s, "embedding", UINT32_MAX, s.hidden, 2048, sizeof(uint16_t));
             forward(&s, sequence);
         }
@@ -506,7 +527,7 @@ int main(int argc, char **argv) {
             if (send_control_frame(out,&echo) != sizeof(echo)) { result=1; break; }
             *(uint32_t *)kanana_metal_contents(s.token)=token;
             dump_tensor(&s, "token", UINT32_MAX, s.token, 1, sizeof(uint32_t));
-            (model.token_embedding.q8 ? kanana_embed_q8 : kanana_embed)(s.hidden,s.weights,model.token_embedding.offset,token);
+            embed_token(&s, token);
             dump_tensor(&s, "embedding", UINT32_MAX, s.hidden, 2048, sizeof(uint16_t));
             forward(&s,sequence++); token=next_token(&s); ++generated; processed=at+1;
         }

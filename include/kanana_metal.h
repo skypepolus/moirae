@@ -23,6 +23,10 @@ void kanana_attention(void *, void *, void *, void *, void *, void *, void *, ui
 void kanana_route(void *, void *, void *, void *, uint64_t);
 void kanana_moe(void *, void *, void *, void *, void *, void *, void *, uint32_t);
 void kanana_moe_q8(void *, void *, void *, void *, void *, void *, void *, uint32_t);
+/* Q4_K / Q6_K counterparts; the trailing arguments are GGML types (12 or 14). */
+void kanana_embed_k(void *, void *, uint64_t, uint32_t, uint32_t);
+void kanana_gemv_k(void *, void *, void *, uint64_t, uint32_t, uint32_t, uint32_t);
+void kanana_moe_k(void *, void *, void *, void *, void *, void *, void *, uint32_t, uint32_t, uint32_t);
 void kanana_argmax(void *, void *, uint32_t);
 
 /* Batched prefill. Kernel order matches the name table in the Metal bridge. */
@@ -42,6 +46,8 @@ typedef enum {
     KANANA_GEMM_F32,
     KANANA_EMBED_BATCHED_Q8,
     KANANA_DEQUANTIZE,
+    KANANA_EMBED_BATCHED_K,
+    KANANA_DEQUANTIZE_K,
     KANANA_BATCH_KERNELS
 } KananaBatchKernel;
 

@@ -75,8 +75,9 @@ static void dump_hidden(State *s) {
 #define BIND(...) (GhBinding[]){__VA_ARGS__}, (uint32_t)(sizeof((GhBinding[]){__VA_ARGS__}) / sizeof(GhBinding))
 
 static void gemv(State *s, void *out, void *in, const GhTensor *weight, uint32_t rows, uint32_t cols) {
-    GhParams p = {.rows = rows, .cols = cols};
-    gh_run(weight->q8 ? GH_GEMV_Q8 : GH_GEMV, BIND({out, 0}, {in, 0}, {s->weights, weight->offset}), &p, rows);
+    GhParams p = {.rows = rows, .cols = cols, .slot = weight->kq};
+    gh_run(weight->kq ? GH_GEMV_K : weight->q8 ? GH_GEMV_Q8 : GH_GEMV,
+           BIND({out, 0}, {in, 0}, {s->weights, weight->offset}), &p, rows);
 }
 
 static void rmsnorm(State *s, void *out, void *in, uint64_t weight_offset) {
@@ -141,12 +142,15 @@ static void forward(State *s, uint64_t position) {
         rmsnorm(s, s->norm, s->hidden, w->ffn_norm[layer].offset);
         gemv(s, s->router, s->norm, &w->router[layer], GH_EXPERTS, GH_HIDDEN);
         gh_run(GH_ROUTE, BIND({s->router, 0}, {s->expert_ids, 0}, {s->expert_weights, 0}), &p, 1);
-        gh_run(w->expert_in[layer].q8 ? GH_MOE_IN_Q8 : GH_MOE_IN,
-               BIND({s->expert_mid, 0}, {s->norm, 0}, {W, w->expert_in[layer].offset}, {s->expert_ids, 0}),
-               &p, GH_TOPK * GH_EXPERT_WIDTH);
-        gh_run(w->expert_out[layer].q8 ? GH_MOE_OUT_Q8 : GH_MOE_OUT,
-               BIND({s->down, 0}, {s->expert_mid, 0}, {W, w->expert_out[layer].offset},
-                                {s->expert_ids, 0}, {s->expert_weights, 0}), &p, GH_HIDDEN);
+        const GhTensor *in = &w->expert_in[layer], *out = &w->expert_out[layer];
+        GhParams typed = {.slot = in->kq};
+        gh_run(in->kq ? GH_MOE_IN_K : in->q8 ? GH_MOE_IN_Q8 : GH_MOE_IN,
+               BIND({s->expert_mid, 0}, {s->norm, 0}, {W, in->offset}, {s->expert_ids, 0}),
+               &typed, GH_TOPK * GH_EXPERT_WIDTH);
+        typed.slot = out->kq;
+        gh_run(out->kq ? GH_MOE_OUT_K : out->q8 ? GH_MOE_OUT_Q8 : GH_MOE_OUT,
+               BIND({s->down, 0}, {s->expert_mid, 0}, {W, out->offset},
+                                {s->expert_ids, 0}, {s->expert_weights, 0}), &typed, GH_HIDDEN);
         gemv(s, s->shared, s->norm, &w->shared_in[layer], 2 * GH_SHARED_WIDTH, GH_HIDDEN);
         gh_run(GH_SWIGLU_SPLIT, BIND({s->shared_mid, 0}, {s->shared, 0}), &p, GH_SHARED_WIDTH);
         gemv(s, s->mix, s->shared_mid, &w->shared_out[layer], GH_HIDDEN, GH_SHARED_WIDTH);
@@ -165,7 +169,14 @@ static void gemm(State *s, void *c, uint64_t c_offset, void *a, uint64_t a_offse
     GhParams p = {.n = m, .rows = rows, .cols = cols};
     void *w = s->weights;
     uint64_t w_offset = weight->offset + first_row * cols * sizeof(uint16_t);
-    if (weight->q8) {
+    if (weight->kq) {
+        /* K-quant blocks hold 256 weights; first_row * cols is a multiple of that for every stacked tensor. */
+        GhParams typed = {.rows = rows, .cols = cols, .slot = weight->kq};
+        uint64_t block_bytes = weight->kq == 12 ? 144 : 210;
+        gh_run(GH_DEQUANTIZE_K, BIND({s->b.stage, 0}, {s->weights, weight->offset + first_row * cols / 256 * block_bytes}),
+               &typed, (uint64_t)rows * (cols / 32));
+        w = s->b.stage; w_offset = 0;
+    } else if (weight->q8) {
         gh_run(GH_DEQUANTIZE, BIND({s->b.stage, 0}, {s->weights, weight->offset + first_row * (cols / 32) * 34}),
                &p, (uint64_t)rows * (cols / 32));
         w = s->b.stage; w_offset = 0;
@@ -190,7 +201,8 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
     uint32_t pairs = m * GH_TOPK;
     memcpy(gh_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
     GhParams p = {.position = position, .n = m, .scale = GH_EMBEDDING_MULTIPLIER, .eps = GH_RMS_EPS};
-    gh_run2(w->token_embedding.q8 ? GH_EMBED_BATCHED_Q8 : GH_EMBED_BATCHED,
+    p.rows = w->token_embedding.kq;
+    gh_run2(w->token_embedding.kq ? GH_EMBED_BATCHED_K : w->token_embedding.q8 ? GH_EMBED_BATCHED_Q8 : GH_EMBED_BATCHED,
             BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &p, GH_HIDDEN, m);
     for (uint32_t layer = 0; layer < GH_LAYERS; ++layer) {
         gh_run(GH_RMSNORM_BATCHED, BIND({b->norm, 0}, {b->hidden, 0}, {W, w->attention_norm[layer].offset}), &p, m);
@@ -290,9 +302,10 @@ static int allocate_batch(Batch *b) {
 }
 
 static void embed(State *s, uint32_t token) {
-    GhParams p = {.slot = token, .scale = GH_EMBEDDING_MULTIPLIER};
-    gh_run(s->model->token_embedding.q8 ? GH_EMBED_Q8 : GH_EMBED,
-           BIND({s->hidden, 0}, {s->weights, s->model->token_embedding.offset}), &p, GH_HIDDEN);
+    const GhTensor *e = &s->model->token_embedding;
+    GhParams p = {.slot = token, .scale = GH_EMBEDDING_MULTIPLIER, .n = e->kq};
+    gh_run(e->kq ? GH_EMBED_K : e->q8 ? GH_EMBED_Q8 : GH_EMBED,
+           BIND({s->hidden, 0}, {s->weights, e->offset}), &p, GH_HIDDEN);
 }
 
 static MoiraeSampler sampler;
@@ -399,7 +412,7 @@ int main(int argc, char **argv) {
     printf(TAG " Prefill path: %s.\n", s.batched ? "batched Metal 4 GEMM" : "per-token");
     int server = setup_uds_server(backend_path);
     if (server < 0) return 1;
-    const char *precision = model.mamba_in[0].q8 ? "q8_0" : "fp16";
+    const char *precision = model.mamba_in[0].kq ? "q4_k_m" : model.mamba_in[0].q8 ? "q8_0" : "fp16";
     qwen_session_record_precision(&session, MOIRAE_MODEL_ID, precision);
     printf(TAG " Ready: session %016llX, %d Mamba2 + %d attention layers, %s weights, %.0f MB Mamba state.\n",
            (unsigned long long)id, GH_MAMBA_LAYERS, GH_ATTENTION_LAYERS, precision, ssm_bytes / 1e6);

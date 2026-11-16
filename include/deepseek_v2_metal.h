@@ -23,6 +23,10 @@ void deepseek_v2_attention(void *, void *, void *, void *, void *, void *, void 
 void deepseek_v2_route(void *, void *, void *);
 void deepseek_v2_moe(void *, void *, void *, void *, void *, void *, void *, uint32_t);
 void deepseek_v2_moe_q8(void *, void *, void *, void *, void *, void *, void *, uint32_t);
+/* Q4_K / Q6_K counterparts; the trailing arguments are GGML types (12 or 14). */
+void deepseek_v2_embed_k(void *, void *, uint64_t, uint32_t, uint32_t);
+void deepseek_v2_gemv_k(void *, void *, void *, uint64_t, uint32_t, uint32_t, uint32_t);
+void deepseek_v2_moe_k(void *, void *, void *, void *, void *, void *, void *, uint32_t, uint32_t, uint32_t);
 void deepseek_v2_argmax(void *, void *, uint32_t);
 
 /* Batched prefill. Kernel order matches the name table in the Metal bridge. */
@@ -42,6 +46,8 @@ typedef enum {
     DEEPSEEK_V2_GEMM_F32,
     DEEPSEEK_V2_EMBED_BATCHED_Q8,
     DEEPSEEK_V2_DEQUANTIZE,
+    DEEPSEEK_V2_EMBED_BATCHED_K,
+    DEEPSEEK_V2_DEQUANTIZE_K,
     DEEPSEEK_V2_BATCH_KERNELS
 } DeepseekV2BatchKernel;
 

@@ -8,6 +8,7 @@ static id<MTLCommandQueue> queue;
 static id<MTLCommandBuffer> command;
 static id<MTLComputeCommandEncoder> encoder;
 static id<MTLComputePipelineState> embed_q8, gemv_q8, moe_gate_up_q8, moe_down_q8;
+static id<MTLComputePipelineState> embed_k, gemv_k, moe_gate_up_k, moe_down_k;
 static id<MTLComputePipelineState> embed, gemv, rmsnorm, residual, swiglu, rope, cache_append, absorb, scores, softmax, latent_attention, value_project, route, moe_gate_up, moe_down, argmax;
 
 static id<MTLComputePipelineState> batch_pso[DEEPSEEK_V2_BATCH_KERNELS];
@@ -17,7 +18,7 @@ static const char *const batch_names[DEEPSEEK_V2_BATCH_KERNELS] = {
     "deepseek_v2_mla_softmax_batched", "deepseek_v2_mla_latent_transpose",
     "deepseek_v2_mla_value_project_batched", "deepseek_v2_route_top6_batched",
     "deepseek_v2_moe_gather", "deepseek_v2_moe_scatter", "deepseek_v2_gemm_f16", "deepseek_v2_gemm_f32",
-    "deepseek_v2_embed_batched_q8", "deepseek_v2_dequantize",
+    "deepseek_v2_embed_batched_q8", "deepseek_v2_dequantize", "deepseek_v2_embed_batched_k", "deepseek_v2_dequantize_k",
 };
 static BOOL batched_available = NO;
 
@@ -67,6 +68,7 @@ int deepseek_v2_metal_init(const char *path) {
 #define LOAD(x, name) if (!(x = pipeline(lib, @name))) { NSLog(@"[DeepSeek-V2] Missing Metal kernel %s", name); return -1; }
     LOAD(embed, "deepseek_v2_embed"); LOAD(embed_q8, "deepseek_v2_embed_q8"); LOAD(gemv_q8, "deepseek_v2_gemv_q8");
     LOAD(moe_gate_up_q8, "deepseek_v2_moe_gate_up_q8"); LOAD(moe_down_q8, "deepseek_v2_moe_down_q8");
+    LOAD(embed_k, "deepseek_v2_embed_k"); LOAD(gemv_k, "deepseek_v2_gemv_k"); LOAD(moe_gate_up_k, "deepseek_v2_moe_gate_up_k"); LOAD(moe_down_k, "deepseek_v2_moe_down_k");
     LOAD(gemv, "deepseek_v2_gemv"); LOAD(rmsnorm, "deepseek_v2_rmsnorm");
     LOAD(residual, "deepseek_v2_residual"); LOAD(swiglu, "deepseek_v2_swiglu"); LOAD(rope, "deepseek_v2_yarn_rope");
     LOAD(cache_append, "deepseek_v2_mla_cache_append"); LOAD(absorb, "deepseek_v2_mla_absorb");
@@ -138,3 +140,24 @@ void deepseek_v2_moe_q8(void *out, void *intermediate, void *in, void *weights, 
     [encoder setBuffer:(__bridge id)out offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)intermediate offset:0 atIndex:1]; [encoder setBuffer:(__bridge id)weights offset:0 atIndex:2]; [encoder setBuffer:(__bridge id)ids offset:0 atIndex:3]; [encoder setBuffer:(__bridge id)route_weights offset:0 atIndex:4]; [encoder setBuffer:(__bridge id)offsets offset:0 atIndex:5]; [encoder setBytes:&layer length:4 atIndex:6]; dispatch_rows(moe_down_q8, DEEPSEEK_V2_HIDDEN);
 }
 void deepseek_v2_argmax(void *o, void *l, uint32_t n) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)l offset:0 atIndex:1]; [encoder setBytes:&n length:4 atIndex:2]; dispatch(argmax,1); }
+
+void deepseek_v2_embed_k(void *o, void *w, uint64_t off, uint32_t token, uint32_t type) {
+    start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)w offset:off atIndex:1];
+    [encoder setBytes:&token length:4 atIndex:2]; [encoder setBytes:&type length:4 atIndex:3]; dispatch(embed_k, DEEPSEEK_V2_HIDDEN);
+}
+void deepseek_v2_gemv_k(void *o, void *i, void *w, uint64_t off, uint32_t rows, uint32_t cols, uint32_t type) {
+    start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)i offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id)w offset:off atIndex:2]; [encoder setBytes:&rows length:4 atIndex:3];
+    [encoder setBytes:&cols length:4 atIndex:4]; [encoder setBytes:&type length:4 atIndex:5]; dispatch_rows(gemv_k, rows);
+}
+void deepseek_v2_moe_k(void *out, void *intermediate, void *in, void *weights, void *ids, void *route_weights, void *offsets,
+               uint32_t layer, uint32_t in_type, uint32_t down_type) {
+    start(); [encoder setBuffer:(__bridge id)intermediate offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)in offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id)weights offset:0 atIndex:2]; [encoder setBuffer:(__bridge id)ids offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id)offsets offset:0 atIndex:4]; [encoder setBytes:&layer length:4 atIndex:5];
+    [encoder setBytes:&in_type length:4 atIndex:6]; dispatch(moe_gate_up_k, DEEPSEEK_V2_ACTIVE_EXPERTS * DEEPSEEK_V2_MOE_INTERMEDIATE);
+    [encoder setBuffer:(__bridge id)out offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)intermediate offset:0 atIndex:1];
+    [encoder setBuffer:(__bridge id)weights offset:0 atIndex:2]; [encoder setBuffer:(__bridge id)ids offset:0 atIndex:3];
+    [encoder setBuffer:(__bridge id)route_weights offset:0 atIndex:4]; [encoder setBuffer:(__bridge id)offsets offset:0 atIndex:5];
+    [encoder setBytes:&layer length:4 atIndex:6]; [encoder setBytes:&down_type length:4 atIndex:7]; dispatch_rows(moe_down_k, DEEPSEEK_V2_HIDDEN);
+}

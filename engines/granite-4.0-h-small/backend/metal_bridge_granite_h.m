@@ -21,6 +21,8 @@ static const struct { const char *name; uint32_t group_width; } kernels[GH_KERNE
     [GH_ARGMAX] = {"gh_argmax", 0},
     [GH_EMBED_Q8] = {"gh_embed_q8", 0}, [GH_GEMV_Q8] = {"gh_gemv_q8", 256},
     [GH_MOE_IN_Q8] = {"gh_moe_in_q8", 0}, [GH_MOE_OUT_Q8] = {"gh_moe_out_q8", 256},
+    [GH_EMBED_K] = {"gh_embed_k", 0}, [GH_GEMV_K] = {"gh_gemv_k", 256},
+    [GH_MOE_IN_K] = {"gh_moe_in_k", 0}, [GH_MOE_OUT_K] = {"gh_moe_out_k", 256},
     [GH_EMBED_BATCHED] = {"gh_embed_batched", 0}, [GH_RMSNORM_BATCHED] = {"gh_rmsnorm_batched", 256},
     [GH_SWIGLU_SPLIT_BATCHED] = {"gh_swiglu_split_batched", 0},
     [GH_MAMBA_CONV_BATCHED] = {"gh_mamba_conv_batched", 0}, [GH_MAMBA_CONV_STATE] = {"gh_mamba_conv_state", 0},
@@ -30,6 +32,7 @@ static const struct { const char *name; uint32_t group_width; } kernels[GH_KERNE
     [GH_ROUTE_BATCHED] = {"gh_route_batched", 0}, [GH_MOE_GATHER] = {"gh_moe_gather", 0},
     [GH_MOE_SCATTER] = {"gh_moe_scatter", 0}, [GH_GEMM] = {"gh_gemm", 128},
     [GH_EMBED_BATCHED_Q8] = {"gh_embed_batched_q8", 0}, [GH_DEQUANTIZE] = {"gh_dequantize", 0},
+    [GH_EMBED_BATCHED_K] = {"gh_embed_batched_k", 0}, [GH_DEQUANTIZE_K] = {"gh_dequantize_k", 0},
 };
 static BOOL batched_available = NO;
 

@@ -8,14 +8,16 @@
 #include "shm_ipc_protocol.h"
 
 static int copy_ref(KananaTensor *dst, const AOTTensorEntry *entry, size_t size) {
-    /* FP16 (1) or GGML Q8_0 (8). */
-    if ((entry->ggml_type != 1 && entry->ggml_type != 8) || entry->offset % PAGE_SIZE_BYTES ||
+    /* FP16 (1), or GGML Q8_0 (8), Q4_K (12) or Q6_K (14). */
+    uint32_t type = entry->ggml_type;
+    if ((type != 1 && type != 8 && type != 12 && type != 14) || entry->offset % PAGE_SIZE_BYTES ||
         entry->offset > size || entry->size_bytes > size - entry->offset) {
         return -1;
     }
     dst->offset = entry->offset;
     dst->bytes = entry->size_bytes;
-    dst->q8 = entry->ggml_type == 8;
+    dst->q8 = type == 8;
+    dst->kq = type == 12 || type == 14 ? type : 0;
     return 0;
 }
 
@@ -98,10 +100,10 @@ int kanana_map_weights(void *map, size_t size, KananaWeights *w) {
     if (!w->token_embedding.offset || !w->output_norm.offset || !w->output.offset ||
         !w->dense_gate.offset || !w->dense_up.offset || !w->dense_down.offset) return -1;
     /* The kernels read these as FP16 only. */
-    if (w->output_norm.q8) return -1;
+    if ((w->output_norm.q8 || w->output_norm.kq)) return -1;
     for (unsigned l = 0; l < sizeof(w->q) / sizeof(w->q[0]); ++l)
-        if (w->attention_norm[l].q8 || w->ffn_norm[l].q8 || w->kv_norm[l].q8 || w->kv_b[l].q8 ||
-            w->router[l].q8 || w->router_bias[l].q8) return -1;
+        if ((w->attention_norm[l].q8 || w->attention_norm[l].kq) || (w->ffn_norm[l].q8 || w->ffn_norm[l].kq) || (w->kv_norm[l].q8 || w->kv_norm[l].kq) || (w->kv_b[l].q8 || w->kv_b[l].kq) ||
+            (w->router[l].q8 || w->router[l].kq) || (w->router_bias[l].q8 || w->router_bias[l].kq)) return -1;
     for (unsigned l = 0; l < KANANA_LAYERS; ++l) {
         if (!w->attention_norm[l].offset || !w->ffn_norm[l].offset || !w->q[l].offset ||
             !w->kv_a[l].offset || !w->kv_norm[l].offset || !w->kv_b[l].offset || !w->o[l].offset)

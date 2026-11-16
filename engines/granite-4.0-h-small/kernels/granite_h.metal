@@ -5,6 +5,7 @@
 #endif
 #include "granite_h_config.h"
 using namespace metal;
+#include "moirae_kquant.metal"
 
 /* Mirrors GhParams in include/granite_h_metal.h. */
 struct Params {
@@ -71,6 +72,72 @@ kernel void gh_dequantize(device half *out [[buffer(0)]], device const uchar *we
     device const char *q = q8_values(weights, block);
     device half *o = out + (ulong)block * 32;
     for (uint i = 0; i < 32; ++i) o[i] = half(scale * float(q[i]));
+}
+
+/* ---- Q4_K / Q6_K weights (see moirae_kquant.metal) ---------------------------
+ * The GGML type travels in a Params field the kernel does not otherwise use:
+ * p.n for the embedding, p.rows for the batched embedding, p.slot elsewhere. */
+kernel void gh_embed_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                       constant Params &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
+    if (i < GH_HIDDEN) out[i] = half(kq_value(weights, p.n, (ulong)p.slot * GH_HIDDEN + i) * p.scale);
+}
+
+/* One threadgroup per row; lanes split the row's groups of 32 weights. */
+kernel void gh_gemv_k(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                      device const uchar *weights [[buffer(2)]], constant Params &p [[buffer(8)]],
+                      uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                      uint width [[threads_per_threadgroup]]) {
+    if (row >= p.rows) return;
+    float sum = 0.0f;
+    for (uint group = lane; group < p.cols / 32; group += width)
+        sum += kq_dot32(weights, p.slot, (ulong)row * p.cols + group * 32, in + group * 32);
+    threadgroup float partial[8];
+    GROUP_SUM(sum, lane, width, partial)
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
+kernel void gh_dequantize_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                            constant Params &p [[buffer(8)]], uint group [[thread_position_in_grid]]) {
+    if (group >= p.rows * (p.cols / 32)) return;
+    float w[32];
+    kq_decode32(weights, p.slot, (ulong)group * 32, w);
+    device half *o = out + (ulong)group * 32;
+    for (uint i = 0; i < 32; ++i) o[i] = half(w[i]);
+}
+
+kernel void gh_moe_in_k(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                        device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                        constant Params &p [[buffer(8)]], uint index [[thread_position_in_grid]]) {
+    if (index >= GH_TOPK * GH_EXPERT_WIDTH) return;
+    uint route = index / GH_EXPERT_WIDTH, neuron = index % GH_EXPERT_WIDTH;
+    ulong gate = ((ulong)ids[route] * 2 * GH_EXPERT_WIDTH + neuron) * GH_HIDDEN;
+    ulong up = gate + (ulong)GH_EXPERT_WIDTH * GH_HIDDEN;
+    float g = 0.0f, u = 0.0f;
+    for (uint group = 0; group < GH_HIDDEN / 32; ++group) {
+        g += kq_dot32(weights, p.slot, gate + group * 32, in + group * 32);
+        u += kq_dot32(weights, p.slot, up + group * 32, in + group * 32);
+    }
+    out[index] = half(silu(g) * u);
+}
+
+/* One threadgroup per output row; lanes split the (route, group of 32) pairs. */
+kernel void gh_moe_out_k(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
+                         device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                         device const half *route_weights [[buffer(4)]], constant Params &p [[buffer(8)]],
+                         uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                         uint width [[threads_per_threadgroup]]) {
+    if (row >= GH_HIDDEN) return;
+    const uint groups = GH_EXPERT_WIDTH / 32;
+    float sum = 0.0f;
+    for (uint k = lane; k < GH_TOPK * groups; k += width) {
+        uint route = k / groups, group = k % groups;
+        sum += float(route_weights[route]) *
+               kq_dot32(weights, p.slot, ((ulong)ids[route] * GH_HIDDEN + row) * GH_EXPERT_WIDTH + group * 32,
+                        intermediate + route * GH_EXPERT_WIDTH + group * 32);
+    }
+    threadgroup float partial[8];
+    GROUP_SUM(sum, lane, width, partial)
+    if (lane == 0) out[row] = half(partial[0]);
 }
 
 kernel void gh_embed(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
@@ -352,6 +419,14 @@ kernel void gh_embed_batched(device half *out [[buffer(0)]], device const half *
                              uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= GH_HIDDEN || gid.y >= p.n) return;
     out[(ulong)gid.y * GH_HIDDEN + gid.x] = half(float(weights[(ulong)tokens[gid.y] * GH_HIDDEN + gid.x]) * p.scale);
+}
+
+kernel void gh_embed_batched_k(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                               device const uint *tokens [[buffer(2)]], constant Params &p [[buffer(8)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= GH_HIDDEN || gid.y >= p.n) return;
+    out[(ulong)gid.y * GH_HIDDEN + gid.x] =
+        half(kq_value(weights, p.rows, (ulong)tokens[gid.y] * GH_HIDDEN + gid.x) * p.scale);
 }
 
 kernel void gh_embed_batched_q8(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
