@@ -105,13 +105,17 @@ kernel void bn_add(device float *a [[buffer(0)]], device const float *b [[buffer
     if (i < p.n) a[i] += b[i];
 }
 
-/* MLP activation: relu(gate)^2 x up. */
-kernel void bn_relu2(device float *out [[buffer(0)]], device const float *gate [[buffer(1)]],
-                     device const float *up [[buffer(2)]], constant Params &p [[buffer(8)]],
-                     uint i [[thread_position_in_grid]]) {
+/* MLP activation: relu(gate)^2 x up for BitNet b1.58, silu(gate) x up otherwise. */
+kernel void bn_activation(device float *out [[buffer(0)]], device const float *gate [[buffer(1)]],
+                          device const float *up [[buffer(2)]], constant Params &p [[buffer(8)]],
+                          uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
+#if BN_RELU2
     float g = max(gate[i], 0.0f);
     out[i] = g * g * up[i];
+#else
+    out[i] = gate[i] / (1.0f + exp(-gate[i])) * up[i];
+#endif
 }
 
 /* RoPE in place on the query heads and the key heads: dimension d pairs with d + 64. */

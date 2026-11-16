@@ -10,13 +10,17 @@
 #include "bitnet_config.h"
 #include "bitnet_metal.h"
 #include "bitnet_weights.h"
-/* Sampling defaults from the model's generation_config.json. Override with -D;
- * temperature 0 is greedy. */
+/* Sampling defaults: BitNet's come from its generation_config.json; Falcon3
+ * publishes none, so it decodes greedily. Override with -D; temperature 0 is greedy. */
+#if defined(BN_MODEL_BITNET_2B)
 #ifndef MOIRAE_TEMPERATURE
 #define MOIRAE_TEMPERATURE 0.6
 #endif
 #ifndef MOIRAE_TOP_P
 #define MOIRAE_TOP_P 0.9
+#endif
+#elif !defined(MOIRAE_TEMPERATURE)
+#define MOIRAE_TEMPERATURE 0
 #endif
 #include "moirae_sampler.h"
 #include "qwen_session.h"
@@ -83,9 +87,13 @@ static void forward(State *s, uint64_t position) {
         bn_run(BN_K_ATTENTION_SOFTMAX, BIND({s->scores, 0}), &p, BN_HEADS);
         bn_run(BN_K_ATTENTION_VALUES, BIND({s->attention, 0}, {s->scores, 0}, {s->cache, 0}), &p,
                BN_HEADS * (BN_HEAD_DIM / 4));
-        /* BitNet normalizes again before the output projection. */
+#if BN_SUB_NORMS
+        /* BitNet b1.58 normalizes again before the output projection. */
         rmsnorm(s, s->norm, s->attention, w->attention_sub_norm[layer].offset, BN_HIDDEN);
         quantize(s, s->norm, BN_HIDDEN);
+#else
+        quantize(s, s->attention, BN_HIDDEN);
+#endif
         linear(s, s->mix, &w->o[layer], BN_HIDDEN, BN_HIDDEN);
         add(s->hidden, s->mix);
 
@@ -93,9 +101,13 @@ static void forward(State *s, uint64_t position) {
         quantize(s, s->norm, BN_HIDDEN);
         linear(s, s->gate, &w->gate[layer], BN_MLP, BN_HIDDEN);
         linear(s, s->up, &w->up[layer], BN_MLP, BN_HIDDEN);
-        bn_run(BN_K_RELU2, BIND({s->mlp, 0}, {s->gate, 0}, {s->up, 0}), &p, BN_MLP);
+        bn_run(BN_K_ACTIVATION, BIND({s->mlp, 0}, {s->gate, 0}, {s->up, 0}), &p, BN_MLP);
+#if BN_SUB_NORMS
         rmsnorm(s, s->mlp_norm, s->mlp, w->ffn_sub_norm[layer].offset, BN_MLP);
         quantize(s, s->mlp_norm, BN_MLP);
+#else
+        quantize(s, s->mlp, BN_MLP);
+#endif
         linear(s, s->mix, &w->down[layer], BN_HIDDEN, BN_MLP);
         add(s->hidden, s->mix);
     }
@@ -110,9 +122,9 @@ static MoiraeSampler sampler;
 
 static uint32_t next_token(State *s) {
     rmsnorm(s, s->norm, s->hidden, s->model->output_norm.offset, BN_HIDDEN);
-    /* The output projection is the full-precision embedding matrix. */
+    /* The output projection is full precision (the embedding matrix when tied). */
     BnParams p = {.rows = BN_VOCAB, .cols = BN_HIDDEN, .n = BN_VOCAB};
-    bn_run(BN_K_GEMV_F16, BIND({s->logits, 0}, {s->norm, 0}, {s->weights, s->model->token_embedding.offset}), &p, BN_VOCAB);
+    bn_run(BN_K_GEMV_F16, BIND({s->logits, 0}, {s->norm, 0}, {s->weights, s->model->output.offset}), &p, BN_VOCAB);
     /* The sampler reads the logits itself. */
     if (!MOIRAE_SAMPLING) bn_run(BN_K_ARGMAX, BIND({s->token, 0}, {s->logits, 0}), &p, 1);
     bn_metal_wait();
@@ -136,7 +148,7 @@ int main(int argc, char **argv) {
     if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, TAG);
     QwenSession session;
     if (qwen_session_open(id, 0, &session) != 0) {
-        fprintf(stderr, TAG " Session %016llX is not initialized; create it with bitnet_session_create.\n",
+        fprintf(stderr, TAG " Session %016llX is not initialized; create it with the session_create tool.\n",
                 (unsigned long long)id);
         return 1;
     }

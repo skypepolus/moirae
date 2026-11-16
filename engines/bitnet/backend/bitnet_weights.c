@@ -32,9 +32,11 @@ int bn_map_weights(void *map, size_t size, BnWeights *w) {
     const AOTTensorEntry *entries = (const AOTTensorEntry *)((const uint8_t *)map + sizeof(*header));
     const struct { const char *name; size_t field; uint64_t elements; } norms[] = {
         {"attn_norm.weight", offsetof(BnWeights, attention_norm), BN_HIDDEN},
-        {"attn_sub_norm.weight", offsetof(BnWeights, attention_sub_norm), BN_HIDDEN},
         {"ffn_norm.weight", offsetof(BnWeights, ffn_norm), BN_HIDDEN},
+#if BN_SUB_NORMS
+        {"attn_sub_norm.weight", offsetof(BnWeights, attention_sub_norm), BN_HIDDEN},
         {"ffn_sub_norm.weight", offsetof(BnWeights, ffn_sub_norm), BN_MLP},
+#endif
     };
     const struct { const char *name; size_t field; uint64_t rows, cols; } linears[] = {
         {"attn.q", offsetof(BnWeights, q), BN_HIDDEN, BN_HIDDEN}, {"attn.k", offsetof(BnWeights, k), BN_KV_WIDTH, BN_HIDDEN},
@@ -46,6 +48,8 @@ int bn_map_weights(void *map, size_t size, BnWeights *w) {
         const AOTTensorEntry *e = &entries[i];
         if (!strcmp(e->name, "token_embd.weight"))
             copy_ref(&w->token_embedding, e, size, F16, (uint64_t)BN_VOCAB * BN_HIDDEN * sizeof(uint16_t));
+        else if (!strcmp(e->name, "output.weight"))
+            copy_ref(&w->output, e, size, F16, (uint64_t)BN_VOCAB * BN_HIDDEN * sizeof(uint16_t));
         else if (!strcmp(e->name, "output_norm.weight"))
             copy_ref(&w->output_norm, e, size, F32, BN_HIDDEN * sizeof(float));
         else if (!strncmp(e->name, "blk.", 4)) {
@@ -69,13 +73,14 @@ int bn_map_weights(void *map, size_t size, BnWeights *w) {
             }
         }
     }
-    if (!w->token_embedding.offset || !w->output_norm.offset) return -1;
+    if (BN_TIED_OUTPUT) w->output = w->token_embedding;
+    if (!w->token_embedding.offset || !w->output.offset || !w->output_norm.offset) return -1;
     for (unsigned l = 0; l < BN_LAYERS; ++l) {
         const BnTernary *all[] = {&w->q[l], &w->k[l], &w->v[l], &w->o[l], &w->gate[l], &w->up[l], &w->down[l]};
         for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
             if (!all[i]->weights.offset || !(all[i]->scale > 0.0f)) return -1;
-        if (!w->attention_norm[l].offset || !w->attention_sub_norm[l].offset || !w->ffn_norm[l].offset ||
-            !w->ffn_sub_norm[l].offset) return -1;
+        if (!w->attention_norm[l].offset || !w->ffn_norm[l].offset) return -1;
+        if (BN_SUB_NORMS && (!w->attention_sub_norm[l].offset || !w->ffn_sub_norm[l].offset)) return -1;
     }
     return 0;
 }

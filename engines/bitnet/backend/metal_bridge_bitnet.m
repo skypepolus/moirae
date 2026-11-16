@@ -13,7 +13,7 @@ static id<MTLComputePipelineState> pso[BN_KERNELS];
 static const struct { const char *name; uint32_t group_width; } kernels[BN_KERNELS] = {
     [BN_K_EMBED] = {"bn_embed", 0}, [BN_K_RMSNORM] = {"bn_rmsnorm", 256}, [BN_K_QUANTIZE] = {"bn_quantize", 256},
     [BN_K_GEMV_TERNARY] = {"bn_gemv_ternary", 32}, [BN_K_GEMV_F16] = {"bn_gemv_f16", 256},
-    [BN_K_ADD] = {"bn_add", 0}, [BN_K_RELU2] = {"bn_relu2", 0},
+    [BN_K_ADD] = {"bn_add", 0}, [BN_K_ACTIVATION] = {"bn_activation", 0},
     [BN_K_ROPE] = {"bn_rope", 0}, [BN_K_KV_APPEND] = {"bn_kv_append", 0},
     [BN_K_ATTENTION_SCORES] = {"bn_attention_scores", 0}, [BN_K_ATTENTION_SOFTMAX] = {"bn_attention_softmax", 32},
     [BN_K_ATTENTION_VALUES] = {"bn_attention_values", 32}, [BN_K_ARGMAX] = {"bn_argmax", 256},

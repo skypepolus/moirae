@@ -11,15 +11,17 @@ typedef struct {
     uint64_t bytes;
 } BnTensor;
 
-/* A ternary matrix and the scale its integer products are multiplied by. */
+/* A ternary matrix and the factor its integer products are multiplied by. */
 typedef struct {
     BnTensor weights;
     float scale;
 } BnTernary;
 
-/* The embedding (also the output projection) is FP16; norm gains are FP32. */
+/* The embedding and the output projection are FP16; norm gains are FP32.
+ * `output` is the embedding for models that tie the two, and the sub-norms
+ * exist only for models built with BN_SUB_NORMS. */
 typedef struct {
-    BnTensor token_embedding, output_norm;
+    BnTensor token_embedding, output, output_norm;
     BnTensor attention_norm[BN_LAYERS], attention_sub_norm[BN_LAYERS];
     BnTensor ffn_norm[BN_LAYERS], ffn_sub_norm[BN_LAYERS];
     BnTernary q[BN_LAYERS], k[BN_LAYERS], v[BN_LAYERS], o[BN_LAYERS];

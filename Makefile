@@ -697,66 +697,73 @@ test_granite_h_oracle: granite_h_all
 .PHONY: granite_h_all granite_h_backend granite_h_input_frontend granite_h_output_frontend \
 	granite_h_session_create granite_h_session_status granite_h_shutdown test_granite_h_oracle
 
-# ---- BitNet b1.58 2B (ternary weights, 8-bit activations) ----
-BITNET_BUILD_DIR = build/bitnet-b1.58-2b-4t
-BITNET_FP16_DIR = $(BITNET_BUILD_DIR)/fp16
-SRC_BITNET = engines/bitnet-b1.58-2b-4t
+# ---- Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit ----
+SRC_BITNET = engines/bitnet
 BITNET_HEADERS = include/bitnet_config.h include/bitnet_metal.h include/bitnet_weights.h
 BITNET_BACKEND_SOURCES = $(SRC_BITNET)/backend/bitnet_engine.c \
 	$(SRC_BITNET)/backend/bitnet_weights.c \
 	$(SRC_BITNET)/backend/metal_bridge_bitnet.m \
 	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
-BITNET_CFLAGS = -DMOIRAE_MODEL_ID=\"bitnet-b1.58-2b-4t\" \
-	-DMOIRAE_MODEL_AOT_ROOT=\"bitnet-b1.58-2b-4t\" \
-	-DMOIRAE_CONTEXT_LIMIT=4096u \
-	-DMOIRAE_EOS_TOKEN=128009u -DMOIRAE_ALT_EOS_TOKEN=128001u \
-	-DMOIRAE_BITNET_CHAT_TEMPLATE=1 \
-	-DMOIRAE_METALLIB_PATH=\"$(BITNET_FP16_DIR)/bitnet_kernels.metallib\" \
-	-DMOIRAE_SESSION_LINK_FAMILY=\"bitnet-b1.58-2b-4t\"
+BITNET_SESSION_HEADERS = include/qwen_session.h include/qwen_model_config.h
 
-$(BITNET_FP16_DIR):
-	mkdir -p $@
+# $(1) = binary and target prefix; $(2) = model ID, build and AOT directory;
+# $(3) = model macro for include/bitnet_config.h; $(4) = chat template macro;
+# $(5) = EOS token; $(6) = alternative EOS token; $(7) = context limit.
+define BITNET_RULES
+$(1)_BUILD = build/$(2)
+$(1)_FP16 = $$($(1)_BUILD)/fp16
+$(1)_CFLAGS = -D$(3) -DMOIRAE_MODEL_ID=\"$(2)\" -DMOIRAE_MODEL_AOT_ROOT=\"$(2)\" \
+	-DMOIRAE_CONTEXT_LIMIT=$(7)u -DMOIRAE_EOS_TOKEN=$(5)u -DMOIRAE_ALT_EOS_TOKEN=$(6)u -D$(4)=1 \
+	-DMOIRAE_METALLIB_PATH=\"$$($(1)_FP16)/$(1)_kernels.metallib\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"$(2)\"
 
-$(BITNET_FP16_DIR)/bitnet_kernels.metallib: $(SRC_BITNET)/kernels/bitnet.metal include/bitnet_config.h | $(BITNET_FP16_DIR)
-	xcrun -sdk macosx metal -O3 -I./include -c $< -o $(BITNET_FP16_DIR)/bitnet.air
-	xcrun -sdk macosx metallib $(BITNET_FP16_DIR)/bitnet.air -o $@
+$$($(1)_FP16):
+	mkdir -p $$@
 
-$(BITNET_FP16_DIR)/bitnet_backend: $(BITNET_BACKEND_SOURCES) $(BITNET_HEADERS) \
+$$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include/bitnet_config.h | $$($(1)_FP16)
+	xcrun -sdk macosx metal -O3 -I./include -D$(3) -c $$< -o $$($(1)_FP16)/$(1).air
+	xcrun -sdk macosx metallib $$($(1)_FP16)/$(1).air -o $$@
+
+$$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		$(BITNET_FP16_DIR)/bitnet_kernels.metallib $(SAMPLING_STAMP) | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) $(LDFLAGS) $(BITNET_BACKEND_SOURCES) -o $@
+		$$($(1)_FP16)/$(1)_kernels.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(BITNET_BACKEND_SOURCES) -o $$@
 
-bitnet_backend: $(BITNET_FP16_DIR)/bitnet_backend
+$(1)_backend: $$($(1)_FP16)/$(1)_backend
 
-bitnet_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) $< shared/qwen_session.c -o $(BITNET_BUILD_DIR)/bitnet_session_create
+$(1)_session_create: tools/qwen_session_create.c shared/qwen_session.c $$(BITNET_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $$($(1)_BUILD)/$(1)_session_create
 
-bitnet_session_status: tools/qwen_session_status.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) $< shared/qwen_session.c -o $(BITNET_BUILD_DIR)/bitnet_session_status
+$(1)_session_status: tools/qwen_session_status.c shared/qwen_session.c $$(BITNET_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $$($(1)_BUILD)/$(1)_session_status
 
-bitnet_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
-		shared/qwen_session.c -o $(BITNET_BUILD_DIR)/bitnet_shutdown
+$(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $$(BITNET_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_shutdown.c $$(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $$($(1)_BUILD)/$(1)_shutdown
 
-bitnet_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(SRC_BITNET)/frontend/bitnet_tokens.c include/qwen_model_config.h | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/input_qwen.c $(SRC_BITNET)/frontend/bitnet_tokens.c \
-		$(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
-		$(SRC_SHARED)/qwen_session.c -o $(BITNET_BUILD_DIR)/bitnet_input_frontend
+$(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c include/qwen_model_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c \
+		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_BUILD)/$(1)_input_frontend
 
-bitnet_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(SRC_BITNET)/frontend/bitnet_tokens.c include/qwen_model_config.h | $(BITNET_FP16_DIR)
-	$(CC) $(CFLAGS) $(BITNET_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/output_qwen.c $(SRC_BITNET)/frontend/bitnet_tokens.c \
-		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
-		$(SRC_SHARED)/qwen_session.c -o $(BITNET_BUILD_DIR)/bitnet_output_frontend
+$(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c include/qwen_model_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c \
+		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
+		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_BUILD)/$(1)_output_frontend
 
-bitnet_all: bitnet_backend bitnet_input_frontend bitnet_output_frontend \
-	bitnet_session_create bitnet_session_status bitnet_shutdown
+$(1)_all: $(1)_backend $(1)_input_frontend $(1)_output_frontend \
+	$(1)_session_create $(1)_session_status $(1)_shutdown
 
-test_bitnet_oracle: bitnet_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine bitnet
+test_$(1)_oracle: $(1)_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine $(1)
 
-.PHONY: bitnet_all bitnet_backend bitnet_input_frontend bitnet_output_frontend \
-	bitnet_session_create bitnet_session_status bitnet_shutdown test_bitnet_oracle
+.PHONY: $(1)_all $(1)_backend $(1)_input_frontend $(1)_output_frontend \
+	$(1)_session_create $(1)_session_status $(1)_shutdown test_$(1)_oracle
+endef
+
+$(eval $(call BITNET_RULES,bitnet,bitnet-b1.58-2b-4t,BN_MODEL_BITNET_2B,MOIRAE_BITNET_CHAT_TEMPLATE,128009,128001,4096))
+$(eval $(call BITNET_RULES,falcon3,falcon3-10b-instruct-1.58bit,BN_MODEL_FALCON3_10B,MOIRAE_FALCON3_CHAT_TEMPLATE,11,11,32768))
 
 SAMPLER_TEST_CFLAGS = $(filter-out -DMOIRAE_%,$(CFLAGS))
 test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae_sampler.h
@@ -767,7 +774,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
-test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_bitnet_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE
@@ -882,7 +889,7 @@ clean:
 	rm -rf $(KANANA_BUILD_DIR)
 	rm -rf build/granite-4.2
 	rm -rf $(GRANITE_H_BUILD_DIR)
-	rm -rf $(BITNET_BUILD_DIR)
+	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -f build/bpe_tokenize_cli build/test_sampler $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \

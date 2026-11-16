@@ -59,7 +59,14 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_BITNET_CHAT_TEMPLATE
+#if MOIRAE_FALCON3_CHAT_TEMPLATE
+    /* Falcon3's role markers are ordinary text, not control tokens, and it has no BOS. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1E""<|user|>\n%s\n<|assistant|>\n""\x1A"
+            "\x03",
+            prompt);
+#elif MOIRAE_BITNET_CHAT_TEMPLATE
     /* BitNet's template has no role tokens; BOS is added as in the model card's usage. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"

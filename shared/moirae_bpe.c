@@ -13,7 +13,15 @@
 #include "shm_ipc_protocol.h"
 
 enum { OP_CHAR = 1, OP_SET, OP_SPLIT, OP_JMP, OP_NLOOK, OP_EOL, OP_MATCH };
-enum { FLAG_IGNORE_MERGES = 1, FLAG_NFC = 2 };
+enum { FLAG_IGNORE_MERGES = 1, FLAG_NFC = 2, FLAG_BYTE_DIGITS = 4 };
+
+/* A Digits pre-tokenizer placed after ByteLevel sees one character per byte,
+ * so it isolates every byte whose byte-level character is numeric, even inside
+ * a multi-byte UTF-8 sequence: '0'-'9', and the Latin-1 superscripts and
+ * fractions (0xB2, 0xB3, 0xB9, 0xBC, 0xBD, 0xBE). */
+static int numeric_byte(uint8_t b) {
+    return (b >= '0' && b <= '9') || b == 0xB2 || b == 0xB3 || b == 0xB9 || (b >= 0xBC && b <= 0xBE);
+}
 #define EMPTY UINT32_MAX
 /* Invalid UTF-8 bytes are carried as pseudo code points above Unicode. */
 #define RAW_BYTE 0x110000u
@@ -276,6 +284,8 @@ static int32_t trie_lookup(const uint8_t *bytes, uint32_t n) {
     return node->token_id;
 }
 
+static void bpe_bytes(const uint8_t *piece, uint32_t bytes);
+
 static void bpe_word(int32_t start, int32_t end) {
     uint32_t bytes = 0;
     for (int32_t i = start; i < end; ++i) {
@@ -291,13 +301,23 @@ static void bpe_word(int32_t start, int32_t end) {
             word[bytes++] = 0x80 | ((cp >> 6) & 0x3F); word[bytes++] = 0x80 | (cp & 0x3F);
         }
     }
+    if (!(t.header->flags & FLAG_BYTE_DIGITS)) { bpe_bytes(word, bytes); return; }
+    for (uint32_t start_byte = 0, i = 0; i <= bytes; ++i) {
+        if (i < bytes && !numeric_byte(word[i])) continue;
+        if (i > start_byte) bpe_bytes(word + start_byte, i - start_byte);
+        if (i < bytes) bpe_bytes(word + i, 1);
+        start_byte = i + 1;
+    }
+}
+
+static void bpe_bytes(const uint8_t *piece, uint32_t bytes) {
     if (t.header->flags & FLAG_IGNORE_MERGES) {
-        int32_t whole = trie_lookup(word, bytes);
+        int32_t whole = trie_lookup(piece, bytes);
         if (whole >= 0) { emit((uint32_t)whole); return; }
     }
     uint32_t n = 0;
     for (uint32_t i = 0; i < bytes; ++i)
-        if (t.byte_ids[word[i]] != EMPTY) symbols[n++] = t.byte_ids[word[i]];
+        if (t.byte_ids[piece[i]] != EMPTY) symbols[n++] = t.byte_ids[piece[i]];
     for (uint32_t i = 0; i < n; ++i) pair_rank(i, n);
     for (;;) {
         uint32_t best = EMPTY, at = 0;

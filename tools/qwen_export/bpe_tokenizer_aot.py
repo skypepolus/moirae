@@ -20,7 +20,7 @@ import struct
 import unicodedata
 
 OP_CHAR, OP_SET, OP_SPLIT, OP_JMP, OP_NLOOK, OP_EOL, OP_MATCH = 1, 2, 3, 4, 5, 6, 7
-FLAG_IGNORE_MERGES, FLAG_NFC = 1, 2
+FLAG_IGNORE_MERGES, FLAG_NFC, FLAG_BYTE_DIGITS = 1, 2, 4
 EMPTY = 0xFFFFFFFF
 MAX_CP = 0x10FFFF
 # Oniguruma's Unicode \s is the White_Space property.
@@ -321,7 +321,10 @@ def split_patterns(pre_tokenizer):
         return []
     kind = pre_tokenizer["type"]
     if kind == "Sequence":
-        return [p for item in pre_tokenizer["pretokenizers"] for p in split_patterns(item)]
+        items = pre_tokenizer["pretokenizers"]
+        if byte_level_digits(pre_tokenizer):
+            items = items[:-1]  # handled per byte by the tokenizer (FLAG_BYTE_DIGITS)
+        return [p for item in items for p in split_patterns(item)]
     if kind == "Split":
         # Inverted + Removed keeps the matches and drops the text between them.
         # That equals Isolated splitting only when the pattern matches every
@@ -334,6 +337,12 @@ def split_patterns(pre_tokenizer):
         if "Regex" not in pattern:
             raise ValueError("only regex Split patterns are supported")
         return [pattern["Regex"]]
+    if kind == "Punctuation":
+        # Rust: char::is_ascii_punctuation() or any Unicode P category. Contiguous
+        # behaviour keeps a run of punctuation together as one piece.
+        if pre_tokenizer.get("behavior") != "Contiguous":
+            raise ValueError("only Contiguous Punctuation pre-tokenizers are supported")
+        return [r"[!-/:-@\[-`{-~\p{P}]+"]
     if kind == "Digits":
         # Rust char::is_numeric covers the Nd, Nl and No categories.
         return [r"\p{N}" if pre_tokenizer.get("individual_digits") else r"\p{N}+"]
@@ -342,6 +351,23 @@ def split_patterns(pre_tokenizer):
             raise ValueError("ByteLevel add_prefix_space is not supported")
         return [GPT2_REGEX] if pre_tokenizer.get("use_regex", True) else []
     raise ValueError(f"unsupported pre-tokenizer {kind}")
+
+
+def byte_level_digits(pre_tokenizer):
+    """True when individual Digits follow ByteLevel, as the last pre-tokenizer.
+
+    ByteLevel turns the text into one character per byte, so that Digits stage
+    isolates numeric *bytes*; it cannot be expressed as a split of the text.
+    """
+    if not pre_tokenizer or pre_tokenizer["type"] != "Sequence":
+        return False
+    kinds = [item["type"] for item in pre_tokenizer["pretokenizers"]]
+    if "ByteLevel" not in kinds or "Digits" not in kinds[kinds.index("ByteLevel"):]:
+        return False
+    last = pre_tokenizer["pretokenizers"][-1]
+    if last["type"] != "Digits" or not last.get("individual_digits") or kinds.count("Digits") != 1:
+        raise ValueError("only a final, individual Digits pre-tokenizer is supported after ByteLevel")
+    return True
 
 
 def uses_nfc(normalizer):
@@ -437,6 +463,12 @@ def build_tokenizer_section(tokenizer, byte_decoder):
     flags = FLAG_IGNORE_MERGES if model.get("ignore_merges") else 0
     nfc = uses_nfc(tokenizer.get("normalizer"))
     flags |= FLAG_NFC if nfc else 0
+    if byte_level_digits(tokenizer.get("pre_tokenizer")):
+        # shared/moirae_bpe.c hard-codes the numeric bytes of the standard byte-level alphabet.
+        numeric = sorted(b[0] for c, b in byte_decoder.items() if unicodedata.category(c).startswith("N"))
+        if numeric != list(range(0x30, 0x3A)) + [0xB2, 0xB3, 0xB9, 0xBC, 0xBD, 0xBE]:
+            raise ValueError("unexpected numeric bytes in the byte-level alphabet")
+        flags |= FLAG_BYTE_DIGITS
 
     program = Program()
     stages = [program.add_stage(p) for p in split_patterns(tokenizer.get("pre_tokenizer"))]

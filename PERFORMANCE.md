@@ -200,6 +200,25 @@ five prompts (`make test_bitnet_oracle`). It matched on four, including the
 1,437-token one, and diverged on the Korean prompt after 12 matching tokens,
 at a step where the reference scored the two tokens 0.06 apart.
 
+### Falcon3 10B 1.58bit (ternary weights)
+
+The same engine built for `tiiuae/Falcon3-10B-Instruct-1.58bit`, measured the
+same way with a 1,442-token prompt and a 128-token generation cap.
+
+| Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| 1 | 117.01 | 88.59 |
+| 2 | 116.87 | 88.54 |
+| 3 | 116.44 | 88.26 |
+
+Against Hugging Face greedy token IDs (FP32 reference on MPS) on five prompts
+(`make test_falcon3_oracle`), it matched on three, including the 1,442-token
+one. On the other two it diverged, once at the first generated token and once
+after 19 matching tokens, at steps where the reference scored the two tokens
+0.04 apart. Small numerical differences can move an activation across an
+8-bit rounding boundary, so near-ties are expected to resolve differently more
+often here than in the FP16 engines.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

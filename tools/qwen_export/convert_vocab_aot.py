@@ -227,21 +227,27 @@ def main():
         except KeyError:
             # Fallback for standard unicode if present
             vocab_bytes[k.encode('utf-8')] = v
-    vocab_size = len(vocab_bytes)
     token_ids = sorted(vocab_bytes.values())
-    if token_ids != list(range(vocab_size)):
-        raise ValueError("Token IDs must be unique and contiguous from zero.")
+    if len(set(token_ids)) != len(token_ids):
+        raise ValueError("Token IDs must be unique.")
+    # Control tokens may sit anywhere in the ID range (Falcon3 puts them at the
+    # start); their slots become empty strings, which the frontends never print
+    # because control tokens are handled first.
+    vocab_size = max(token_ids) + 1
+    missing = set(range(vocab_size)) - set(token_ids)
+    if not missing <= set(control_tokens.values()):
+        raise ValueError("Token IDs must cover every ID that is not a control token.")
 
     # 1. Generate String Pool & Offset Table
     # Sort by ID to ensure sequential array mapping
-    sorted_vocab = sorted(vocab_bytes.items(), key=lambda x: x[1])
-    
+    by_id = {token_id: token_bytes for token_bytes, token_id in vocab_bytes.items()}
+
     string_pool = bytearray()
     offset_table = []
-    
-    for token_bytes, token_id in sorted_vocab:
+
+    for token_id in range(vocab_size):
         offset_table.append(len(string_pool))
-        string_pool.extend(token_bytes)
+        string_pool.extend(by_id.get(token_id, b""))
         string_pool.append(0) # Null terminator for C-strings
 
     offset_table_bytes = struct.pack(f"<{vocab_size}I", *offset_table)

@@ -30,9 +30,10 @@ TOP = 5
 # 4.57.6 on MPS, Granite 4.0 H's default attention path lets the first token's
 # output differ from its own value projection by about 66%; eager agrees.
 EAGER_ATTENTION = {"granite-h"}
-# Engines captured in FP32 with a BOS token added by the tokenizer, as in the
-# model card's usage. BitNet's ternary products are exact in FP32.
-FP32_WITH_BOS = {"bitnet"}
+# Ternary-weight engines are captured in FP32, where their integer products are exact.
+FP32 = {"bitnet", "falcon3"}
+# Engines whose prompt starts with the BOS token the tokenizer adds, as in the model card's usage.
+WITH_BOS = {"bitnet"}
 # engine -> (messages before the user turn, the frontend's rendering, stop token IDs)
 ENGINES = {
     "qwen": (
@@ -67,6 +68,11 @@ ENGINES = {
         "User: {prompt}<|eot_id|>Assistant: ",
         (128009, 128001),
     ),
+    "falcon3": (
+        [],
+        "<|user|>\n{prompt}\n<|assistant|>\n",
+        (11,),
+    ),
 }
 
 
@@ -90,9 +96,8 @@ def main():
     if rendered != expected:
         raise SystemExit("chat template differs from the Moirae frontend layout:\n"
                          f"  template: {rendered!r}\n  frontend: {expected!r}")
-    with_bos = args.engine in FP32_WITH_BOS
-    prompt_ids = tokenizer(rendered, add_special_tokens=with_bos)["input_ids"]
-    dtype = torch.float32 if with_bos else torch.float16
+    prompt_ids = tokenizer(rendered, add_special_tokens=args.engine in WITH_BOS)["input_ids"]
+    dtype = torch.float32 if args.engine in FP32 else torch.float16
 
     extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
     model = AutoModelForCausalLM.from_pretrained(

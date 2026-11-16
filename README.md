@@ -37,7 +37,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B and 30B, and Granite 4.0 H Small (Mamba2 hybrid), in FP16; Microsoft BitNet b1.58 2B with ternary weights
+* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B and 30B, and Granite 4.0 H Small (Mamba2 hybrid), in FP16; Microsoft BitNet b1.58 2B and TII Falcon3 10B 1.58bit with ternary weights
 
 
 * **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
@@ -413,6 +413,7 @@ plain `make` uses them:
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
 | Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
 | BitNet b1.58 2B | 0.6 | 0.9 | off |
+| Falcon3 10B 1.58bit | 0 (greedy; it publishes no settings) | off | off |
 
 Override any of them through `make`; the rest keep their defaults:
 
@@ -670,37 +671,40 @@ projection, against 0.03% for the eager path. The reference recomputes the
 whole prefix with a memory-heavy Mamba formulation, so captures are slow and
 no oracle was captured for the 1.4K-token benchmark prompt.
 
-## BitNet b1.58 2B (ternary weights, 4K)
+## Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit
 
-`engines/bitnet-b1.58-2b-4t` is a dedicated engine for
-`microsoft/bitnet-b1.58-2B-4T` (MIT), a 2B-parameter model trained with ternary
-weights. It is Llama-shaped (30 layers, hidden size 2560, 20 query heads
-sharing 5 key/value heads, MLP width 6912, RoPE base 500,000) with these
-differences:
+`engines/bitnet` is a dedicated engine for models whose linear layers have
+weights of -1, 0 or +1 times one scale per matrix, and whose linear-layer
+inputs are quantized to 8 bits, scaled by that token's largest magnitude. One
+binary is built per model from `include/bitnet_config.h`:
 
-- every linear layer's weights are -1, 0 or +1 times one scale per matrix;
-- the input of every linear layer is quantized to 8 bits, scaled by that
-  token's largest magnitude;
-- an extra RMSNorm precedes the attention output projection and the MLP down
-  projection;
-- the MLP activation is `relu(gate)^2 * up`.
-
-The embedding, which is also the output projection, stays in FP16.
+| | BitNet b1.58 2B | Falcon3 10B 1.58bit |
+| --- | --- | --- |
+| Checkpoint | `microsoft/bitnet-b1.58-2B-4T` | `tiiuae/Falcon3-10B-Instruct-1.58bit` |
+| Licence | MIT | TII Falcon License 2.0 (not open source) |
+| Origin | trained as ternary from scratch | Falcon3 10B fine-tuned to ternary weights |
+| Layers, hidden size | 30, 2560 | 40, 3072 |
+| Query / key-value heads, head width | 20 / 5, 128 | 12 / 4, 256 |
+| MLP | width 6912, `relu(gate)^2 * up` | width 23040, `silu(gate) * up` |
+| Extra RMSNorm before the attention output and MLP down projections | yes | no |
+| Output projection | the FP16 embedding | separate FP16 matrix |
+| Context | 4,096 | 32,768 |
+| AOT file | 1.18 GB | 3.99 GB |
+| Make targets | `bitnet_all`, `test_bitnet_oracle` | `falcon3_all`, `test_falcon3_oracle` |
 
 The engine keeps activations in FP32 and computes the ternary products in
 exact integer arithmetic. A matrix is stored as two bit masks per 32 columns
 (the +1 and the -1 weights), the quantized input as eight bit planes, and each
-product is a sum of popcounts. The 2.08 billion ternary weights take 0.52 GB;
-the AOT file is 1.18 GB with the embedding.
+product is a sum of popcounts.
 
 ```bash
-python3 tools/bitnet_export/convert_safetensors_aot.py \
+python3 tools/bitnet_export/convert_safetensors_aot.py --model bitnet-2b \
   --input-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/fp16/bitnet_weights_aot.bin
 python3 tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/bitnet-b1.58-2b-4t/tokenizer.json \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/qwen_vocab_aot.bin \
-  --control-tokens-output engines/bitnet-b1.58-2b-4t/frontend/bitnet_tokens.c
+  --control-tokens-output engines/bitnet/frontend/bitnet_tokens.c
 make bitnet_all
 
 SESSION_ID=$(./build/bitnet-b1.58-2b-4t/bitnet_session_create)
@@ -709,14 +713,29 @@ SESSION_ID=$(./build/bitnet-b1.58-2b-4t/bitnet_session_create)
 ./build/bitnet-b1.58-2b-4t/bitnet_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
 ```
 
-The converter reads the packed checkpoint (not the `-bf16` master weights),
-checks the configuration and all 542 tensors, and repacks the ternary matrices.
-The prompt is `<BOS>User: …<|eot_id|>Assistant: `, as the model's chat template
-and model card produce. The template trims whitespace around the message and
-the frontend does not, so a prompt with leading or trailing whitespace is
-tokenized differently from the reference. Prompts are processed one token at a
-time; there is no batched prefill. Set `MOIRAE_BITNET_WEIGHTS` to use a weight
-file elsewhere.
+For Falcon3 use `--model falcon3-10b`, the directory
+`falcon3-10b-instruct-1.58bit`, the binary prefix `falcon3_` and
+`engines/bitnet/frontend/falcon3_tokens.c`; the weight file is still named
+`bitnet_weights_aot.bin`. The converter reads the packed checkpoint (for
+BitNet, not the `-bf16` master weights), checks the configuration and every
+tensor, and repacks the ternary matrices. The two references apply the stored
+scale differently (BitNet multiplies by it, Falcon3 divides); the AOT file
+always stores the multiplier. Set `MOIRAE_BITNET_WEIGHTS` to use a weight file
+elsewhere.
+
+Prompts follow each model's chat template without a system message:
+
+- BitNet: `<BOS>User: …<|eot_id|>Assistant: `. Its template trims whitespace
+  around the message and the frontend does not, so a prompt with leading or
+  trailing whitespace is tokenized differently from the reference.
+- Falcon3: `<|user|>\n…\n<|assistant|>\n`, without BOS. The role markers are
+  ordinary text in this tokenizer, not control tokens.
+
+Falcon3's tokenizer splits punctuation runs and then isolates digits *after*
+the byte-level step, so a digit-like byte is split off even inside a
+multi-byte character; `shared/moirae_bpe.c` reproduces this.
+
+Prompts are processed one token at a time; there is no batched prefill.
 
 Correctness is checked against Hugging Face greedy decoding. The reference
 needs `accelerate`, and the capture runs it in FP32 with `torch.compile`
@@ -728,7 +747,7 @@ python3 tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
   --model-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
-make test_bitnet_oracle
+make test_bitnet_oracle    # or --engine falcon3 and test_falcon3_oracle
 ```
 
 ## Measured Performance

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Export microsoft/bitnet-b1.58-2B-4T (packed ternary Safetensors) as Moirae AOT weights.
+"""Export a packed ternary (BitNet-style) Safetensors checkpoint as Moirae AOT weights.
 
+Supports microsoft/bitnet-b1.58-2B-4T and tiiuae/Falcon3-10B-Instruct-1.58bit.
 Ternary matrices are repacked row by row as bit masks: for every 32 columns,
 one little-endian 32-bit word marking the +1 weights and one marking the -1
-weights (bit j is column j of the group). The embedding is written as FP16; norm gains and per-matrix scales as FP32. The
-compact tensor names are part of the engine ABI (see
-engines/bitnet-b1.58-2b-4t/backend/bitnet_weights.c).
+weights (bit j is column j of the group). The embedding and any separate
+output projection are written as FP16; norm gains and per-matrix factors as
+FP32. The compact tensor names are part of the engine ABI (see
+engines/bitnet/backend/bitnet_weights.c).
 """
 
 import argparse
@@ -19,53 +21,63 @@ PAGE = 16384
 HEADER_SIZE = 32
 ENTRY_SIZE = 64
 F32, F16, TERNARY = 0, 1, 100
-LAYERS, HIDDEN, MLP, KV, VOCAB = 30, 2560, 6912, 640, 128256
-CONTRACT = {
-    "architectures": ["BitNetForCausalLM"],
-    "hidden_size": HIDDEN,
-    "intermediate_size": MLP,
-    "num_hidden_layers": LAYERS,
-    "num_attention_heads": 20,
-    "num_key_value_heads": 5,
-    "hidden_act": "relu2",
-    "rms_norm_eps": 1e-5,
-    "rope_theta": 500000.0,
-    "max_position_embeddings": 4096,
-    "tie_word_embeddings": True,
-    "vocab_size": VOCAB,
-    "bos_token_id": 128000,
-    "quantization_config": {"quant_method": "bitnet", "linear_class": "autobitlinear",
-                            "quantization_mode": "offline"},
-}
-# Checkpoint module -> (AOT name, output features, input features).
-LINEAR = {
-    "self_attn.q_proj": ("attn.q", HIDDEN, HIDDEN),
-    "self_attn.k_proj": ("attn.k", KV, HIDDEN),
-    "self_attn.v_proj": ("attn.v", KV, HIDDEN),
-    "self_attn.o_proj": ("attn.o", HIDDEN, HIDDEN),
-    "mlp.gate_proj": ("mlp.gate", MLP, HIDDEN),
-    "mlp.up_proj": ("mlp.up", MLP, HIDDEN),
-    "mlp.down_proj": ("mlp.down", HIDDEN, MLP),
-}
-NORMS = {
-    "input_layernorm": ("attn_norm", HIDDEN),
-    "self_attn.attn_sub_norm": ("attn_sub_norm", HIDDEN),
-    "post_attention_layernorm": ("ffn_norm", HIDDEN),
-    "mlp.ffn_sub_norm": ("ffn_sub_norm", MLP),
+# Per model: the config values the engine depends on, and how the reference
+# applies the stored per-matrix scale. BitNet's AutoBitLinear multiplies the
+# integer product by it; the older BitLinear used by Falcon3 divides by it.
+# The AOT file always stores the multiplier.
+MODELS = {
+    "bitnet-2b": {
+        "contract": {
+            "architectures": ["BitNetForCausalLM"],
+            "hidden_size": 2560, "intermediate_size": 6912, "num_hidden_layers": 30,
+            "num_attention_heads": 20, "num_key_value_heads": 5,
+            "hidden_act": "relu2", "rms_norm_eps": 1e-5, "rope_theta": 500000.0,
+            "max_position_embeddings": 4096, "tie_word_embeddings": True, "vocab_size": 128256,
+            "quantization_config": {"quant_method": "bitnet", "linear_class": "autobitlinear",
+                                    "quantization_mode": "offline"},
+        },
+        "head_dim": 128, "sub_norms": True, "divide_by_scale": False,
+    },
+    "falcon3-10b": {
+        "contract": {
+            "architectures": ["LlamaForCausalLM"],
+            "hidden_size": 3072, "intermediate_size": 23040, "num_hidden_layers": 40,
+            "num_attention_heads": 12, "num_key_value_heads": 4, "head_dim": 256,
+            "hidden_act": "silu", "rms_norm_eps": 1e-6, "rope_theta": 1000042,
+            "max_position_embeddings": 32768, "tie_word_embeddings": False, "vocab_size": 131072,
+            "attention_bias": False, "mlp_bias": False, "eos_token_id": 11,
+            "quantization_config": {"modules_to_not_convert": ["lm_head"], "quant_method": "bitnet"},
+        },
+        "head_dim": 256, "sub_norms": False, "divide_by_scale": True,
+    },
 }
 
 
-def expected_tensors():
+def expected_tensors(model):
     """Checkpoint name -> (AOT name, dtype, shape, AOT type)."""
-    tensors = {
-        "model.embed_tokens.weight": ("token_embd.weight", "BF16", [VOCAB, HIDDEN], F16),
-        "model.norm.weight": ("output_norm.weight", "BF16", [HIDDEN], F32),
+    contract = model["contract"]
+    layers, hidden, mlp = contract["num_hidden_layers"], contract["hidden_size"], contract["intermediate_size"]
+    kv, vocab = contract["num_key_value_heads"] * model["head_dim"], contract["vocab_size"]
+    linear = {
+        "self_attn.q_proj": ("attn.q", hidden, hidden), "self_attn.k_proj": ("attn.k", kv, hidden),
+        "self_attn.v_proj": ("attn.v", kv, hidden), "self_attn.o_proj": ("attn.o", hidden, hidden),
+        "mlp.gate_proj": ("mlp.gate", mlp, hidden), "mlp.up_proj": ("mlp.up", mlp, hidden),
+        "mlp.down_proj": ("mlp.down", hidden, mlp),
     }
-    for layer in range(LAYERS):
+    norms = {"input_layernorm": ("attn_norm", hidden), "post_attention_layernorm": ("ffn_norm", hidden)}
+    if model["sub_norms"]:
+        norms.update({"self_attn.attn_sub_norm": ("attn_sub_norm", hidden), "mlp.ffn_sub_norm": ("ffn_sub_norm", mlp)})
+    tensors = {
+        "model.embed_tokens.weight": ("token_embd.weight", "BF16", [vocab, hidden], F16),
+        "model.norm.weight": ("output_norm.weight", "BF16", [hidden], F32),
+    }
+    if not contract["tie_word_embeddings"]:
+        tensors["lm_head.weight"] = ("output.weight", "BF16", [vocab, hidden], F16)
+    for layer in range(layers):
         prefix, target = f"model.layers.{layer}.", f"blk.{layer}."
-        for module, (name, size) in NORMS.items():
+        for module, (name, size) in norms.items():
             tensors[f"{prefix}{module}.weight"] = (f"{target}{name}.weight", "BF16", [size], F32)
-        for module, (name, rows, cols) in LINEAR.items():
+        for module, (name, rows, cols) in linear.items():
             # Packed with four output rows per byte.
             tensors[f"{prefix}{module}.weight"] = (f"{target}{name}.weight", "U8", [rows // 4, cols], TERNARY)
             tensors[f"{prefix}{module}.weight_scale"] = (f"{target}{name}.scale", "BF16", [1], F32)
@@ -105,9 +117,9 @@ def align(value):
     return (value + PAGE - 1) & -PAGE
 
 
-def convert(input_dir, output):
+def convert(input_dir, output, model):
     config = json.loads((input_dir / "config.json").read_text())
-    for key, expected in CONTRACT.items():
+    for key, expected in model["contract"].items():
         if key not in config or config[key] != expected:
             raise ValueError(f"unsupported config: {key}={config.get(key)!r}, expected {expected!r}")
     path = input_dir / "model.safetensors"
@@ -115,7 +127,7 @@ def convert(input_dir, output):
         header_size = struct.unpack("<Q", source.read(8))[0]
         header = json.loads(source.read(header_size))
         header.pop("__metadata__", None)
-        expected = expected_tensors()
+        expected = expected_tensors(model)
         if set(header) != set(expected):
             missing, extra = set(expected) - set(header), set(header) - set(expected)
             raise ValueError(f"checkpoint tensor contract mismatch (missing={sorted(missing)[:3]}, "
@@ -130,6 +142,11 @@ def convert(input_dir, output):
             raw = source.read(end - start)
             if kind == TERNARY:
                 payload = pack_rows(unpack_ternary(np.frombuffer(raw, dtype=np.uint8).reshape(shape))).tobytes()
+            elif target.endswith(".scale"):
+                scale = float(bf16(raw)[0])
+                if not scale > 0:
+                    raise ValueError(f"non-positive scale in {name}")
+                payload = np.array([1.0 / scale if model["divide_by_scale"] else scale], dtype="<f4").tobytes()
             else:
                 payload = bf16(raw).astype("<f2" if kind == F16 else "<f4").tobytes()
             entries.append({"target": target, "type": kind, "payload": payload})
@@ -155,11 +172,12 @@ def convert(input_dir, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--model", required=True, choices=sorted(MODELS))
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     try:
-        count, size = convert(args.input_dir, args.output)
+        count, size = convert(args.input_dir, args.output, MODELS[args.model])
     except (OSError, ValueError, KeyError) as error:
         raise SystemExit(f"Conversion failed: {error}") from error
     print(f"Export completed: {args.output} ({count} tensors, {size / 1e9:.2f} GB)")
