@@ -119,23 +119,31 @@ for this model. On the per-token path one oracle prompt diverged from the
 reference after 23 matching tokens, at a step where the reference scored the
 engine's token 0.23 logits below its own choice.
 
-### Granite 4.2 8B (dense, FP16)
+### Granite 4.2 8B and 30B (dense, FP16)
 
 Fresh greedy backends were run one at a time on an M5 Max with the
 repeated-sentence prompt (1,448 prompt tokens with this tokenizer and chat
-template), a 128-token generation cap, and `--shutdown-on-complete`. The weight
-file was already in memory. The engine matched Hugging Face greedy token IDs on
-five oracle prompts (`make test_granite_oracle`).
+template) and `--shutdown-on-complete`; the generation cap was 128 tokens for
+the 8B and 64 for the 30B. The weight files were already in memory.
 
-| Trial | Prefill (tok/s) | Decode (tok/s) |
-| --- | ---: | ---: |
-| 1 | 1,120.82 | 26.35 |
-| 2 | 1,101.43 | 25.57 |
-| 3 | 1,102.09 | 26.58 |
+| Size | Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| 8B | 1 | 1,120.82 | 26.35 |
+| 8B | 2 | 1,101.43 | 25.57 |
+| 8B | 3 | 1,102.09 | 26.58 |
+| 30B | 1 | 358.46 | 7.52 |
+| 30B | 2 | 386.73 | 7.92 |
+| 30B | 3 | 385.10 | 7.85 |
+
+Both sizes were compared with Hugging Face greedy token IDs on five oracle
+prompts (`make test_granite_8b_oracle`, `make test_granite_30b_oracle`). The 8B
+matched on all five. The 30B matched on four; on the fifth it diverged after 13
+matching tokens at a step where the reference scored the two tokens exactly
+equal.
 
 The kernels are the DeepSeek-R1 FP16 ones with new sizes; nothing has been
-tuned for this model. Decode reads the 16.4 GB of layer and output weights once
-per token, so about 26 tok/s is roughly 430 GB/s of memory traffic.
+tuned for these models. Decode reads all layer and output weights once per
+token; the backend reported 410-435 GB/s of memory traffic for either size.
 
 ### FP16, Q8_0, and Q4_K_M comparison
 

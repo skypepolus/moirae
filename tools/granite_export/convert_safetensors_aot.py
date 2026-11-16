@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert Granite 4.2 8B BF16 Safetensors into Moirae FP16 AOT weights.
+"""Convert Granite 4.2 8B or 30B BF16 Safetensors into Moirae FP16 AOT weights.
 
 Granite uses the same tensor layout as the Qwen-shaped converter, without
 attention biases, so this reuses it with Granite's expected configuration.
@@ -16,12 +16,9 @@ base.EXPECTED_CONFIG = {
     "architectures": ["GraniteForCausalLM"],
     "model_type": "granite",
     "hidden_size": 4096,
-    "intermediate_size": 12800,
-    "num_hidden_layers": 40,
     "num_attention_heads": 32,
     "num_key_value_heads": 8,
     "vocab_size": 100352,
-    "rope_theta": 10000000,
     "rms_norm_eps": 1e-5,
     "attention_bias": False,
     "mlp_bias": False,
@@ -33,14 +30,21 @@ base.EXPECTED_CONFIG = {
     "residual_multiplier": 1.0,
 }
 base.TENSORS_PER_LAYER = 9
+# Per-size values; they must agree with include/granite_config.h.
+SIZES = {
+    "8b": {"intermediate_size": 12800, "num_hidden_layers": 40, "rope_theta": 10000000},
+    "30b": {"intermediate_size": 32768, "num_hidden_layers": 64, "rope_theta": 50000000},
+}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--size", required=True, choices=sorted(SIZES))
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
     args = parser.parse_args()
+    base.EXPECTED_CONFIG.update(SIZES[args.size])
     try:
         base.convert(args.input_dir, args.output, args.chunk_mib * 1024 * 1024)
     except (OSError, ValueError) as error:
