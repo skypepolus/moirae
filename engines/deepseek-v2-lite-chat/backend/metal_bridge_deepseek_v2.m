@@ -139,7 +139,7 @@ void deepseek_v2_moe_q8(void *out, void *intermediate, void *in, void *weights, 
     start(); [encoder setBuffer:(__bridge id)intermediate offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)in offset:0 atIndex:1]; [encoder setBuffer:(__bridge id)weights offset:0 atIndex:2]; [encoder setBuffer:(__bridge id)ids offset:0 atIndex:3]; [encoder setBuffer:(__bridge id)offsets offset:0 atIndex:4]; [encoder setBytes:&layer length:4 atIndex:5]; dispatch(moe_gate_up_q8, DEEPSEEK_V2_ACTIVE_EXPERTS * DEEPSEEK_V2_MOE_INTERMEDIATE);
     [encoder setBuffer:(__bridge id)out offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)intermediate offset:0 atIndex:1]; [encoder setBuffer:(__bridge id)weights offset:0 atIndex:2]; [encoder setBuffer:(__bridge id)ids offset:0 atIndex:3]; [encoder setBuffer:(__bridge id)route_weights offset:0 atIndex:4]; [encoder setBuffer:(__bridge id)offsets offset:0 atIndex:5]; [encoder setBytes:&layer length:4 atIndex:6]; dispatch_rows(moe_down_q8, DEEPSEEK_V2_HIDDEN);
 }
-void deepseek_v2_argmax(void *o, void *l, uint32_t n) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)l offset:0 atIndex:1]; [encoder setBytes:&n length:4 atIndex:2]; dispatch(argmax,1); }
+void deepseek_v2_argmax(void *o, void *l, uint32_t n) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)l offset:0 atIndex:1]; [encoder setBytes:&n length:4 atIndex:2]; dispatch_rows(argmax,1); }
 
 void deepseek_v2_embed_k(void *o, void *w, uint64_t off, uint32_t token, uint32_t type) {
     start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)w offset:off atIndex:1];

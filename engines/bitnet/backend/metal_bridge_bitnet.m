@@ -50,11 +50,18 @@ void *bn_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; 
 
 void bn_metal_wait(void) {
     if (encoder) { [encoder endEncoding]; encoder = nil; }
-    if (command) { [command commit]; [command waitUntilCompleted]; command = nil; }
+    if (command) {
+        [command commit]; [command waitUntilCompleted];
+        if (command.status == MTLCommandBufferStatusError) {
+            NSLog(@"[BitNet] GPU command buffer failed: %@", command.error.localizedDescription);
+            exit(1);
+        }
+        command = nil;
+    }
 }
 
 void bn_run(BnKernel kernel, const BnBinding *bindings, uint32_t binding_count,
-            const BnParams *parameters, uint64_t count) {
+            const BnParams *parameters, uint64_t x, uint64_t y) {
     if (!command) command = [queue commandBuffer];
     if (!encoder) encoder = [command computeCommandEncoder];
     for (uint32_t i = 0; i < binding_count; ++i)
@@ -64,8 +71,8 @@ void bn_run(BnKernel kernel, const BnBinding *bindings, uint32_t binding_count,
     [encoder setComputePipelineState:pso[kernel]];
     uint32_t width = kernels[kernel].group_width;
     if (width)
-        [encoder dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
     else
-        [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
+        [encoder dispatchThreads:MTLSizeMake(x, y, 1)
            threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, pso[kernel].maxTotalThreadsPerThreadgroup), 1, 1)];
 }

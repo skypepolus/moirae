@@ -14,12 +14,13 @@ typedef enum {
 
 /* Mirrors Params in bitnet.metal; bound at buffer index 8. */
 typedef struct {
-    uint64_t position;  /* token position, or number of visible tokens */
+    uint64_t position;  /* position of the chunk's first token */
     uint32_t n;         /* vector length */
     uint32_t rows, cols;
-    uint32_t layer;     /* layer, or token ID for the embedding */
+    uint32_t layer;
     float scale;
     float eps;
+    uint32_t tokens;    /* tokens in the chunk */
 } BnParams;
 
 typedef struct {
@@ -32,9 +33,9 @@ void *bn_metal_bind(void *pointer, size_t length);
 void *bn_metal_allocate(size_t length);
 void *bn_metal_contents(void *buffer);
 void bn_metal_wait(void);
-/* `count` is the number of threads, or of threadgroups for the kernels that
- * reduce across a threadgroup. */
+/* `x` by `y` is the grid of threads, or of threadgroups for the kernels that
+ * reduce across a threadgroup; `y` is the chunk's token count where it is not 1. */
 void bn_run(BnKernel kernel, const BnBinding *bindings, uint32_t binding_count,
-            const BnParams *parameters, uint64_t count);
+            const BnParams *parameters, uint64_t x, uint64_t y);
 
 #endif

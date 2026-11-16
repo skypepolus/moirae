@@ -799,7 +799,11 @@ Falcon3's tokenizer splits punctuation runs and then isolates digits *after*
 the byte-level step, so a digit-like byte is split off even inside a
 multi-byte character; `shared/moirae_bpe.c` reproduces this.
 
-Prompts are processed one token at a time; there is no batched prefill.
+Prompts are processed in chunks of up to 128 tokens
+(`MOIRAE_BITNET_PREFILL_CHUNK` lowers it; 1 is token by token) by the same
+kernels that decode, with results that do not depend on the chunk size. The
+kernels are built with `-fno-fast-math` so that they do not depend on how the
+compiler orders floating-point sums either.
 
 Correctness is checked against Hugging Face greedy decoding. The reference
 needs `accelerate`, and the capture runs it in FP32 with `torch.compile`

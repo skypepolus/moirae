@@ -402,11 +402,21 @@ kernel void gh_moe_out(device half *out [[buffer(0)]], device const half *interm
     if (lane == 0) out[row] = half(partial[0]);
 }
 
+/* One threadgroup; every lane scans a stride of the logits. Ties go to the lowest index. */
 kernel void gh_argmax(device uint *out [[buffer(0)]], device const half *logits [[buffer(1)]],
-                      constant Params &p [[buffer(8)]], uint lane [[thread_position_in_grid]]) {
+                      constant Params &p [[buffer(8)]], uint lane [[thread_index_in_threadgroup]],
+        uint width [[threads_per_threadgroup]]) {
+    threadgroup float best_value[256];
+    threadgroup uint best_index[256];
+    float best = -INFINITY; uint index = 0xFFFFFFFFu;
+    for (uint i = lane; i < p.n; i += width) if (float(logits[i]) > best) { best = float(logits[i]); index = i; }
+    best_value[lane] = best; best_index[lane] = index;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane) return;
-    float best = -INFINITY; uint index = 0;
-    for (uint i = 0; i < p.n; ++i) if (float(logits[i]) > best) { best = float(logits[i]); index = i; }
+    for (uint l = 1; l < width; ++l)
+        if (best_value[l] > best || (best_value[l] == best && best_index[l] < index)) {
+            best = best_value[l]; index = best_index[l];
+        }
     out[0] = index;
 }
 

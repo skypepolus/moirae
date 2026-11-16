@@ -36,57 +36,66 @@ void *map_readonly_aot_file(const char *, size_t *);
 
 #define TAG "[BitNet]"
 
+/* Prompt tokens processed per pass. Scratch buffers hold this many tokens. */
+#ifndef BN_PREFILL_CHUNK
+#define BN_PREFILL_CHUNK 128
+#endif
+
+/* Scratch buffers hold one vector per token of the current chunk. */
 typedef struct {
     void *weights, *cache;
     void *hidden, *norm, *mix;          /* FP32, hidden width */
     void *planes, *step;                /* bit planes of the current linears' 8-bit input, and its step size */
     void *q, *k, *v, *attention, *scores;
     void *gate, *up, *mlp, *mlp_norm;   /* FP32, MLP width */
-    void *logits, *token;
+    void *logits, *token, *ids;
+    uint32_t tokens;                    /* tokens in the chunk being processed */
     const BnWeights *model;
 } State;
 
 #define BIND(...) (BnBinding[]){__VA_ARGS__}, (uint32_t)(sizeof((BnBinding[]){__VA_ARGS__}) / sizeof(BnBinding))
 
 static void rmsnorm(State *s, void *out, void *in, uint64_t weight_offset, uint32_t n) {
-    BnParams p = {.n = n, .eps = BN_RMS_EPS};
-    bn_run(BN_K_RMSNORM, BIND({out, 0}, {in, 0}, {s->weights, weight_offset}), &p, 1);
+    BnParams p = {.n = n, .eps = BN_RMS_EPS, .tokens = s->tokens};
+    bn_run(BN_K_RMSNORM, BIND({out, 0}, {in, 0}, {s->weights, weight_offset}), &p, 1, s->tokens);
 }
 
 /* Quantizes `in` to 8 bits for the ternary products that follow. */
 static void quantize(State *s, void *in, uint32_t n) {
-    BnParams p = {.n = n};
-    bn_run(BN_K_QUANTIZE, BIND({s->planes, 0}, {s->step, 0}, {in, 0}), &p, 1);
+    BnParams p = {.n = n, .tokens = s->tokens};
+    bn_run(BN_K_QUANTIZE, BIND({s->planes, 0}, {s->step, 0}, {in, 0}), &p, 1, s->tokens);
 }
 
 /* out[rows] = ternary matrix x the most recently quantized vector of width cols. */
 static void linear(State *s, void *out, const BnTernary *matrix, uint32_t rows, uint32_t cols) {
-    BnParams p = {.rows = rows, .cols = cols / BN_MASK_BITS, .scale = matrix->scale};
+    BnParams p = {.rows = rows, .cols = cols / BN_MASK_BITS, .scale = matrix->scale, .tokens = s->tokens};
     bn_run(BN_K_GEMV_TERNARY, BIND({out, 0}, {s->planes, 0}, {s->step, 0}, {s->weights, matrix->weights.offset}),
-           &p, rows);
+           &p, s->tokens, rows);
 }
 
-static void add(void *a, void *b) {
-    BnParams p = {.n = BN_HIDDEN};
-    bn_run(BN_K_ADD, BIND({a, 0}, {b, 0}), &p, BN_HIDDEN);
+static void add(State *s, void *a, void *b) {
+    BnParams p = {.n = BN_HIDDEN * s->tokens};
+    bn_run(BN_K_ADD, BIND({a, 0}, {b, 0}), &p, p.n, 1);
 }
 
+/* Runs the chunk in s->hidden, whose first token is at `position`, through every layer. */
 static void forward(State *s, uint64_t position) {
     const BnWeights *w = s->model;
+    const uint32_t tokens = s->tokens;
     for (uint32_t layer = 0; layer < BN_LAYERS; ++layer) {
-        BnParams p = {.position = position, .layer = layer, .n = BN_MLP};
+        BnParams p = {.position = position, .layer = layer, .n = BN_MLP * tokens, .tokens = tokens};
         rmsnorm(s, s->norm, s->hidden, w->attention_norm[layer].offset, BN_HIDDEN);
         quantize(s, s->norm, BN_HIDDEN);
         linear(s, s->q, &w->q[layer], BN_HIDDEN, BN_HIDDEN);
         linear(s, s->k, &w->k[layer], BN_KV_WIDTH, BN_HIDDEN);
         linear(s, s->v, &w->v[layer], BN_KV_WIDTH, BN_HIDDEN);
-        bn_run(BN_K_ROPE, BIND({s->q, 0}, {s->k, 0}), &p, (BN_HEADS + BN_KV_HEADS) * (BN_HEAD_DIM / 2));
-        bn_run(BN_K_KV_APPEND, BIND({s->cache, 0}, {s->k, 0}, {s->v, 0}), &p, BN_KV_CACHE_VALUES);
-        p.position = position + 1;  /* visible tokens, including this one */
-        bn_run(BN_K_ATTENTION_SCORES, BIND({s->scores, 0}, {s->q, 0}, {s->cache, 0}), &p, BN_HEADS * p.position);
-        bn_run(BN_K_ATTENTION_SOFTMAX, BIND({s->scores, 0}), &p, BN_HEADS);
+        bn_run(BN_K_ROPE, BIND({s->q, 0}, {s->k, 0}), &p, (BN_HEADS + BN_KV_HEADS) * (BN_HEAD_DIM / 2), tokens);
+        bn_run(BN_K_KV_APPEND, BIND({s->cache, 0}, {s->k, 0}, {s->v, 0}), &p, BN_KV_CACHE_VALUES, tokens);
+        bn_run(BN_K_ATTENTION_SCORES, BIND({s->scores, 0}, {s->q, 0}, {s->cache, 0}), &p,
+               BN_HEADS * (position + tokens), tokens);
+        bn_run(BN_K_ATTENTION_SOFTMAX, BIND({s->scores, 0}), &p, BN_HEADS, tokens);
         bn_run(BN_K_ATTENTION_VALUES, BIND({s->attention, 0}, {s->scores, 0}, {s->cache, 0}), &p,
-               BN_HEADS * (BN_HEAD_DIM / 4));
+               BN_HEADS * (BN_HEAD_DIM / 4), tokens);
 #if BN_SUB_NORMS
         /* BitNet b1.58 normalizes again before the output projection. */
         rmsnorm(s, s->norm, s->attention, w->attention_sub_norm[layer].offset, BN_HIDDEN);
@@ -95,13 +104,13 @@ static void forward(State *s, uint64_t position) {
         quantize(s, s->attention, BN_HIDDEN);
 #endif
         linear(s, s->mix, &w->o[layer], BN_HIDDEN, BN_HIDDEN);
-        add(s->hidden, s->mix);
+        add(s, s->hidden, s->mix);
 
         rmsnorm(s, s->norm, s->hidden, w->ffn_norm[layer].offset, BN_HIDDEN);
         quantize(s, s->norm, BN_HIDDEN);
         linear(s, s->gate, &w->gate[layer], BN_MLP, BN_HIDDEN);
         linear(s, s->up, &w->up[layer], BN_MLP, BN_HIDDEN);
-        bn_run(BN_K_ACTIVATION, BIND({s->mlp, 0}, {s->gate, 0}, {s->up, 0}), &p, BN_MLP);
+        bn_run(BN_K_ACTIVATION, BIND({s->mlp, 0}, {s->gate, 0}, {s->up, 0}), &p, p.n, 1);
 #if BN_SUB_NORMS
         rmsnorm(s, s->mlp_norm, s->mlp, w->ffn_sub_norm[layer].offset, BN_MLP);
         quantize(s, s->mlp_norm, BN_MLP);
@@ -109,24 +118,32 @@ static void forward(State *s, uint64_t position) {
         quantize(s, s->mlp, BN_MLP);
 #endif
         linear(s, s->mix, &w->down[layer], BN_HIDDEN, BN_MLP);
-        add(s->hidden, s->mix);
+        add(s, s->hidden, s->mix);
     }
 }
 
-static void embed(State *s, uint32_t token) {
-    BnParams p = {.layer = token};
-    bn_run(BN_K_EMBED, BIND({s->hidden, 0}, {s->weights, s->model->token_embedding.offset}), &p, BN_HIDDEN);
+/* Starts a chunk of `count` tokens. The IDs are read when the GPU runs, so
+ * the previous chunk must have completed. */
+static void embed(State *s, const uint32_t *ids, uint32_t count) {
+    memcpy(bn_metal_contents(s->ids), ids, count * sizeof(uint32_t));
+    s->tokens = count;
+    BnParams p = {.tokens = count};
+    bn_run(BN_K_EMBED, BIND({s->hidden, 0}, {s->weights, s->model->token_embedding.offset}, {s->ids, 0}),
+           &p, BN_HIDDEN, count);
 }
 
 static MoiraeSampler sampler;
 
+/* Predicts the token after the last one of the current chunk. */
 static uint32_t next_token(State *s) {
-    rmsnorm(s, s->norm, s->hidden, s->model->output_norm.offset, BN_HIDDEN);
+    BnParams n = {.n = BN_HIDDEN, .eps = BN_RMS_EPS, .tokens = 1};
+    bn_run(BN_K_RMSNORM, BIND({s->norm, 0}, {s->hidden, (uint64_t)(s->tokens - 1) * BN_HIDDEN * sizeof(float)},
+                              {s->weights, s->model->output_norm.offset}), &n, 1, 1);
     /* The output projection is full precision (the embedding matrix when tied). */
     BnParams p = {.rows = BN_VOCAB, .cols = BN_HIDDEN, .n = BN_VOCAB};
-    bn_run(BN_K_GEMV_F16, BIND({s->logits, 0}, {s->norm, 0}, {s->weights, s->model->output.offset}), &p, BN_VOCAB);
+    bn_run(BN_K_GEMV_F16, BIND({s->logits, 0}, {s->norm, 0}, {s->weights, s->model->output.offset}), &p, BN_VOCAB, 1);
     /* The sampler reads the logits itself. */
-    if (!MOIRAE_SAMPLING) bn_run(BN_K_ARGMAX, BIND({s->token, 0}, {s->logits, 0}), &p, 1);
+    if (!MOIRAE_SAMPLING) bn_run(BN_K_ARGMAX, BIND({s->token, 0}, {s->logits, 0}), &p, 1, 1);
     bn_metal_wait();
     if (MOIRAE_SAMPLING) return moirae_sampler_pick(&sampler, bn_metal_contents(s->logits), BN_VOCAB);
     return *(uint32_t *)bn_metal_contents(s->token);
@@ -173,7 +190,17 @@ int main(int argc, char **argv) {
     if (bn_map_weights(weight_map, weight_size, &model)) { fprintf(stderr, TAG " Invalid AOT weight contract.\n"); return 1; }
     if (bn_metal_init(MOIRAE_METALLIB_PATH)) return 1;
     int created = 0;
-    const size_t f = sizeof(float);
+    const size_t f = sizeof(float), c = BN_PREFILL_CHUNK * sizeof(float);
+    uint32_t chunk = BN_PREFILL_CHUNK;
+    const char *chunk_env = getenv("MOIRAE_BITNET_PREFILL_CHUNK");
+    if (chunk_env && *chunk_env) {
+        char *tail; unsigned long parsed = strtoul(chunk_env, &tail, 10);
+        if (*tail || !parsed || parsed > BN_PREFILL_CHUNK) {
+            fprintf(stderr, TAG " Invalid MOIRAE_BITNET_PREFILL_CHUNK; expected 1-%d.\n", BN_PREFILL_CHUNK);
+            return 1;
+        }
+        chunk = (uint32_t)parsed;
+    }
     size_t cache_bytes = (size_t)BN_LAYERS * BN_CONTEXT * BN_KV_CACHE_VALUES * f;
     if (prepare_temp_kv_cache_path(id, cache_path, sizeof(cache_path)) ||
         qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
@@ -182,12 +209,13 @@ int main(int argc, char **argv) {
     State s = {.weights = bn_metal_bind(weight_map, weight_size), .cache = bn_metal_bind(cache_map, cache_bytes),
                .model = &model};
     struct { void **buffer; size_t bytes; } buffers[] = {
-        {&s.hidden, BN_HIDDEN * f}, {&s.norm, BN_HIDDEN * f}, {&s.mix, BN_HIDDEN * f},
-        {&s.planes, BN_PLANES * (BN_MLP / BN_MASK_BITS) * sizeof(uint32_t)}, {&s.step, f},
-        {&s.q, BN_HIDDEN * f}, {&s.k, BN_KV_WIDTH * f}, {&s.v, BN_KV_WIDTH * f}, {&s.attention, BN_HIDDEN * f},
-        {&s.scores, (size_t)BN_HEADS * BN_CONTEXT * f},
-        {&s.gate, BN_MLP * f}, {&s.up, BN_MLP * f}, {&s.mlp, BN_MLP * f}, {&s.mlp_norm, BN_MLP * f},
+        {&s.hidden, BN_HIDDEN * c}, {&s.norm, BN_HIDDEN * c}, {&s.mix, BN_HIDDEN * c},
+        {&s.planes, BN_PLANES * (BN_MLP / BN_MASK_BITS) * BN_PREFILL_CHUNK * sizeof(uint32_t)}, {&s.step, c},
+        {&s.q, BN_HIDDEN * c}, {&s.k, BN_KV_WIDTH * c}, {&s.v, BN_KV_WIDTH * c}, {&s.attention, BN_HIDDEN * c},
+        {&s.scores, (size_t)BN_HEADS * BN_CONTEXT * c},
+        {&s.gate, BN_MLP * c}, {&s.up, BN_MLP * c}, {&s.mlp, BN_MLP * c}, {&s.mlp_norm, BN_MLP * c},
         {&s.logits, BN_VOCAB * sizeof(uint16_t)}, {&s.token, sizeof(uint32_t)},
+        {&s.ids, BN_PREFILL_CHUNK * sizeof(uint32_t)},
     };
     for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
         if (!(*buffers[i].buffer = bn_metal_allocate(buffers[i].bytes))) return 1;
@@ -234,11 +262,13 @@ int main(int argc, char **argv) {
         struct timespec generation_start, first_token_time, generation_end;
         uint64_t prompt_tokens = end - processed;
         clock_gettime(CLOCK_MONOTONIC, &generation_start);
-        for (; processed < end; ++processed, ++sequence) {
-            embed(&s, session.tokens[processed]);
+        while (processed < end) {
+            uint32_t count = end - processed < chunk ? (uint32_t)(end - processed) : chunk;
+            embed(&s, &session.tokens[processed], count);
             forward(&s, sequence);
-            /* Bound the work queued in one command buffer. */
-            if ((sequence & 7) == 7) bn_metal_wait();
+            processed += count; sequence += count;
+            /* The last chunk's command buffer is completed by next_token. */
+            if (processed < end) bn_metal_wait();
         }
         uint32_t generated = 0, limit = 512, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
@@ -253,7 +283,7 @@ int main(int argc, char **argv) {
             session.tokens[at] = token; atomic_store(&session.metadata->end_offset, at + 1);
             UDSControlFrame echo = {.cmd = UDS_CMD_ECHO_TOKEN, .session_id = id, .token_count = 1, .history_offset = at};
             if (send_control_frame(out, &echo) != sizeof(echo)) { result = 1; break; }
-            embed(&s, token);
+            embed(&s, &token, 1);
             forward(&s, sequence++); token = next_token(&s); ++generated; processed = at + 1;
         }
         eos = token == BN_EOS || token == BN_EOS_ALT;

@@ -813,7 +813,7 @@ $$($(1)_FP16):
 	mkdir -p $$@
 
 $$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include/bitnet_config.h | $$($(1)_FP16)
-	xcrun -sdk macosx metal -O3 -I./include -D$(3) -c $$< -o $$($(1)_FP16)/$(1).air
+	xcrun -sdk macosx metal -O3 -fno-fast-math -I./include -D$(3) -c $$< -o $$($(1)_FP16)/$(1).air
 	xcrun -sdk macosx metallib $$($(1)_FP16)/$(1).air -o $$@
 
 $$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \

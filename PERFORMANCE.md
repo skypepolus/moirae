@@ -185,9 +185,33 @@ template), a 256-token generation cap, and `--shutdown-on-complete`.
 | Bit masks and popcount, one thread per row | 1 | 70.97 | 61.53 |
 | Two-bit codes multiplied by 8-bit inputs, serial argmax | 1 | 172.50 | 70.15 |
 
-Prefill is per token (there is no batched prefill), so it is slower than the
-dense engines' batched prefill despite the much smaller model. Decode speed
-falls as the context grows; these figures are at about 1,440 to 1,700 tokens.
+Those figures predate chunked prefill, when the prompt was processed one
+token at a time. Decode speed falls as the context grows; these figures are
+at about 1,440 to 1,700 tokens.
+
+Every kernel now takes a chunk of tokens (128 by default,
+`MOIRAE_BITNET_PREFILL_CHUNK` to lower it), and decoding is the one-token
+case of the same kernels:
+
+| Model | Prefill before (tok/s) | Prefill now (tok/s) | Decode now (tok/s) |
+| --- | ---: | ---: | ---: |
+| BitNet b1.58 2B | ~249 | ~1,407 | ~158 |
+| Falcon3 10B 1.58bit | ~117 | ~361 | ~87.6 |
+
+Prefill is limited by the popcount work rather than by dispatch overhead: a
+chunk of 16 already reaches about 1,060 and 344 tok/s. Putting tokens along
+the thread-group grid's first axis, so neighbouring groups read the same
+weight row, was worth 8% (BitNet) and 40% (Falcon3) at a chunk of 64. A kernel
+that handled four tokens per thread group to load each mask once was 10%
+slower and was dropped.
+
+A token's arithmetic does not depend on the chunk size: chunks of 1, 7 and
+128 give the same oracle results on both models, and chunks of 1 and 64 gave
+bit-identical final hidden states over 35 steps. The kernels are built with
+`-fno-fast-math`. With fast-math, restructuring the kernels changed the final
+hidden state by about 0.015 and moved one oracle step, because the compiler
+reordered floating-point sums differently; without it the previous and the
+chunked code are bit-identical. It costs about 2% of decode speed.
 
 In the first version a decoded token took 14.3 ms: about 6.5 ms in an argmax
 over the 128,256 logits that ran on one GPU thread, 3.3 ms in the ternary
@@ -212,10 +236,11 @@ same way with a 1,442-token prompt and a 128-token generation cap.
 | 3 | 116.44 | 88.26 |
 
 Against Hugging Face greedy token IDs (FP32 reference on MPS) on five prompts
-(`make test_falcon3_oracle`), it matched on three, including the 1,442-token
-one. On the other two it diverged, once at the first generated token and once
-after 19 matching tokens, at steps where the reference scored the two tokens
-0.04 apart. Small numerical differences can move an activation across an
+(`make test_falcon3_oracle`), it matches on two, including the 1,442-token
+one. On the other three it diverges at near-ties: at the first generated
+token (margin 0.04), after 1 token (0.07) and after 15 tokens (0.10). Before
+the kernels were built without fast-math it matched on three, with
+divergences at margins of 0.04. Small numerical differences can move an activation across an
 8-bit rounding boundary, so near-ties are expected to resolve differently more
 often here than in the FP16 engines.
 
@@ -290,6 +315,23 @@ running the same quantized values written back as FP16 (`--as-fp16`):
 
 An independent decoder (the `gguf` Python package) reads the quantizer's
 blocks back with a relative error of about 7% for Q4_K and 1.9% for Q6_K.
+
+### Parallel argmax in the MoE and hybrid engines
+
+DeepSeek-V2-Lite, Kanana-2 and Granite 4.0 H Small picked the greedy token
+with one GPU thread scanning all the logits, about 5 ms per token. They now
+use the threadgroup-wide argmax of the ternary engine (ties still go to the
+lowest index). Decode at about 1.44K tokens of context, greedy, one run each;
+the earlier tables in this file predate the change:
+
+| Engine | FP16 before / after (tok/s) | Q4_K_M before / after (tok/s) |
+| --- | --- | --- |
+| DeepSeek-V2-Lite | 32.8 / 38.8 | 40.0 / 49.8 |
+| Kanana-2 30B | 20.0 / 22.5 | 22.5 / 26.2 |
+| Granite 4.0 H Small | 20.3 / 22.5 | 32.5 / 38.7 |
+
+The FP16 oracle results are unchanged (7/7 with one exact tie, 5/5 and 4/4).
+Builds with sampling enabled read the logits on the CPU and gain nothing.
 
 ### DeepSeek-R1-Distill-Llama-70B (dense, Q4_K_M)
 
