@@ -207,7 +207,7 @@ test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2
 # Requires the local AOT weights, vocabulary and oracles captured by
 # tools/deepseek_v2_export/capture_hf_oracle.py.
 test_deepseek_v2_oracle: deepseek_v2_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py
+	python3 tests/test_greedy_oracle.py
 
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
@@ -303,7 +303,7 @@ test_kanana_contract: tests/test_kanana_contract.c include/kanana_config.h | $(K
 # Requires the local AOT weights, vocabulary and oracles captured by
 # tools/kanana_export/capture_hf_oracle.py.
 test_kanana_oracle: kanana_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine kanana
+	python3 tests/test_greedy_oracle.py --engine kanana
 
 $(Q4_CPU_PIPELINE_DIR):
 	mkdir -p $@
@@ -574,10 +574,10 @@ test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c include/
 # The Qwen FP16 weights must be converted from the original Safetensors checkpoint:
 # the published FP16 GGUF holds slightly different weights and diverges at close calls.
 test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwen_session_create
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine qwen
+	python3 tests/test_greedy_oracle.py --engine qwen
 
 test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine deepseek-r1
+	python3 tests/test_greedy_oracle.py --engine deepseek-r1
 
 # ---- Dense GQA engine: Granite 4.2 8B/30B, DeepSeek-R1-Distill-Llama-70B, Qwen 2.5 72B ----
 SRC_GRANITE = engines/granite-4.2
@@ -687,10 +687,10 @@ $(eval $(call DENSE_RULES,granite_8b,GRANITE_8B,build/granite-4.2/8b,granite,$(S
 $(eval $(call DENSE_RULES,granite_30b,GRANITE_30B,build/granite-4.2/30b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,30b)))
 
 test_granite_8b_oracle: granite_8b_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-8b
+	python3 tests/test_greedy_oracle.py --engine granite-8b
 
 test_granite_30b_oracle: granite_30b_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-30b
+	python3 tests/test_greedy_oracle.py --engine granite-30b
 
 # Context sizes of the larger models. The KV cache is reserved up front (40 GB
 # for 131072 tokens), which together with Q8_0 weights is more than 128 GB allows.
@@ -783,7 +783,7 @@ granite_h_all: granite_h_backend granite_h_input_frontend granite_h_output_front
 	granite_h_session_create granite_h_session_status granite_h_shutdown
 
 test_granite_h_oracle: granite_h_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-h
+	python3 tests/test_greedy_oracle.py --engine granite-h
 
 .PHONY: granite_h_all granite_h_backend granite_h_input_frontend granite_h_output_frontend \
 	granite_h_session_create granite_h_session_status granite_h_shutdown test_granite_h_oracle
@@ -847,7 +847,7 @@ $(1)_all: $(1)_backend $(1)_input_frontend $(1)_output_frontend \
 	$(1)_session_create $(1)_session_status $(1)_shutdown
 
 test_$(1)_oracle: $(1)_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine $(1)
+	python3 tests/test_greedy_oracle.py --engine $(1)
 
 .PHONY: $(1)_all $(1)_backend $(1)_input_frontend $(1)_output_frontend \
 	$(1)_session_create $(1)_session_status $(1)_shutdown test_$(1)_oracle

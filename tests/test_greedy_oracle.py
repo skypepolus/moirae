@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end check of the MLA/MoE engines against Hugging Face oracles.
+"""End-to-end check of every engine against Hugging Face greedy oracles.
 
 For every oracle captured by tools/<engine>_export/capture_hf_oracle.py this
 runs the real input frontend, backend and output frontend, then compares the
@@ -144,10 +144,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=sorted(ENGINES), default="deepseek-v2")
     parser.add_argument("--precision", choices=("fp16", "q8_0", "q4_k_m"), default="fp16",
-                        help="backend precision (q4_k_m: Qwen and DeepSeek-R1 only); oracles are FP16, so "
+                        help="backend precision (the ternary engines have only fp16); oracles are FP16, so "
                              "quantized backends are expected to diverge")
     parser.add_argument("--weights", type=Path,
-                        help="AOT weight file for the 32B engines (default: the installed one)")
+                        help="AOT weight file for the engines with a weights_env (default: the installed one)")
     parser.add_argument("--oracle-dir", type=Path,
                         help="default: ~/.moirae/bin/<model>/oracles")
     parser.add_argument("--timeout", type=float, default=900)

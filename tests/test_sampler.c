@@ -62,9 +62,25 @@ int main(void) {
     }
     assert(differs);
 
+    /* Repetition penalty 2 on token 7: its negative logit doubles, 0.5 -> 0.25 before renormalizing. */
+    const uint32_t history[] = {7, 7, 5000};                    /* IDs beyond the vocabulary are ignored */
+    int counts[N] = {0};
+    s = make(1.0f, 0, 1.0f, 42); s.repetition_penalty = 2.0f;
+    for (int i = 0; i < 200000; ++i) ++counts[moirae_sampler_pick_penalized(&s, logits, N, history, 3)];
+    assert(fabs(counts[7] / 200000.0 - 0.25 / 0.75) < 0.01 && fabs(counts[400] / 200000.0 - 0.3 / 0.75) < 0.01);
+    /* A positive logit is divided instead: 2 and 1 become equal. */
+    set(7, 2.0f); set(400, 1.0f); set(999, -40.0f);
+    memset(counts, 0, sizeof(counts));
+    for (int i = 0; i < 200000; ++i) ++counts[moirae_sampler_pick_penalized(&s, logits, N, history, 3)];
+    assert(fabs(counts[7] / 200000.0 - 0.5) < 0.01);
+    /* No history, no penalty, and nothing is left over from the previous picks. */
+    frequencies(&s, f, 200000);
+    assert(fabs(f[7] - 0.731) < 0.01);
+
     /* The compiled-in settings reach the sampler; top-p is off unless defined. */
     moirae_sampler_start(&s, "[test]");
-    assert(MOIRAE_SAMPLING && s.temperature == 0.6f && s.top_k == 20 && s.top_p == 1.0f && s.state == 5);
+    assert(MOIRAE_SAMPLING && s.temperature == 0.6f && s.top_k == 20 && s.top_p == 1.0f && s.state == 5 &&
+           s.repetition_penalty == 1.0f);
     printf("test_sampler: passed\n");
     return 0;
 }

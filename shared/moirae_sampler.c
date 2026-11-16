@@ -14,6 +14,7 @@
 
 typedef struct { float logit; uint32_t token; } Candidate;
 static Candidate candidates[MAX_CANDIDATES];
+static uint8_t penalized[MAX_CANDIDATES];  /* tokens in the history, during one pick */
 
 uint64_t moirae_sampler_fresh_seed(void) {
     return ((uint64_t)time(NULL) << 20) ^ (uint64_t)getpid() ^ (uint64_t)clock();
@@ -41,12 +42,33 @@ static int by_logit(const void *a, const void *b) {
     return x->token < y->token ? -1 : x->token > y->token;
 }
 
+static inline float logit_of(const _Float16 *values, uint32_t i, float penalty) {
+    float v = (float)values[i];
+    if (penalized[i]) v = v > 0.0f ? v / penalty : v * penalty;
+    return v;
+}
+
 uint32_t moirae_sampler_pick(MoiraeSampler *s, const uint16_t *logits, uint32_t count) {
-    const _Float16 *values = (const _Float16 *)logits;
+    return moirae_sampler_pick_penalized(s, logits, count, NULL, 0);
+}
+
+static uint32_t pick(MoiraeSampler *s, const _Float16 *values, uint32_t count, float penalty);
+
+uint32_t moirae_sampler_pick_penalized(MoiraeSampler *s, const uint16_t *logits, uint32_t count,
+                                       const uint32_t *history, uint64_t history_count) {
+    float penalty = s->repetition_penalty;
+    int active = history && penalty > 0.0f && penalty != 1.0f && count <= MAX_CANDIDATES;
+    if (active) for (uint64_t i = 0; i < history_count; ++i) if (history[i] < count) penalized[history[i]] = 1;
+    uint32_t token = pick(s, (const _Float16 *)logits, count, penalty);
+    if (active) for (uint64_t i = 0; i < history_count; ++i) if (history[i] < count) penalized[history[i]] = 0;
+    return token;
+}
+
+static uint32_t pick(MoiraeSampler *s, const _Float16 *values, uint32_t count, float penalty) {
     float best = -INFINITY;
     uint32_t best_token = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        float v = (float)values[i];
+        float v = logit_of(values, i, penalty);
         if (v > best) { best = v; best_token = i; }
     }
     if (!(s->temperature > 0.0f) || !isfinite(best)) return best_token;
@@ -54,7 +76,7 @@ uint32_t moirae_sampler_pick(MoiraeSampler *s, const uint16_t *logits, uint32_t 
     float floor_logit = best - LOGIT_WINDOW * s->temperature;
     uint32_t n = 0;
     for (uint32_t i = 0; i < count && n < MAX_CANDIDATES; ++i) {
-        float v = (float)values[i];
+        float v = logit_of(values, i, penalty);
         if (v >= floor_logit) candidates[n++] = (Candidate){v, i};
     }
     qsort(candidates, n, sizeof(Candidate), by_logit);

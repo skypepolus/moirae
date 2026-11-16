@@ -5,7 +5,7 @@ Runs the original Hugging Face checkpoint in FP16 on the same prompt layout the
 Moirae input frontend produces and records the greedy token IDs.  Each step
 recomputes the full prefix without a KV cache.  The output format matches
 tools/deepseek_v2_export/capture_hf_oracle.py and is consumed by
-tests/test_deepseek_v2_greedy_oracle.py.
+tests/test_greedy_oracle.py.
 
 The capture refuses to run if the model's own chat template renders the
 conversation differently from the Moirae frontend.

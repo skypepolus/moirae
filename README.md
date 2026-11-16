@@ -387,7 +387,7 @@ within 0.4 logits; pass such a file with `--weights` to reproduce that. The
 Q8_0 and Q4_K_M weights still come from the published GGUF files.
 The capture stops if the model's chat
 template renders differently from the Moirae frontend. Oracles are FP16:
-`tests/test_deepseek_v2_greedy_oracle.py --precision q8_0` runs a quantized
+`tests/test_greedy_oracle.py --precision q8_0` runs a quantized
 backend against them, but quantized output is expected to diverge.
 
 Set `MOIRAE_DEEPSEEK_WEIGHTS` to use an AOT weight file outside the default
@@ -406,8 +406,8 @@ plain `make` uses them:
 
 | Model | `MOIRAE_TEMPERATURE` | `MOIRAE_TOP_P` | `MOIRAE_TOP_K` |
 | --- | --- | --- | --- |
-| Qwen 2.5 32B | 0.7 | 0.8 | 20 |
-| DeepSeek-R1-Distill-Qwen-32B | 0.6 | 0.95 | off |
+| Qwen 2.5 32B and 72B | 0.7 | 0.8 | 20 |
+| DeepSeek-R1-Distill-Qwen-32B and -Llama-70B | 0.6 | 0.95 | off |
 | DeepSeek-V2-Lite-Chat | 0.3 | off | off |
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
@@ -432,8 +432,16 @@ speed.
 
 The oracle test targets rebuild the backends greedy, so run `make` again
 afterwards to get the sampling build back. Benchmarks in
-[PERFORMANCE.md](PERFORMANCE.md) were measured with greedy decoding. Qwen also
-recommends a 1.05 repetition penalty, which Moirae does not implement.
+[PERFORMANCE.md](PERFORMANCE.md) were measured with greedy decoding.
+
+`MOIRAE_REPETITION_PENALTY` (1 is off) is applied before temperature, as in
+Hugging Face Transformers: the logit of every token already in the context,
+prompt included, is divided by it if positive and multiplied by it otherwise.
+Only the Qwen 32B, DeepSeek-R1 32B and dense (Granite 4.2, 70B, 72B) engines
+implement it; the others ignore the setting. Qwen 2.5 32B and 72B default to
+their recommended 1.05 and the rest to 1. It applies only when sampling, so
+greedy builds still match the reference oracles. Its effect on output quality
+has not been measured.
 
 Kanana's model card advises against greedy decoding because it can loop.
 
@@ -673,8 +681,7 @@ the tokenizer.
 `Qwen/Qwen2.5-72B-Instruct` (Qwen licence, not Apache 2.0) runs on the same
 engine: 80 layers, hidden size 8192, 64 query heads sharing 8 key/value
 heads, with q/k/v biases. It uses the Qwen 32B tokenizer, chat template and
-sampling defaults (0.7, top-p 0.8, top-k 20; the repetition penalty of 1.05
-is not implemented).
+sampling defaults (0.7, top-p 0.8, top-k 20, repetition penalty 1.05).
 
 Its MLP width, 29,568, is 115.5 K-quant blocks of 256 values, and the K-quant
 kernels need whole blocks per matrix row. The converter therefore pads the
@@ -889,7 +896,7 @@ stored, decoding uses Q8_0 kernels that multiply scale and bytes directly, and
 batched prefill first writes each Q8_0 matrix out as FP16 for the Metal 4
 matrix product. Q8_0 does not apply to the ternary engines.
 
-`tests/test_deepseek_v2_greedy_oracle.py --engine <name> --precision q8_0`
+`tests/test_greedy_oracle.py --engine <name> --precision q8_0`
 compares a Q8_0 backend with the FP16 oracles; quantized output may diverge
 from them. `--precision q8_0-as-fp16` in the same converters writes the
 quantized values back as FP16, so the FP16 backend can serve as a reference

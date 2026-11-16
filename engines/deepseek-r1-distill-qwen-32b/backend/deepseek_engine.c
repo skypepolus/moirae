@@ -245,16 +245,26 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
 
 static MoiraeSampler sampler;
 
-static uint32_t sample_next_token(QwenForwardState* s, void* logits, void* out_token_id) {
+/* Reads the argmax the GPU left in out_token_id, or samples from the logits.
+ * `history` is the context so far, for the repetition penalty. */
+static uint32_t pick_token(void* logits, void* out_token_id, const uint32_t* history, uint64_t history_count) {
+    uint32_t* token = (uint32_t*)metal_buffer_contents(out_token_id);
+    /* The next embedding reads this buffer, so a sampled token replaces the argmax. */
+    if (MOIRAE_SAMPLING) {
+        *token = moirae_sampler_pick_penalized(&sampler, metal_buffer_contents(logits), 152064,
+                                               history, history_count);
+    }
+    return *token;
+}
+
+static uint32_t sample_next_token(QwenForwardState* s, void* logits, void* out_token_id,
+                                  const uint32_t* history, uint64_t history_count) {
     metal_dispatch_gemv_offset(logits, s->norm_out, 0, s->mtl_weights_buffer,
                                s->model_weights->lm_head.offset, 5120, 152064, 
                                0, 0, s->model_weights->lm_head.ggml_type);
     metal_dispatch_argmax(out_token_id, logits, 152064);
     metal_commit_and_wait();
-    uint32_t* token = (uint32_t*)metal_buffer_contents(out_token_id);
-    /* The next embedding reads this buffer, so a sampled token replaces the argmax. */
-    if (MOIRAE_SAMPLING) *token = moirae_sampler_pick(&sampler, metal_buffer_contents(logits), 152064);
-    return *token;
+    return pick_token(logits, out_token_id, history, history_count);
 }
 
 static char kv_path[QWEN_SESSION_KV_PATH_SIZE];
@@ -601,7 +611,9 @@ int main(int argc, char** argv) {
             if (processed_history_end == prefill_end &&
                 current_seq_len < session.metadata->context_limit) {
                 if (chunk_tokens == 1) {
-                    next_token = sample_next_token(&fstate, logits, out_token_id);
+                    next_token = sample_next_token(&fstate, logits, out_token_id,
+                                                   &session.tokens[context_start_offset],
+                                                   processed_history_end - context_start_offset);
                 } else {
                     uint64_t final_norm_offset =
                         (uint64_t)(chunk_tokens - 1) * 5120 * sizeof(uint16_t);
@@ -621,7 +633,8 @@ int main(int argc, char** argv) {
                         goto backend_cleanup;
                     }
 #endif
-                    next_token = *(uint32_t*)metal_buffer_contents(out_token_id);
+                    next_token = pick_token(logits, out_token_id, &session.tokens[context_start_offset],
+                                            processed_history_end - context_start_offset);
                 }
                 has_next_token = 1;
             }
@@ -708,7 +721,9 @@ int main(int argc, char** argv) {
             metal_barrier();
             forward_transformer_layers(&fstate, current_seq_len,
                                        output_offset);
-            next_token = sample_next_token(&fstate, logits, out_token_id);
+            next_token = sample_next_token(&fstate, logits, out_token_id,
+                                           &session.tokens[context_start_offset],
+                                           output_offset + 1 - context_start_offset);
             current_seq_len++;
             processed_history_end = output_offset + 1;
             generated_tokens++;
