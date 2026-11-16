@@ -59,7 +59,21 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_KANANA_CHAT_TEMPLATE
+#if MOIRAE_GRANITE_CHAT_TEMPLATE
+    /* ChatML with the empty system block the model's chat template always emits. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|im_start|>""\x1A" "\x1E""system\n""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
+#if MOIRAE_GRANITE_THINKING
+            "\x1D""<think>""\x1A" "\x1E""\n""\x1A"
+#else
+            "\x1D""<think>""\x1A" "\x1D""</think>""\x1A"
+#endif
+            "\x03",
+            prompt);
+#elif MOIRAE_KANANA_CHAT_TEMPLATE
     /* ChatML without a default system message, as in the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"

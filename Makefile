@@ -80,6 +80,8 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 	kanana_all kanana_contract kanana_kernels kanana_backend kanana_input_frontend kanana_output_frontend \
 	kanana_session_create kanana_session_status kanana_shutdown test_kanana_contract test_kanana_oracle \
 	test_deepseek_session \
+	granite_all granite_backend granite_input_frontend granite_output_frontend \
+	granite_session_create granite_session_status granite_shutdown test_granite_oracle \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
 	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache \
@@ -538,6 +540,85 @@ test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwe
 test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
 	python3 tests/test_deepseek_v2_greedy_oracle.py --engine deepseek-r1
 
+# ---- Granite 4.2 8B (dense GQA transformer, FP16) ----
+GRANITE_BUILD_DIR = build/granite-4.2/8b
+# 1 opens a <think> block (the model's default); 0 makes it answer directly.
+GRANITE_THINKING ?= 1
+GRANITE_FP16_DIR = $(GRANITE_BUILD_DIR)/fp16
+SRC_GRANITE = engines/granite-4.2
+GRANITE_KERNEL_DIR = $(SRC_GRANITE)/kernels
+GRANITE_KERNEL_SOURCES = $(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+	$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
+	$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+	$(GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal include/granite_config.h
+GRANITE_METAL_FLAGS = -O3 -I$(GRANITE_KERNEL_DIR) -I./include
+GRANITE_BACKEND_SOURCES = $(SRC_GRANITE)/backend/granite_engine.c \
+	$(SRC_GRANITE)/backend/granite_weights.c \
+	$(SRC_GRANITE)/backend/metal_bridge_granite.m \
+	$(SRC_GRANITE)/backend/granite_precision_fp16.c \
+	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+GRANITE_CFLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-8b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/8b\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$(GRANITE_THINKING) \
+	-DMOIRAE_METALLIB_PATH=\"$(GRANITE_FP16_DIR)/granite_kernels.metallib\" \
+	-DMOIRAE_METALLIB_METAL4_PATH=\"$(GRANITE_FP16_DIR)/granite_kernels_metal4.metallib\" \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GRANITE_WEIGHTS\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"8b\"
+
+$(GRANITE_FP16_DIR):
+	mkdir -p $@
+
+$(GRANITE_FP16_DIR)/granite_kernels.metallib: $(GRANITE_KERNEL_SOURCES) | $(GRANITE_FP16_DIR)
+	xcrun -sdk macosx metal $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(GRANITE_FP16_DIR)/granite_attention.air
+	xcrun -sdk macosx metal $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(GRANITE_FP16_DIR)/granite_gemm_common.air
+	xcrun -sdk macosx metal $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $(GRANITE_FP16_DIR)/granite_gemm_fp16.air
+	xcrun -sdk macosx metallib $(GRANITE_FP16_DIR)/granite_attention.air $(GRANITE_FP16_DIR)/granite_gemm_common.air $(GRANITE_FP16_DIR)/granite_gemm_fp16.air -o $@
+
+$(GRANITE_FP16_DIR)/granite_kernels_metal4.metallib: $(GRANITE_KERNEL_SOURCES) | $(GRANITE_FP16_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(GRANITE_FP16_DIR)/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(GRANITE_FP16_DIR)/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(GRANITE_METAL_FLAGS) -c $(GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $(GRANITE_FP16_DIR)/granite_gemm_fp16_metal4.air
+	xcrun -sdk macosx metallib $(GRANITE_FP16_DIR)/granite_attention_metal4.air $(GRANITE_FP16_DIR)/granite_gemm_common_metal4.air $(GRANITE_FP16_DIR)/granite_gemm_fp16_metal4.air -o $@
+
+$(GRANITE_FP16_DIR)/granite_backend: $(GRANITE_BACKEND_SOURCES) include/granite_config.h \
+		include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
+		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		$(GRANITE_FP16_DIR)/granite_kernels.metallib \
+		$(GRANITE_FP16_DIR)/granite_kernels_metal4.metallib | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) $(LDFLAGS) $(GRANITE_BACKEND_SOURCES) -o $@
+
+granite_backend: $(GRANITE_FP16_DIR)/granite_backend
+
+granite_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) $< shared/qwen_session.c -o $(GRANITE_BUILD_DIR)/granite_session_create
+
+granite_session_status: tools/qwen_session_status.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) $< shared/qwen_session.c -o $(GRANITE_BUILD_DIR)/granite_session_status
+
+granite_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $(GRANITE_BUILD_DIR)/granite_shutdown
+
+granite_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(SRC_GRANITE)/frontend/granite_tokens.c include/qwen_model_config.h | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/input_qwen.c $(SRC_GRANITE)/frontend/granite_tokens.c \
+		$(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/qwen_session.c -o $(GRANITE_BUILD_DIR)/granite_input_frontend
+
+granite_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(SRC_GRANITE)/frontend/granite_tokens.c include/qwen_model_config.h | $(GRANITE_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/output_qwen.c $(SRC_GRANITE)/frontend/granite_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(GRANITE_BUILD_DIR)/granite_output_frontend
+
+granite_all: granite_backend granite_input_frontend granite_output_frontend \
+	granite_session_create granite_session_status granite_shutdown
+
+test_granite_oracle: granite_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite
+
+
 SAMPLER_TEST_CFLAGS = $(filter-out -DMOIRAE_%,$(CFLAGS))
 test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae_sampler.h
 	mkdir -p build
@@ -547,7 +628,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
-test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE
@@ -566,7 +647,8 @@ $(DEEPSEEK_FP16_DIR)/deepseek_backend \
 	$(Q4_K64_DIR)/qwen_backend_validate \
 	$(Q4_K_M_DIR)/qwen_backend \
 	$(Q4_K_M_DIR)/qwen_backend_validate \
-	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP)
+	$(Q8_0_DIR)/qwen_backend \
+	$(GRANITE_FP16_DIR)/granite_backend: $(SAMPLING_STAMP)
 
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
@@ -660,6 +742,7 @@ qwen_kernels: qwen_kernels_fp16
 clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
 	rm -rf $(KANANA_BUILD_DIR)
+	rm -rf build/granite-4.2
 	rm -f build/bpe_tokenize_cli build/test_sampler $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \

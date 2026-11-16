@@ -119,6 +119,24 @@ for this model. On the per-token path one oracle prompt diverged from the
 reference after 23 matching tokens, at a step where the reference scored the
 engine's token 0.23 logits below its own choice.
 
+### Granite 4.2 8B (dense, FP16)
+
+Fresh greedy backends were run one at a time on an M5 Max with the
+repeated-sentence prompt (1,448 prompt tokens with this tokenizer and chat
+template), a 128-token generation cap, and `--shutdown-on-complete`. The weight
+file was already in memory. The engine matched Hugging Face greedy token IDs on
+five oracle prompts (`make test_granite_oracle`).
+
+| Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| 1 | 1,120.82 | 26.35 |
+| 2 | 1,101.43 | 25.57 |
+| 3 | 1,102.09 | 26.58 |
+
+The kernels are the DeepSeek-R1 FP16 ones with new sizes; nothing has been
+tuned for this model. Decode reads the 16.4 GB of layer and output weights once
+per token, so about 26 tok/s is roughly 430 GB/s of memory traffic.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

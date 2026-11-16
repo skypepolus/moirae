@@ -205,7 +205,8 @@ def main():
         tok_content = item.get("content")
         tok_id = item.get("id")
         if tok_content is not None and tok_id is not None:
-            if is_control_token(tok_content):
+            # Special tokens without angle brackets (Granite's "[INST]") are controls too.
+            if is_control_token(tok_content) or item.get("special"):
                 control_tokens[tok_content] = tok_id
                 raw_vocab.pop(tok_content, None)
             else:

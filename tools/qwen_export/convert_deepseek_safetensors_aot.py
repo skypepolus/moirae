@@ -20,6 +20,7 @@ PAGE_SIZE_BYTES = 16384
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 HEADER_SIZE = 32
+TENSORS_PER_LAYER = 12  # 9 weights plus q/k/v biases
 TENSOR_ENTRY_SIZE = 64
 EXPECTED_CONFIG = {
     "architectures": ["Qwen2ForCausalLM"],
@@ -114,7 +115,8 @@ def read_safetensors_header(path: Path) -> dict:
             header = json.loads(file.read(header_size))
         except json.JSONDecodeError as error:
             raise ValueError(f"{path} has invalid Safetensors JSON") from error
-    if header.get("__metadata__", {}).get("format") != "pt":
+    # Some checkpoints (Granite) omit the metadata block; reject only a wrong format.
+    if (header.get("__metadata__") or {}).get("format", "pt") != "pt":
         raise ValueError(f"{path} is not a PyTorch Safetensors file")
     return header
 
@@ -167,7 +169,7 @@ def read_layout(input_dir: Path) -> list[dict]:
     targets = [entry["target_name"] for entry in layout]
     if len(targets) != len(set(targets)):
         raise ValueError("Multiple source tensors map to the same Moirae tensor")
-    expected_count = 3 + EXPECTED_CONFIG["num_hidden_layers"] * 12
+    expected_count = 3 + EXPECTED_CONFIG["num_hidden_layers"] * TENSORS_PER_LAYER
     if len(layout) != expected_count:
         raise ValueError(f"Expected {expected_count} tensors, found {len(layout)}")
     return sorted(layout, key=lambda entry: entry["target_name"])

@@ -37,7 +37,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16
+* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B in FP16
 
 
 * **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
@@ -410,6 +410,7 @@ plain `make` uses them:
 | DeepSeek-R1-Distill-Qwen-32B | 0.6 | 0.95 | off |
 | DeepSeek-V2-Lite-Chat | 0.3 | off | off |
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
+| Granite 4.2 8B | 1.0 | 0.95 | off |
 
 Override any of them through `make`; the rest keep their defaults:
 
@@ -537,6 +538,58 @@ The capture uses the reference's plain ("eager") attention, because its default
 attention path fails on this model with Transformers 4.57.6. The model card
 advises against greedy decoding; see [Sampling](#sampling) for its recommended
 settings.
+
+## Granite 4.2 8B (FP16, 131K)
+
+`engines/granite-4.2` is a dedicated engine for `ibm-granite/granite-4.2-8b`
+(Apache 2.0), a dense transformer close to Qwen 2.5: 40 layers, hidden size
+4096, 32 query heads sharing 8 key/value heads, MLP width 12,800, vocabulary
+100,352 and RoPE base 10,000,000. It differs from Qwen in having no attention
+biases and in scaling attention scores by 1/128 (the checkpoint's
+`attention_multiplier`) instead of 1/sqrt(128). The engine is a copy of the
+DeepSeek-R1 FP16 engine with its dimensions taken from
+`include/granite_config.h`.
+
+```bash
+python3 tools/granite_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/granite-4.2-8b \
+  --output ~/.moirae/bin/granite-4.2/8b/fp16/qwen_weights_aot.bin
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/granite-4.2-8b/tokenizer.json \
+  --output ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.2/frontend/granite_tokens.c
+make granite_all
+
+SESSION_ID=$(./build/granite-4.2/8b/granite_session_create)
+./build/granite-4.2/8b/granite_output_frontend --session-id "$SESSION_ID" &
+./build/granite-4.2/8b/fp16/granite_backend --session-id "$SESSION_ID" &
+./build/granite-4.2/8b/granite_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
+```
+
+The converter checks the configuration and all 363 tensors before writing the
+17.6 GB AOT file. Set `MOIRAE_GRANITE_WEIGHTS` to use a weight file elsewhere.
+
+The prompt follows the model's chat template: an empty system block, the user
+turn, then an assistant turn that opens a `<think>` block, so the model reasons
+before it answers. Build with `make granite_all GRANITE_THINKING=0` to have it
+answer directly; that prompt matches the template's `enable_thinking=False`
+rendering token for token, but its output has not been oracle-tested. The
+template's low-effort mode, tools, and its removal of earlier turns' reasoning
+from the history are not implemented.
+
+Correctness is checked against Hugging Face greedy decoding in thinking mode:
+
+```bash
+python3 tools/qwen_export/capture_hf_oracle.py --engine granite \
+  --model-dir ~/.moirae/models/granite-4.2-8b \
+  --output ~/.moirae/bin/granite-4.2/8b/oracles/hello.npz \
+  --prompt 'Hello' --max-new-tokens 24
+make test_granite_oracle
+```
+
+IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
+engine's [sampling](#sampling) defaults. Only FP16 and the 8B size are built;
+the 30B has the same architecture but is not yet supported.
 
 ## Measured Performance
 

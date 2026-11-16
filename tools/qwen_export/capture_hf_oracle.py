@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a greedy-decoding oracle for the Qwen 2.5 32B or DeepSeek-R1 32B engine.
+"""Capture a greedy-decoding oracle for the Qwen 2.5, DeepSeek-R1 or Granite 4.2 engine.
 
 Runs the original Hugging Face checkpoint in FP16 on the same prompt layout the
 Moirae input frontend produces and records the greedy token IDs.  Each step
@@ -34,6 +34,13 @@ ENGINES = {
         "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>{prompt}"
         "<\uff5cAssistant\uff5c><think>\n",
         (151643,),
+    ),
+    # Thinking mode, the template's default; the frontend opens the <think> block.
+    "granite": (
+        [],
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n",
+        (100257,),
     ),
 }
 

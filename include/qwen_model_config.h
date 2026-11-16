@@ -39,6 +39,15 @@
 #define MOIRAE_KANANA_CHAT_TEMPLATE 0
 #endif
 
+#ifndef MOIRAE_GRANITE_CHAT_TEMPLATE
+#define MOIRAE_GRANITE_CHAT_TEMPLATE 0
+#endif
+
+/* Granite only: 1 opens a <think> block (the model's default), 0 answers directly. */
+#ifndef MOIRAE_GRANITE_THINKING
+#define MOIRAE_GRANITE_THINKING 1
+#endif
+
 #ifndef MOIRAE_METALLIB_PATH
 #define MOIRAE_METALLIB_PATH "build/qwen2.5/32b/fp16/qwen_kernels.metallib"
 #endif

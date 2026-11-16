@@ -1,0 +1,834 @@
+#import <Foundation/Foundation.h>
+#include "granite_config.h"
+#import <Metal/Metal.h>
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+#import <dispatch/dispatch.h>
+#include "qwen_cpu_q4_dequant.h"
+#endif
+#include <stdlib.h>
+#include <string.h>
+#include "metal_bridge.h"
+#include "qwen_precision.h"
+
+static id<MTLDevice> device = nil;
+static id<MTLCommandQueue> command_queue = nil;
+static id<MTLCommandBuffer> active_cmd_buf = nil;
+static id<MTLComputeCommandEncoder> active_encoder = nil;
+
+// Forward-declare ensure_encoder to prevent implicit declaration errors
+static void ensure_encoder(void);
+
+// Pipeline States (Single Token)
+static id<MTLComputePipelineState> pso_embed = nil;
+static id<MTLComputePipelineState> pso_rmsnorm = nil;
+static id<MTLComputePipelineState> pso_rope = nil;
+static id<MTLComputePipelineState> pso_kv_append = nil;
+static id<MTLComputePipelineState> pso_gqa_scores = nil;
+static id<MTLComputePipelineState> pso_gqa_softmax = nil;
+static id<MTLComputePipelineState> pso_gqa_values = nil;
+static id<MTLBuffer> gqa_scores = nil;
+static id<MTLComputePipelineState> pso_gemv = nil;
+static id<MTLComputePipelineState> pso_swiglu = nil;
+static id<MTLComputePipelineState> pso_residual_add = nil;
+static id<MTLComputePipelineState> pso_argmax = nil;
+static id<MTLComputePipelineState> pso_bias_add_f32 = nil;
+static id<MTLComputePipelineState> pso_bias_add_f16 = nil;
+static id<MTLComputePipelineState> pso_fused_res_rmsnorm = nil;
+
+// Pipeline States (Batched Pre-fill)
+static id<MTLComputePipelineState> pso_embed_batched = nil;
+static id<MTLComputePipelineState> pso_gemm_batched = nil;
+static id<MTLComputePipelineState> pso_gemm_batched_metal4 = nil;
+static id<MTLComputePipelineState> pso_gemm_batched_metal4_direct = nil;
+static id<MTLComputePipelineState> pso_gemm_q4_weight_stationary = nil;
+static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
+static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
+static id<MTLComputePipelineState> pso_rope_batched = nil;
+static id<MTLComputePipelineState> pso_kv_append_batched = nil;
+static id<MTLComputePipelineState> pso_causal_gqa_batched = nil;
+static id<MTLComputePipelineState> pso_causal_gqa_batched_metal4 = nil;
+static id<MTLComputePipelineState> pso_fused_res_rmsnorm_batched = nil;
+
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+static id<MTLComputePipelineState> pso_gemm_q4_predecoded_metal4 = nil;
+static id<MTLBuffer> q4_predecoded_buffers[2] = { nil, nil };
+static dispatch_semaphore_t q4_predecoded_available[2];
+static uint32_t q4_predecoded_next_slot = 0;
+static BOOL q4_cpu_weight_pipeline_active = NO;
+static const NSUInteger q4_predecoded_buffer_size =
+    (NSUInteger)27648 * 5120 * sizeof(uint16_t);
+#endif
+
+static void ensure_encoder(void) {
+    if (!active_cmd_buf) {
+        active_cmd_buf = [command_queue commandBuffer];
+    }
+    if (!active_encoder) {
+        active_encoder = [active_cmd_buf computeCommandEncoder];
+    }
+}
+
+static id<MTLCommandBuffer> finish_active_command_buffer(void) {
+    if (active_encoder) {
+        [active_encoder endEncoding];
+        active_encoder = nil;
+    }
+
+    id<MTLCommandBuffer> command_buffer = active_cmd_buf;
+    active_cmd_buf = nil;
+    return command_buffer;
+}
+
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+static void commit_active_command_buffer(void) {
+    id<MTLCommandBuffer> command_buffer = finish_active_command_buffer();
+    if (command_buffer) {
+        [command_buffer commit];
+    }
+}
+#endif
+
+void metal_barrier(void) {
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    if (q4_cpu_weight_pipeline_active) {
+        commit_active_command_buffer();
+        return;
+    }
+#endif
+    if (active_encoder) {
+        [active_encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+}
+
+void metal_enable_cpu_weight_pipeline(uint32_t prompt_tokens) {
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    q4_cpu_weight_pipeline_active =
+        prompt_tokens >= 64 &&
+        strcmp(qwen_weight_format, "q4_k_m") == 0 &&
+        pso_gemm_q4_predecoded_metal4 != nil;
+    static BOOL logged_pipeline_availability = NO;
+    if (!logged_pipeline_availability) {
+        NSLog(@"[Metal Bridge] CPU-predecoded Q4 pipeline %@",
+              q4_cpu_weight_pipeline_active ? @"enabled" :
+              @"unavailable; using the standard Q4 path");
+        logged_pipeline_availability = YES;
+    }
+#else
+    (void)prompt_tokens;
+#endif
+}
+
+int metal_init(void) {
+    device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+        NSLog(@"[Metal Bridge] Failed to find a default Metal device.");
+        return -1;
+    }
+    command_queue = [device newCommandQueue];
+    NSLog(@"[Metal Bridge] Initialized device: %@", device.name);
+    return 0;
+}
+
+static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *kernelName) {
+    id<MTLFunction> fn = [lib newFunctionWithName:kernelName];
+    if (!fn) {
+        NSLog(@"[Metal Bridge Error] Missing kernel function '%@' in metallib.", kernelName);
+        exit(1);
+    }
+    NSError *pError = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&pError];
+    if (!pso) {
+        NSLog(@"[Metal Bridge Error] Failed to create pipeline for '%@': %@", kernelName, pError.localizedDescription);
+        exit(1);
+    }
+    return pso;
+}
+
+int metal_build_pipelines(const char* metallib_path) {
+    if (!device) return -1;
+
+    static const MTLGPUFamily metal4_family = (MTLGPUFamily)5002;
+    BOOL use_metal4 = [device supportsFamily:metal4_family] &&
+                      getenv("MOIRAE_QWEN_DISABLE_METAL4") == NULL &&
+                      qwen_weight_supports_metal4;
+    const char* selected_metallib_path = use_metal4 ? qwen_metallib_metal4_path : metallib_path;
+    NSError* error = nil;
+    NSString* path = [NSString stringWithUTF8String:selected_metallib_path];
+    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!lib) {
+        NSLog(@"[Metal Bridge] Failed to load metallib at %s: %@",
+              selected_metallib_path, error.localizedDescription);
+        return -1;
+    }
+    NSLog(@"[Metal Bridge] Prefill GEMM path: %@",
+          use_metal4 ? @"Metal 4 tensor API (prefill batches >= 64 tokens)" : @"legacy simdgroup");
+
+    // Single-token pipelines
+    pso_embed              = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_embed_kernel_name]);
+    pso_rmsnorm           = load_pipeline(device, lib, @"qwen_rmsnorm");
+    pso_rope              = load_pipeline(device, lib, @"qwen_rope");
+    pso_kv_append         = load_pipeline(device, lib, @"qwen_kv_cache_append");
+    pso_gqa_scores        = load_pipeline(device, lib, @"qwen_gqa_decode_scores");
+    pso_gqa_softmax       = load_pipeline(device, lib, @"qwen_gqa_decode_softmax");
+    pso_gqa_values        = load_pipeline(device, lib, @"qwen_gqa_decode_values");
+    pso_gemv               = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_gemv_kernel_name]);
+    pso_swiglu            = load_pipeline(device, lib, @"qwen_swiglu");
+    pso_residual_add      = load_pipeline(device, lib, @"qwen_residual_add");
+    pso_argmax            = load_pipeline(device, lib, @"qwen_argmax");
+    pso_bias_add_f32      = load_pipeline(device, lib, @"qwen_bias_add_f32");
+    pso_bias_add_f16      = load_pipeline(device, lib, @"qwen_bias_add_f16");
+    pso_fused_res_rmsnorm = load_pipeline(device, lib, @"qwen_fused_residual_rmsnorm");
+
+    // Batched pre-fill pipelines
+    pso_embed_batched     = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_embed_batched_kernel_name]);
+    pso_gemm_batched      = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_gemm_batched_kernel_name]);
+    if (use_metal4) {
+        pso_gemm_batched_metal4 =
+            load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_gemm_batched_metal4_kernel_name]);
+        if (qwen_gemm_batched_metal4_direct_kernel_name) {
+            pso_gemm_batched_metal4_direct =
+                load_pipeline(device, lib,
+                              [NSString stringWithUTF8String:qwen_gemm_batched_metal4_direct_kernel_name]);
+        }
+        const char* weight_stationary_setting = getenv("MOIRAE_QWEN_Q4_WEIGHT_STATIONARY");
+        if (strcmp(qwen_weight_format, "q4_k_m") == 0 &&
+            (!weight_stationary_setting || strcmp(weight_stationary_setting, "0") != 0)) {
+            pso_gemm_q4_weight_stationary =
+                load_pipeline(device, lib, @"qwen_gemm_q4_k_m_batched_metal4_weight_stationary");
+        }
+        const char* q8_weight_stationary_setting =
+            getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
+        if (strcmp(qwen_weight_format, "q8_0") == 0 &&
+            q8_weight_stationary_setting &&
+            strcmp(q8_weight_stationary_setting, "1") == 0) {
+            pso_gemm_q8_weight_stationary =
+                load_pipeline(device, lib, @"qwen_gemm_q8_0_batched_metal4_weight_stationary");
+        }
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+        pso_gemm_q4_predecoded_metal4 =
+            load_pipeline(device, lib,
+                          @"qwen_gemm_q4_k_m_batched_metal4_predecoded");
+        if (pso_gemm_q4_predecoded_metal4) {
+            q4_predecoded_available[0] = dispatch_semaphore_create(1);
+            q4_predecoded_available[1] = dispatch_semaphore_create(1);
+        }
+#endif
+    }
+    pso_rmsnorm_batched           = load_pipeline(device, lib, @"qwen_rmsnorm_batched");
+    pso_rope_batched              = load_pipeline(device, lib, @"qwen_rope_batched");
+    pso_kv_append_batched         = load_pipeline(device, lib, @"qwen_kv_cache_append_batched");
+    pso_causal_gqa_batched        = load_pipeline(device, lib, @"qwen_causal_gqa_batched");
+    if (use_metal4) {
+        pso_causal_gqa_batched_metal4 =
+            load_pipeline(device, lib, @"qwen_causal_gqa_batched_metal4");
+    }
+    pso_fused_res_rmsnorm_batched = load_pipeline(device, lib, @"qwen_fused_residual_rmsnorm_batched");
+
+    return 0;
+}
+
+// ==============================================================================
+// Batched Dispatch Functions
+// ==============================================================================
+
+void metal_dispatch_embed_batched(
+    void* dst_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    void* prompt_ids_buf, 
+    uint32_t prompt_tokens, 
+    uint32_t dim,
+    uint32_t weight_type
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_embed_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids_buf offset:0 atIndex:2];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&prompt_tokens length:sizeof(uint32_t) atIndex:4];
+    if (qwen_weight_uses_type_arg) {
+        [active_encoder setBytes:&weight_type length:sizeof(uint32_t) atIndex:5];
+    }
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, prompt_tokens, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_rmsnorm_batched(
+    void* out_buf, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim, 
+    uint32_t M
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_rmsnorm_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
+    [active_encoder setBytes:&eps length:sizeof(float) atIndex:3];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize tg_count = MTLSizeMake(M, 1, 1);
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_fused_residual_rmsnorm_batched(
+    void* residual, 
+    void* out_norm, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim, 
+    uint32_t M
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_fused_res_rmsnorm_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_norm offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:3];
+    [active_encoder setBytes:&eps length:sizeof(float) atIndex:4];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize tg_count = MTLSizeMake(M, 1, 1);
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_rope_batched(
+    void* q_buf, 
+    void* k_buf, 
+    uint64_t pos,
+    uint32_t H_q, 
+    uint32_t H_kv, 
+    float theta_base, 
+    uint32_t M
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_rope_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
+    [active_encoder setBytes:&pos length:sizeof(uint64_t) atIndex:2];
+    [active_encoder setBytes:&H_q length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&theta_base length:sizeof(float) atIndex:5];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:6];
+
+    MTLSize tg = MTLSizeMake(1, 64, 1);
+    MTLSize grid = MTLSizeMake(H_q, 64, M);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_kv_append_batched(
+    void* kv_pool, 
+    void* k_buf, 
+    void* v_buf, 
+    uint32_t layer_idx, 
+    uint32_t seq_pos, 
+    uint32_t max_seq_len, 
+    uint32_t H_kv, 
+    uint32_t M
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_kv_append_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:7];
+
+    MTLSize tg = MTLSizeMake(1, 128, 1);
+    MTLSize grid = MTLSizeMake(H_kv, 128, M);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_causal_gqa_batched(
+    void* attn_out, 
+    void* q_heads, 
+    void* kv_pool, 
+    uint32_t layer_idx, 
+    uint32_t seq_len, 
+    uint32_t max_seq_len, 
+    uint32_t M
+) {
+    ensure_encoder();
+    const char* mpp_attention_setting = getenv("MOIRAE_QWEN_MPP_ATTENTION");
+    const NSUInteger mpp_attention_shared_memory_size = 28 * 1024;
+    BOOL use_mpp_attention = pso_causal_gqa_batched_metal4 != nil &&
+                             M >= 64 &&
+                             mpp_attention_shared_memory_size <=
+                                 device.maxThreadgroupMemoryLength &&
+                             mpp_attention_setting &&
+                             strcmp(mpp_attention_setting, "1") == 0;
+    static BOOL logged_attention_dispatch = NO;
+    if (!logged_attention_dispatch) {
+        NSLog(@"[Metal Bridge] Batched attention dispatch: %@ (M=%u)",
+              use_mpp_attention ? @"Metal 4 tiled MPP" : @"legacy SIMD", M);
+        logged_attention_dispatch = YES;
+    }
+    [active_encoder setComputePipelineState:use_mpp_attention
+                                                ? pso_causal_gqa_batched_metal4
+                                                : pso_causal_gqa_batched];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:6];
+
+    MTLSize tg;
+    MTLSize tg_count;
+    if (use_mpp_attention) {
+        [active_encoder setThreadgroupMemoryLength:mpp_attention_shared_memory_size atIndex:0];
+        tg = MTLSizeMake(128, 1, 1);
+        tg_count = MTLSizeMake(GRANITE_HEADS, (M + 15) / 16, 1);
+    } else {
+        tg = MTLSizeMake(32, 1, 1);
+        tg_count = MTLSizeMake(GRANITE_HEADS, M, 1);
+    }
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_gemm_batched(
+    void* C,
+    void* A,
+    void* weights_metal_buf,
+    uint64_t w_offset,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint64_t bias_offset,
+    uint32_t has_bias,
+    uint32_t weight_type
+) {
+    const char* staged_setting = getenv("MOIRAE_QWEN_METAL4_STAGE_WEIGHTS");
+    const char* weight_stationary_setting = getenv("MOIRAE_QWEN_Q4_WEIGHT_STATIONARY");
+    const char* q8_weight_stationary_setting = getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
+    BOOL use_direct = pso_gemm_batched_metal4_direct != nil &&
+                      !(staged_setting && strcmp(staged_setting, "1") == 0);
+    BOOL use_metal4 = pso_gemm_batched_metal4 != nil && M >= 64;
+    BOOL use_q4_weight_stationary = pso_gemm_q4_weight_stationary != nil &&
+                                    use_metal4 &&
+                                    (!weight_stationary_setting ||
+                                     strcmp(weight_stationary_setting, "0") != 0);
+    BOOL use_q8_weight_stationary = pso_gemm_q8_weight_stationary != nil &&
+                                    use_metal4 &&
+                                    q8_weight_stationary_setting &&
+                                    strcmp(q8_weight_stationary_setting, "1") == 0;
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    if (q4_cpu_weight_pipeline_active && use_metal4 &&
+        strcmp(qwen_weight_format, "q4_k_m") == 0) {
+        static BOOL logged_cpu_pipeline = NO;
+        if (!logged_cpu_pipeline) {
+            NSLog(@"[Metal Bridge] Batched GEMM dispatch: CPU-predecoded Q4_K_M tensor API (M=%u)", M);
+            logged_cpu_pipeline = YES;
+        }
+
+        commit_active_command_buffer();
+
+        uint32_t slot = q4_predecoded_next_slot++ & 1;
+        dispatch_semaphore_wait(q4_predecoded_available[slot], DISPATCH_TIME_FOREVER);
+        if (!q4_predecoded_buffers[slot]) {
+            q4_predecoded_buffers[slot] =
+                [device newBufferWithLength:q4_predecoded_buffer_size
+                                    options:MTLResourceStorageModeShared];
+        }
+
+        uint64_t output_bytes = (uint64_t)N * K * sizeof(uint16_t);
+        uint64_t blocks_per_row = K / 256;
+        uint64_t block_bytes = weight_type == 12 ? 144 : 210;
+        uint64_t source_bytes = (uint64_t)N * blocks_per_row * block_bytes;
+        id<MTLBuffer> source = (__bridge id<MTLBuffer>)weights_metal_buf;
+        if (!q4_predecoded_buffers[slot] || output_bytes > q4_predecoded_buffer_size ||
+            w_offset > source.length || source_bytes > source.length - w_offset) {
+            NSLog(@"[Metal Bridge] Invalid CPU-predecoded Q4 buffer size (N=%u K=%u type=%u)",
+                  N, K, weight_type);
+            exit(1);
+        }
+
+        const uint8_t* source_weights =
+            (const uint8_t*)source.contents + w_offset;
+        uint16_t* predecoded_weights =
+            (uint16_t*)q4_predecoded_buffers[slot].contents;
+        if (qwen_cpu_dequantize_q4_k_m(source_weights, weight_type, N, K,
+                                       predecoded_weights) != 0) {
+            NSLog(@"[Metal Bridge] CPU Q4_K_M weight dequantization failed (N=%u K=%u type=%u)",
+                  N, K, weight_type);
+            exit(1);
+        }
+
+        ensure_encoder();
+        [active_encoder setComputePipelineState:pso_gemm_q4_predecoded_metal4];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
+        [active_encoder setBuffer:q4_predecoded_buffers[slot] offset:0 atIndex:2];
+        [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:3];
+        [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+        [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
+        if (has_bias) {
+            [active_encoder setBuffer:source offset:bias_offset atIndex:6];
+        } else {
+            [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
+        }
+        [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
+        [active_encoder setThreadgroupMemoryLength:64 * 64 * sizeof(float)
+                                            atIndex:0];
+        MTLSize tg = MTLSizeMake(128, 1, 1);
+        MTLSize tg_count = MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1);
+        [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+
+        dispatch_semaphore_t available = q4_predecoded_available[slot];
+        [active_cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> command_buffer) {
+            (void)command_buffer;
+            dispatch_semaphore_signal(available);
+        }];
+        commit_active_command_buffer();
+        return;
+    }
+#endif
+    ensure_encoder();
+    static BOOL logged_gemm_dispatch = NO;
+    if (!logged_gemm_dispatch) {
+        NSLog(@"[Metal Bridge] Batched GEMM dispatch: %@ (M=%u)",
+              use_q4_weight_stationary ? @"Q4_K_M weight-stationary tensor API" :
+              use_q8_weight_stationary ? @"Q8_0 weight-stationary tensor API" :
+              use_direct && use_metal4 ? @"Metal 4 direct-read tensor API" :
+              use_metal4 ? @"Metal 4 staged tensor API" : @"legacy simdgroup", M);
+        logged_gemm_dispatch = YES;
+    }
+    id<MTLComputePipelineState> pipeline =
+        use_q4_weight_stationary ? pso_gemm_q4_weight_stationary :
+        use_q8_weight_stationary ? pso_gemm_q8_weight_stationary :
+        use_metal4 ? (use_direct ? pso_gemm_batched_metal4_direct : pso_gemm_batched_metal4)
+                   : pso_gemm_batched;
+    [active_encoder setComputePipelineState:pipeline];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
+
+    if (has_bias) {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:bias_offset atIndex:6];
+    } else {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
+    }
+    [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
+    if (qwen_weight_uses_type_arg) {
+        [active_encoder setBytes:&weight_type length:sizeof(uint32_t) atIndex:8];
+    }
+
+    MTLSize tg;
+    MTLSize tg_count;
+    if (use_q4_weight_stationary || use_q8_weight_stationary) {
+        [active_encoder setThreadgroupMemoryLength:
+            128 * 32 * sizeof(float) + 32 * 32 * sizeof(uint16_t)
+                                            atIndex:0];
+        tg = MTLSizeMake(128, 1, 1);
+        tg_count = MTLSizeMake((M + 127) / 128, (N + 31) / 32, 1);
+    } else if (use_metal4) {
+        NSUInteger shared_memory_size = 64 * 64 * sizeof(float);
+        if (!use_direct) {
+            shared_memory_size += 64 * qwen_gemm_batched_tile_k * sizeof(uint16_t);
+        }
+        [active_encoder setThreadgroupMemoryLength:shared_memory_size
+                                            atIndex:0];
+        tg = MTLSizeMake(128, 1, 1);
+        tg_count = MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1);
+    } else {
+        tg = MTLSizeMake(512, 1, 1);
+        tg_count = MTLSizeMake((N + qwen_gemm_batched_tile_n - 1) / qwen_gemm_batched_tile_n,
+                               (M + 31) / 32, 1);
+    }
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void* metal_bind_buffer_no_copy(void* host_ptr, size_t length) {
+    if (!device) return NULL;
+    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:host_ptr
+                                                     length:length
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+    return (__bridge_retained void*)buffer;
+}
+
+void* metal_allocate_buffer(size_t length) {
+    if (!device) return NULL;
+    id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    return (__bridge_retained void*)buffer;
+}
+
+void* metal_buffer_contents(void* buffer) {
+    if (!buffer) return NULL;
+    return [(__bridge id<MTLBuffer>)buffer contents];
+}
+
+void metal_dispatch_embed(
+    void* dst_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    void* token_id_buf, 
+    uint32_t dim,
+    uint32_t weight_type
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_embed];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
+
+	// Bind out_token_id buffer by reference directly to [[buffer(2)]]
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)token_id_buf offset:0 atIndex:2];
+
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
+    if (qwen_weight_uses_type_arg) {
+        [active_encoder setBytes:&weight_type length:sizeof(uint32_t) atIndex:4];
+    }
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_rmsnorm(void* out_buf, void* in_buf, void* weights_metal_buf, uint64_t w_offset, float eps, uint32_t dim) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_rmsnorm];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
+    [active_encoder setBytes:&eps length:sizeof(float) atIndex:3];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake(256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_rope(void* q_buf, void* k_buf, uint64_t pos, uint32_t H_q, uint32_t H_kv, float theta_base) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_rope];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_buf offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
+    [active_encoder setBytes:&pos length:sizeof(uint64_t) atIndex:2];
+    [active_encoder setBytes:&H_q length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&theta_base length:sizeof(float) atIndex:5];
+
+    MTLSize tg = MTLSizeMake(1, 64, 1);
+    MTLSize grid = MTLSizeMake(H_q, 64, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_kv_append];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:6];
+
+    MTLSize tg = MTLSizeMake(1, 128, 1);
+    MTLSize grid = MTLSizeMake(H_kv, 128, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
+    NSUInteger score_bytes = (NSUInteger)GRANITE_HEADS * max_seq_len * sizeof(float);
+    if (!gqa_scores || gqa_scores.length < score_bytes) {
+        gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
+        if (!gqa_scores) {
+            NSLog(@"[Metal Bridge] Failed to allocate decode attention scores.");
+            exit(1);
+        }
+    }
+    ensure_encoder();
+
+    // Pass 1: scores for every (cached token, KV head).
+    [active_encoder setComputePipelineState:pso_gqa_scores];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder dispatchThreads:MTLSizeMake(seq_len, 8, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    metal_barrier();
+    ensure_encoder();
+
+    // Pass 2: softmax per query head.
+    [active_encoder setComputePipelineState:pso_gqa_softmax];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:0];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:1];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:2];
+    [active_encoder dispatchThreadgroups:MTLSizeMake(GRANITE_HEADS, 1, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    metal_barrier();
+    ensure_encoder();
+
+    // Pass 3: weighted value sum.
+    [active_encoder setComputePipelineState:pso_gqa_values];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
+    [active_encoder setBuffer:gqa_scores offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder dispatchThreadgroups:MTLSizeMake(32, GRANITE_HEADS, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_gemv];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)W offset:0 atIndex:2];
+    [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+
+    MTLSize tg = MTLSizeMake(128, 1, 1);
+    MTLSize tg_count = MTLSizeMake((N + 3) / 4, 1, 1);
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_gemv_offset(
+    void* y, 
+    void* x, 
+    uint64_t x_offset,
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    uint32_t K, 
+    uint32_t N,
+    uint64_t bias_offset,
+    uint32_t has_bias,
+    uint32_t weight_type
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_gemv];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:x_offset atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:2];
+    [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
+    [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+    
+    if (has_bias) {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:bias_offset atIndex:5];
+    } else {
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)y offset:0 atIndex:5];
+    }
+    [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:6];
+    if (qwen_weight_uses_type_arg) {
+        [active_encoder setBytes:&weight_type length:sizeof(uint32_t) atIndex:7];
+    }
+
+    MTLSize tg = MTLSizeMake(128, 1, 1);
+    MTLSize tg_count = MTLSizeMake((N + 3) / 4, 1, 1);
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_swiglu];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)gate offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)up offset:0 atIndex:2];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_residual_add(void* a, void* b, uint32_t dim) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_residual_add];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)a offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)b offset:0 atIndex:1];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:2];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_argmax];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_token offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)logits offset:0 atIndex:1];
+    [active_encoder setBytes:&vocab_size length:sizeof(uint32_t) atIndex:2];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(uint32_t) atIndex:1];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize tg_count = MTLSizeMake(1, 1, 1);
+    [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_bias_add(void* x, void* weights_metal_buf, uint64_t b_offset, uint32_t dim, uint32_t ggml_type) {
+    ensure_encoder();
+    id<MTLComputePipelineState> pso = (ggml_type == 0) ? pso_bias_add_f32 : pso_bias_add_f16;
+    [active_encoder setComputePipelineState:pso];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)x offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:b_offset atIndex:1];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:2];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake((dim + 255) / 256 * 256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_fused_residual_rmsnorm(
+    void* residual, 
+    void* out_norm, 
+    void* in_buf, 
+    void* weights_metal_buf, 
+    uint64_t w_offset, 
+    float eps, 
+    uint32_t dim
+) {
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pso_fused_res_rmsnorm];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)residual offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)out_norm offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)in_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:3];
+    [active_encoder setBytes:&eps length:sizeof(float) atIndex:4];
+    [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
+
+    MTLSize tg = MTLSizeMake(256, 1, 1);
+    MTLSize grid = MTLSizeMake(256, 1, 1);
+    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+}
+
+void metal_commit_and_wait(void) {
+    id<MTLCommandBuffer> command_buffer = finish_active_command_buffer();
+    if (command_buffer) {
+        [command_buffer commit];
+        [command_buffer waitUntilCompleted];
+    }
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    q4_cpu_weight_pipeline_active = NO;
+#endif
+}
