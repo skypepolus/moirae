@@ -42,6 +42,8 @@ ENGINES = {
                     aot="falcon3-10b-instruct-1.58bit"),
     "granite-h": dict(build="build/granite-4.0-h-small", prefix="granite_h",
                       backend="build/granite-4.0-h-small/{precision}/granite_h_backend", aot="granite-4.0-h-small"),
+    "codestral": dict(build="build/mamba-codestral-7b", prefix="codestral",
+                      backend="build/mamba-codestral-7b/{precision}/codestral_backend", aot="mamba-codestral-7b"),
     "granite-8b": dict(build="build/granite-4.2/8b", prefix="granite",
                        backend="build/granite-4.2/8b/{precision}/granite_backend",
                        aot="granite-4.2/8b", weights_env="MOIRAE_GRANITE_WEIGHTS"),

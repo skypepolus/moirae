@@ -11,7 +11,7 @@ import argparse
 import sys
 from typing import Dict, List, Tuple
 
-from bpe_tokenizer_aot import build_tokenizer_section
+from bpe_tokenizer_aot import METASPACE, build_tokenizer_section, is_metaspace
 
 PAGE_SIZE_BYTES = 16384
 DEFAULT_CONTROL_TOKENS_OUTPUT = os.path.join(
@@ -219,15 +219,27 @@ def main():
     # Note: Proper Qwen decoding requires handling the specific BPE byte mapping.
     decoder = get_byte_decoder()
     vocab_bytes = {}
+    by_id = {}
+    metaspace = is_metaspace(tokenizer_data)
     for k, v in raw_vocab.items():
-        try:
-            # Convert HuggingFace mapped characters back to true raw bytes
-            decoded_bytes = b''.join(decoder[c] for c in k)
+        if metaspace:
+            # SentencePiece-style text: U+2581 stands for a space and "<0xNN>" for one raw byte.
+            # Different tokens can print the same bytes, so the trie (unused here) keeps the first.
+            if len(k) == 6 and k.startswith("<0x") and k.endswith(">"):
+                decoded_bytes = bytes([int(k[3:5], 16)])
+            else:
+                decoded_bytes = k.replace(METASPACE, " ").encode("utf-8")
+            vocab_bytes.setdefault(decoded_bytes, v)
+        else:
+            try:
+                # Convert HuggingFace mapped characters back to true raw bytes
+                decoded_bytes = b''.join(decoder[c] for c in k)
+            except KeyError:
+                # Fallback for standard unicode if present
+                decoded_bytes = k.encode('utf-8')
             vocab_bytes[decoded_bytes] = v
-        except KeyError:
-            # Fallback for standard unicode if present
-            vocab_bytes[k.encode('utf-8')] = v
-    token_ids = sorted(vocab_bytes.values())
+        by_id[v] = decoded_bytes
+    token_ids = sorted(by_id)
     if len(set(token_ids)) != len(token_ids):
         raise ValueError("Token IDs must be unique.")
     # Control tokens may sit anywhere in the ID range (Falcon3 puts them at the
@@ -240,7 +252,6 @@ def main():
 
     # 1. Generate String Pool & Offset Table
     # Sort by ID to ensure sequential array mapping
-    by_id = {token_id: token_bytes for token_bytes, token_id in vocab_bytes.items()}
 
     string_pool = bytearray()
     offset_table = []

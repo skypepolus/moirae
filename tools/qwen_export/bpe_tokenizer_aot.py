@@ -13,6 +13,15 @@ merges.  Layout (little-endian, offsets relative to the section start):
   byte_ids 256 x u32 token ID of each single byte (0xFFFFFFFF when absent)
   nfc_*    canonical decomposition, combining class and composition tables
 
+SentencePiece-style tokenizers (byte fallback, with either a Metaspace
+pre-tokenizer that does not split or normalizers that replace spaces) set
+FLAG_METASPACE: spaces become U+2581 and the whole text is merged as one piece.
+FLAG_PREPEND_FIRST prepends U+2581 unless the text starts with one,
+FLAG_PREPEND_ALWAYS prepends it to any text that is not empty.
+Its symbols are single characters, so the decomposition table then holds
+(code point, token ID) pairs for the one-character tokens, and byte_ids the
+"<0xNN>" tokens used for characters that have none.
+
 Unsupported tokenizer features raise ValueError instead of being approximated.
 """
 
@@ -20,7 +29,9 @@ import struct
 import unicodedata
 
 OP_CHAR, OP_SET, OP_SPLIT, OP_JMP, OP_NLOOK, OP_EOL, OP_MATCH = 1, 2, 3, 4, 5, 6, 7
-FLAG_IGNORE_MERGES, FLAG_NFC, FLAG_BYTE_DIGITS = 1, 2, 4
+FLAG_IGNORE_MERGES, FLAG_NFC, FLAG_BYTE_DIGITS, FLAG_METASPACE = 1, 2, 4, 8
+FLAG_PREPEND_FIRST, FLAG_PREPEND_ALWAYS = 16, 32
+METASPACE = "\u2581"
 EMPTY = 0xFFFFFFFF
 MAX_CP = 0x10FFFF
 # Oniguruma's Unicode \s is the White_Space property.
@@ -452,16 +463,56 @@ def nfc_tables():
     return decomposition, sequence, classes, sorted(compose)
 
 
+def metaspace_flags(tokenizer):
+    """Flags of a SentencePiece-style layout, or 0; raises on variants that are not supported."""
+    pre_tokenizer, normalizer, model = tokenizer.get("pre_tokenizer"), tokenizer.get("normalizer"), tokenizer["model"]
+    replace = {"type": "Replace", "pattern": {"String": " "}, "content": METASPACE}
+    steps = normalizer["normalizers"] if normalizer and normalizer["type"] == "Sequence" else None
+    if pre_tokenizer and pre_tokenizer["type"] == "Metaspace":
+        if (pre_tokenizer.get("replacement") != METASPACE or pre_tokenizer.get("prepend_scheme") != "first"
+                or pre_tokenizer.get("split") is not False or normalizer is not None):
+            raise ValueError(f"unsupported Metaspace pre-tokenizer {pre_tokenizer}")
+        flags = FLAG_METASPACE | FLAG_PREPEND_FIRST
+    elif pre_tokenizer is None and steps == [replace]:
+        flags = FLAG_METASPACE
+    elif pre_tokenizer is None and steps == [{"type": "Prepend", "prepend": METASPACE}, replace]:
+        flags = FLAG_METASPACE | FLAG_PREPEND_ALWAYS
+    else:
+        return 0
+    if not model.get("byte_fallback") or model.get("ignore_merges"):
+        raise ValueError("SentencePiece-style tokenizers are supported only with byte fallback "
+                         "and without ignore_merges")
+    return flags
+
+
+def is_metaspace(tokenizer):
+    return bool(metaspace_flags(tokenizer))
+
+
+def metaspace_tables(vocab):
+    """Token IDs of the 256 byte-fallback tokens, and (code point, ID) of one-character tokens."""
+    try:
+        fallback = [vocab[f"<0x{byte:02X}>"] for byte in range(256)]
+    except KeyError as error:
+        # Without it a character would become the unknown token, which is not implemented.
+        raise ValueError(f"byte-fallback token {error} is missing") from error
+    return fallback, sorted((ord(token), token_id) for token, token_id in vocab.items() if len(token) == 1)
+
+
 def build_tokenizer_section(tokenizer, byte_decoder):
     model = tokenizer["model"]
     if model.get("type") != "BPE":
         raise ValueError("only BPE tokenizer models are supported")
-    for key in ("dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix",
-                "byte_fallback"):
+    metaspace = metaspace_flags(tokenizer)
+    # With byte fallback every character has a token, so the unknown token is never produced.
+    unsupported = ("dropout", "continuing_subword_prefix", "end_of_word_suffix") + (
+        () if metaspace else ("unk_token", "byte_fallback"))
+    for key in unsupported:
         if model.get(key):
             raise ValueError(f"unsupported BPE option {key}={model[key]!r}")
     flags = FLAG_IGNORE_MERGES if model.get("ignore_merges") else 0
-    nfc = uses_nfc(tokenizer.get("normalizer"))
+    flags |= metaspace
+    nfc = not metaspace and uses_nfc(tokenizer.get("normalizer"))
     flags |= FLAG_NFC if nfc else 0
     if byte_level_digits(tokenizer.get("pre_tokenizer")):
         # shared/moirae_bpe.c hard-codes the numeric bytes of the standard byte-level alphabet.
@@ -471,9 +522,11 @@ def build_tokenizer_section(tokenizer, byte_decoder):
         flags |= FLAG_BYTE_DIGITS
 
     program = Program()
-    stages = [program.add_stage(p) for p in split_patterns(tokenizer.get("pre_tokenizer"))]
+    stages = [] if metaspace else [program.add_stage(p) for p in split_patterns(tokenizer.get("pre_tokenizer"))]
     slots, merges = merge_table(model)
     decomposition, sequence, classes, compose = nfc_tables() if nfc else ([], [], [], [])
+    if metaspace:
+        fallback_ids, decomposition = metaspace_tables(model["vocab"])
 
     def words(values):
         return struct.pack(f"<{len(values)}I", *values)
@@ -483,7 +536,7 @@ def build_tokenizer_section(tokenizer, byte_decoder):
         words(program.words),
         words([v for pair in program.ranges for v in pair]),
         words(merges),
-        words(byte_ids(model["vocab"], byte_decoder)),
+        words(fallback_ids if metaspace else byte_ids(model["vocab"], byte_decoder)),
         words([v for entry in decomposition for v in entry]),
         words(sequence),
         words([v for entry in classes for v in entry]),

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "granite_h_config.h"
 #include "granite_h_metal.h"
 
 static id<MTLDevice> device;
@@ -42,7 +43,7 @@ static BOOL load_kernels(id<MTLLibrary> lib, int first, int last) {
         id<MTLFunction> function = [lib newFunctionWithName:[NSString stringWithUTF8String:kernels[k].name]];
         pso[k] = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
         if (!pso[k] || (kernels[k].group_width && pso[k].maxTotalThreadsPerThreadgroup < kernels[k].group_width)) {
-            NSLog(@"[Granite-H] Missing or unusable Metal kernel %s", kernels[k].name);
+            NSLog(@GH_TAG " Missing or unusable Metal kernel %s", kernels[k].name);
             return NO;
         }
     }
@@ -63,9 +64,9 @@ int gh_metal_init(const char *path) {
         if (lib) batched_available = load_kernels(lib, GH_FIRST_BATCHED, GH_KERNELS);
     }
     if (!lib) lib = [device newLibraryWithURL:[NSURL fileURLWithPath:base] error:&error];
-    if (!lib) { NSLog(@"[Granite-H] Cannot load Metal library: %@", error); return -1; }
+    if (!lib) { NSLog(@GH_TAG " Cannot load Metal library: %@", error); return -1; }
     if (!load_kernels(lib, 0, GH_FIRST_BATCHED)) return -1;
-    NSLog(@"[Granite-H] Metal device: %@", device.name);
+    NSLog(@GH_TAG " Metal device: %@", device.name);
     return 0;
 }
 
@@ -87,7 +88,7 @@ void gh_metal_wait(void) {
         [command commit]; [command waitUntilCompleted];
         /* A failed buffer would otherwise produce garbage tokens silently. */
         if (command.status == MTLCommandBufferStatusError) {
-            NSLog(@"[Granite-H] GPU command buffer failed: %@", command.error.localizedDescription);
+            NSLog(@GH_TAG " GPU command buffer failed: %@", command.error.localizedDescription);
             exit(1);
         }
         command = nil;

@@ -171,6 +171,23 @@ first generated token, where the reference scored the two tokens 0.08 apart.
 Nothing has been tuned for this model. The Mamba state is 151 MB per session
 regardless of context length.
 
+### Mamba-Codestral-7B (pure Mamba2)
+
+The Granite 4.0 H engine built without attention or feed-forward blocks.
+M5 Max, 2,344 prompt tokens (the repeated-sentence prompt in this tokenizer),
+greedy, 128-token cap.
+
+| Weights | Size (GB) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| FP16 | 14.6 | ~1,850 | ~36.7 |
+| Q8_0 | 7.8 | ~1,620 | ~63 |
+| Q4_K_M | 4.4 | ~1,670 | ~86 |
+
+Decode speed does not depend on the context length: there is no attention, so
+a token costs the same after 2,344 tokens as after 13 (36.3 tok/s in FP16).
+The Hugging Face reference took 21 minutes for the 16 tokens of the long
+prompt's oracle.
+
 ### BitNet b1.58 2B (ternary weights)
 
 Fresh greedy backends were run one at a time on an M5 Max with the

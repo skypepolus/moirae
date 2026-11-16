@@ -75,6 +75,14 @@ int main(int argc, char** argv) {
             "\x1E""Assistant: ""\x1A"
             "\x03",
             prompt);
+#elif MOIRAE_MISTRAL_CHAT_TEMPLATE
+    /* Mistral v3 instruct layout: <s>[INST] user text [/INST]. The tokenizer puts
+     * the space before the text; none follows it. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<s>""\x1A" "\x1D""[INST]""\x1A" "\x1E""%s""\x1A" "\x1D""[/INST]""\x1A"
+            "\x03",
+            prompt);
 #elif MOIRAE_GRANITE_H_CHAT_TEMPLATE
     /* Granite 4.0 role markers with the default system message from the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),

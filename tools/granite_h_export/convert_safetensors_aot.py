@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Granite 4.0 H Small BF16 Safetensors as Moirae AOT weights.
+"""Export Granite 4.0 H Small or Mamba-Codestral-7B BF16 Safetensors as Moirae AOT weights.
 
 Matrices and norm gains are written as FP16. With --precision q8_0 the
 embedding and the projection, attention and MLP matrices are written as GGML
@@ -94,13 +94,65 @@ GLOBAL = {
 }
 
 
-def expected_tensors():
+def granite_tensors():
     """Checkpoint name -> (AOT name, shape, type) for the whole model."""
     tensors = dict(GLOBAL)
     for layer, kind in enumerate(LAYER_TYPES):
         for suffix, (target, shape, kind_type) in {**COMMON, **(ATTENTION if kind == "attention" else MAMBA)}.items():
             tensors[f"model.layers.{layer}.{suffix}"] = (f"blk.{layer}.{target}", shape, kind_type)
     return tensors
+
+
+# mistralai/Mamba-Codestral-7B-v0.1: 64 Mamba2 layers with 8 groups, and a separate output projection.
+CODESTRAL_CONTRACT = {
+    "architectures": ["Mamba2ForCausalLM"],
+    "hidden_size": 4096,
+    "num_hidden_layers": 64,
+    "expand": 2,
+    "num_heads": 128,
+    "head_dim": 64,
+    "state_size": 128,
+    "conv_kernel": 4,
+    "n_groups": 8,
+    "use_bias": False,
+    "use_conv_bias": True,
+    "rms_norm": True,
+    "hidden_act": "silu",
+    "layer_norm_epsilon": 1e-5,
+    "time_step_limit": [0.0, float("inf")],
+    "tie_word_embeddings": False,
+    "vocab_size": 32768,
+}
+
+
+def codestral_tensors():
+    tensors = {
+        "backbone.embeddings.weight": ("token_embd.weight", [32768, 4096], F16),
+        "backbone.norm_f.weight": ("output_norm.weight", [4096], F16),
+        "lm_head.weight": ("output.weight", [32768, 4096], F16),
+    }
+    mixer = {
+        "norm.weight": ("attn_norm.weight", [4096], F16),
+        "mixer.in_proj.weight": ("mamba.in.weight", [18560, 4096], F16),
+        "mixer.out_proj.weight": ("mamba.out.weight", [4096, 8192], F16),
+        "mixer.norm.weight": ("mamba.norm.weight", [8192], F16),
+        "mixer.conv1d.weight": ("mamba.conv.weight", [10240, 1, 4], F32),
+        "mixer.conv1d.bias": ("mamba.conv.bias", [10240], F32),
+        "mixer.A_log": ("mamba.a_log", [128], F32),
+        "mixer.D": ("mamba.d", [128], F32),
+        "mixer.dt_bias": ("mamba.dt_bias", [128], F32),
+    }
+    for layer in range(64):
+        for suffix, (target, shape, kind) in mixer.items():
+            tensors[f"backbone.layers.{layer}.{suffix}"] = (f"blk.{layer}.{target}", shape, kind)
+    return tensors
+
+
+# Model -> (config contract, tensor table); the tables must agree with include/granite_h_config.h.
+MODELS = {
+    "granite-h-small": (CONTRACT, granite_tensors),
+    "codestral-mamba": (CODESTRAL_CONTRACT, codestral_tensors),
+}
 
 
 def align(value):
@@ -129,11 +181,11 @@ def shard_header(path):
     return 8 + length, header
 
 
-def layout(input_dir, precision="fp16"):
+def layout(input_dir, precision="fp16", model="granite-h-small"):
     weight_map = json_file(input_dir / "model.safetensors.index.json").get("weight_map")
     if not isinstance(weight_map, dict):
         raise ValueError("missing Safetensors weight_map")
-    expected = expected_tensors()
+    expected = MODELS[model][1]()
     if set(weight_map) != set(expected):
         missing, extra = set(expected) - set(weight_map), set(weight_map) - set(expected)
         raise ValueError(f"checkpoint tensor contract mismatch (missing={sorted(missing)[:3]}, "
@@ -183,12 +235,12 @@ def write_tensor(source, destination, entry, chunk):
         remaining -= len(raw)
 
 
-def convert(input_dir, output, chunk_mib=64, precision="fp16"):
+def convert(input_dir, output, chunk_mib=64, precision="fp16", model="granite-h-small"):
     config = json_file(input_dir / "config.json")
-    for key, expected in CONTRACT.items():
+    for key, expected in MODELS[model][0].items():
         if key not in config or config[key] != expected:
             raise ValueError(f"unsupported config: {key}={config.get(key)!r}, expected {expected!r}")
-    entries = layout(input_dir, precision)
+    entries = layout(input_dir, precision, model)
     if chunk_mib <= 0:
         raise ValueError("chunk-mib must be positive")
     offset = align(HEADER_SIZE + ENTRY_SIZE * len(entries))
@@ -224,11 +276,12 @@ def main():
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--model", choices=sorted(MODELS), default="granite-h-small")
     parser.add_argument("--precision", choices=("fp16", "q8_0", "q8_0-as-fp16"), default="fp16",
                         help="q8_0-as-fp16 writes the Q8_0 values back as FP16, a reference for the Q8_0 kernels")
     args = parser.parse_args()
     try:
-        count, size = convert(args.input_dir, args.output, args.chunk_mib, args.precision)
+        count, size = convert(args.input_dir, args.output, args.chunk_mib, args.precision, args.model)
     except (OSError, ValueError) as error:
         raise SystemExit(f"Conversion failed: {error}") from error
     print(f"Export completed: {args.output} ({count} tensors, {size / 1e9:.1f} GB)")

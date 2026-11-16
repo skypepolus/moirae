@@ -27,7 +27,7 @@ int connect_uds(const char *);
 int send_control_frame(int, const UDSControlFrame *);
 void *map_readonly_aot_file(const char *, size_t *);
 
-#define TAG "[Granite-H]"
+#define TAG GH_TAG
 /* Selects the default weight directory; the kernels follow each tensor's stored type. */
 #ifndef GH_PRECISION
 #define GH_PRECISION "fp16"
@@ -107,7 +107,8 @@ static void mamba(State *s, uint32_t layer) {
                 {s->conv, 0}, {s->projection, 0}, {W, w->a_log[layer].offset}, {W, w->d[layer].offset},
                 {W, w->dt_bias[layer].offset}),
            &p, GH_MAMBA_INNER);
-    gh_run(GH_MAMBA_NORM, BIND({s->gated, 0}, {s->y, 0}, {s->projection, 0}, {W, w->mamba_norm[layer].offset}), &p, 1);
+    gh_run(GH_MAMBA_NORM, BIND({s->gated, 0}, {s->y, 0}, {s->projection, 0}, {W, w->mamba_norm[layer].offset}), &p,
+           GH_MAMBA_GROUPS);
     gemv(s, s->mix, s->gated, &w->mamba_out[layer], GH_HIDDEN, GH_MAMBA_INNER);
 }
 
@@ -129,8 +130,6 @@ static void attention(State *s, uint32_t layer, uint64_t position) {
 
 static void forward(State *s, uint64_t position) {
     const GhWeights *w = s->model;
-    void *W = s->weights;
-    GhParams p = {.n = GH_SHARED_WIDTH};
     dump_hidden(s);
     for (uint32_t layer = 0; layer < GH_LAYERS; ++layer) {
         rmsnorm(s, s->norm, s->hidden, w->attention_norm[layer].offset);
@@ -138,7 +137,9 @@ static void forward(State *s, uint64_t position) {
         else mamba(s, layer);
         axpy(s->hidden, s->mix, GH_RESIDUAL_MULTIPLIER);
         dump_hidden(s);
-
+#if GH_HAS_FFN
+        void *W = s->weights;
+        GhParams p = {.n = GH_SHARED_WIDTH};
         rmsnorm(s, s->norm, s->hidden, w->ffn_norm[layer].offset);
         gemv(s, s->router, s->norm, &w->router[layer], GH_EXPERTS, GH_HIDDEN);
         gh_run(GH_ROUTE, BIND({s->router, 0}, {s->expert_ids, 0}, {s->expert_weights, 0}), &p, 1);
@@ -157,6 +158,7 @@ static void forward(State *s, uint64_t position) {
         axpy(s->down, s->mix, 1.0f);
         axpy(s->hidden, s->down, GH_RESIDUAL_MULTIPLIER);
         dump_hidden(s);
+#endif
     }
 }
 
@@ -198,7 +200,6 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
     const GhWeights *w = s->model;
     void *W = s->weights;
     const size_t h = sizeof(uint16_t);
-    uint32_t pairs = m * GH_TOPK;
     memcpy(gh_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
     GhParams p = {.position = position, .n = m, .scale = GH_EMBEDDING_MULTIPLIER, .eps = GH_RMS_EPS};
     p.rows = w->token_embedding.kq;
@@ -228,11 +229,13 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
                    BIND({b->y, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
                         {b->conv, 0}, {b->steps, 0}, {W, w->d[layer].offset}), &p, GH_MAMBA_INNER);
             gh_run(GH_MAMBA_NORM_BATCHED,
-                   BIND({b->gated, 0}, {b->y, 0}, {b->projection, 0}, {W, w->mamba_norm[layer].offset}), &p, m);
+                   BIND({b->gated, 0}, {b->y, 0}, {b->projection, 0}, {W, w->mamba_norm[layer].offset}), &p,
+                   (uint64_t)m * GH_MAMBA_GROUPS);
             GEMM(b->mix, b->gated, &w->mamba_out[layer], m, GH_HIDDEN, GH_MAMBA_INNER);
         }
         axpy_batched(b->hidden, b->mix, GH_RESIDUAL_MULTIPLIER, m);
-
+#if GH_HAS_FFN
+        uint32_t pairs = m * GH_TOPK;
         gh_run(GH_RMSNORM_BATCHED, BIND({b->norm, 0}, {b->hidden, 0}, {W, w->ffn_norm[layer].offset}), &p, m);
         GEMM(b->router, b->norm, &w->router[layer], m, GH_EXPERTS, GH_HIDDEN);
         gh_run(GH_ROUTE_BATCHED, BIND({b->router, 0}, {b->expert_ids, 0}, {b->expert_weights, 0}), &p, m);
@@ -274,6 +277,7 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
         GEMM(b->mix, b->shared_mid, &w->shared_out[layer], m, GH_HIDDEN, GH_SHARED_WIDTH);
         axpy_batched(b->down, b->mix, 1.0f, m);
         axpy_batched(b->hidden, b->down, GH_RESIDUAL_MULTIPLIER, m);
+#endif
     }
     /* Later CPU writes to the token and pair buffers must not race this chunk. */
     gh_metal_wait();
@@ -312,10 +316,10 @@ static MoiraeSampler sampler;
 
 static uint32_t next_token(State *s) {
     rmsnorm(s, s->norm, s->hidden, s->model->output_norm.offset);
-    /* The output projection is the embedding matrix; logits are divided by 16. */
+    /* Granite's output projection is the embedding matrix, and its logits are divided by 16. */
     GhParams p = {.n = GH_HIDDEN, .scale = 1.0f / GH_LOGITS_SCALING};
-    gh_run(GH_SCALE, BIND({s->norm, 0}), &p, GH_HIDDEN);
-    gemv(s, s->logits, s->norm, &s->model->token_embedding, GH_VOCAB, GH_HIDDEN);
+    if (GH_LOGITS_SCALING != 1.0f) gh_run(GH_SCALE, BIND({s->norm, 0}), &p, GH_HIDDEN);
+    gemv(s, s->logits, s->norm, &s->model->output, GH_VOCAB, GH_HIDDEN);
     p.n = GH_VOCAB;
     gh_run(GH_ARGMAX, BIND({s->token, 0}, {s->logits, 0}), &p, 1);
     gh_metal_wait();
@@ -339,7 +343,7 @@ int main(int argc, char **argv) {
     if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, TAG);
     QwenSession session;
     if (qwen_session_open(id, 0, &session) != 0) {
-        fprintf(stderr, TAG " Session %016llX is not initialized; create it with granite_h_session_create.\n",
+        fprintf(stderr, TAG " Session %016llX is not initialized; create it with the session_create tool.\n",
                 (unsigned long long)id);
         return 1;
     }
@@ -364,8 +368,9 @@ int main(int argc, char **argv) {
     if (gh_map_weights(weight_map, weight_size, &model)) { fprintf(stderr, TAG " Invalid AOT weight contract.\n"); return 1; }
     if (gh_metal_init(MOIRAE_METALLIB_PATH)) return 1;
     int created = 0;
-    /* Only the four attention layers keep a per-token cache. */
+    /* Only attention layers keep a per-token cache; a model without any gets a token one. */
     size_t cache_bytes = (size_t)GH_ATTENTION_LAYERS * GH_CONTEXT * GH_KV_CACHE_VALUES * sizeof(uint16_t);
+    if (!cache_bytes) cache_bytes = PAGE_SIZE_BYTES;
     if (prepare_temp_kv_cache_path(id, cache_path, sizeof(cache_path)) ||
         qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
     void *cache_map = create_temp_kv_cache(cache_path, cache_bytes, &created);

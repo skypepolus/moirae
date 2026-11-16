@@ -781,6 +781,60 @@ projection, against 0.03% for the eager path. The reference recomputes the
 whole prefix with a memory-heavy Mamba formulation, so captures are slow and
 no oracle was captured for the 1.4K-token benchmark prompt.
 
+## Mamba-Codestral-7B (pure Mamba2; FP16, Q8_0, Q4_K_M)
+
+`mistralai/Mamba-Codestral-7B-v0.1` (Apache 2.0) has no attention at all: 64
+Mamba2 layers and nothing else, so its per-session state is a fixed 268 MB
+whatever the length of the conversation. It runs on the Granite 4.0 H engine
+built with `-DGH_MODEL_CODESTRAL_MAMBA` (`include/granite_h_config.h`), which
+drops the attention and feed-forward blocks and uses a separate output
+projection. Its Mamba2 layers have Granite's shape except that the B and C
+projections, and the gated norm, are split into 8 groups.
+
+```bash
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/mamba-codestral-7b/tokenizer.json \
+  --output ~/.moirae/bin/mamba-codestral-7b/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.0-h-small/frontend/codestral_tokens.c
+python3 tools/granite_h_export/convert_safetensors_aot.py --model codestral-mamba \
+  --input-dir ~/.moirae/models/mamba-codestral-7b \
+  --output ~/.moirae/bin/mamba-codestral-7b/fp16/granite_h_weights_aot.bin
+make codestral_all
+
+B=build/mamba-codestral-7b
+SESSION_ID=$($B/codestral_session_create)
+$B/codestral_output_frontend --session-id "$SESSION_ID" &
+$B/fp16/codestral_backend --session-id "$SESSION_ID" &
+$B/codestral_input_frontend --session-id "$SESSION_ID" --prompt "Write a function that reverses a string."
+```
+
+Add `--precision q8_0` to the converter for Q8_0, or run `moirae_quantize` on
+the FP16 file for Q4_K_M; the weight file keeps its name in the `q8_0` and
+`q4_k_m` directories, each with its own backend. The prompt is Mistral's
+instruct layout, `<s>[INST] text[/INST]`, generation stops at `</s>`, and
+decoding is greedy unless built otherwise (the model publishes no sampling
+settings). The `MOIRAE_GRANITE_H_*` environment variables apply.
+
+**The gated norm.** Transformers 4.57.6 normalizes each Mamba2 layer's gated
+output across the whole inner width. The `mamba_ssm` code this model was
+trained with normalizes within each of its 8 groups. On a 549-token code
+sample the model's loss is 0.97 with the grouped norm and 1.83 with
+Transformers' (2.74 against 2.88 on prose), so the engine uses the grouped
+norm and `capture_hf_oracle.py --engine codestral` patches the reference to
+do the same. The reference is therefore Transformers with that one change,
+not Transformers as shipped, and it has not been compared with `mamba_ssm`
+itself.
+
+**The tokenizer** is SentencePiece-style rather than byte-level: spaces become
+`▁`, the whole text is merged as one piece, and a character without a token
+becomes the byte tokens of its UTF-8 encoding. `shared/moirae_bpe.c` supports
+this, including the variants that never or always prepend `▁` (Jamba, Zamba2).
+
+Against that reference (`make test_codestral_oracle`), FP16 and Q8_0 match all
+five prompts, including a 2,344-token one, with both prefill paths and with
+7-token chunks. Q4_K_M matches two and leaves the reference on the other
+three after 10 to 12 tokens, at margins of 0.07, 0.13 and 0.51.
+
 ## Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit
 
 `engines/bitnet` is a dedicated engine for models whose linear layers have

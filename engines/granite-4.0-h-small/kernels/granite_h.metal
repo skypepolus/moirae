@@ -188,7 +188,13 @@ kernel void gh_swiglu_split(device half *out [[buffer(0)]], device const half *i
 }
 
 /* ---- Mamba2 ----------------------------------------------------------------
- * The input projection holds [gate (inner), conv input (inner + B + C), dt (heads)]. */
+ * The input projection holds [gate (inner), conv input (inner, then B and C
+ * for each group), dt (heads)]. A group is GH_MAMBA_HEADS / GH_MAMBA_GROUPS
+ * consecutive heads that share B and C; the gated norm is per group too. */
+static inline uint mamba_b_offset(uint head) {
+    return GH_MAMBA_INNER + head / (GH_MAMBA_HEADS / GH_MAMBA_GROUPS) * GH_MAMBA_STATE;
+}
+constant uint MAMBA_C_FROM_B = GH_MAMBA_GROUPS * GH_MAMBA_STATE;
 
 /* Causal depthwise convolution over the last four conv inputs, then SiLU. The
  * state keeps the previous three inputs per channel and starts at zero. */
@@ -207,7 +213,7 @@ kernel void gh_mamba_conv(device float *out [[buffer(0)]], device const half *pr
 /* Selective state-space step. One SIMD group per inner channel; each lane
  * owns four of the channel's 128 state values:
  *   state = state * exp(dt * A) + dt * x * B;  y = state . C + D * x
- * with dt, A and D per head and B, C shared by all channels. */
+ * with dt, A and D per head and B, C per group. */
 kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[buffer(1)]],
                          device const float *conv [[buffer(2)]], device const half *projection [[buffer(3)]],
                          device const float *a_log [[buffer(4)]], device const float *d [[buffer(5)]],
@@ -219,8 +225,9 @@ kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[bu
     float dt = raw > 20.0f ? raw : log(1.0f + exp(raw));
     float decay = exp(-exp(a_log[head]) * dt);
     float x = conv[channel];
-    float4 b = *(device const float4 *)(conv + GH_MAMBA_INNER + lane * 4);
-    float4 c = *(device const float4 *)(conv + GH_MAMBA_INNER + GH_MAMBA_STATE + lane * 4);
+    uint b_at = mamba_b_offset(head) + lane * 4;
+    float4 b = *(device const float4 *)(conv + b_at);
+    float4 c = *(device const float4 *)(conv + b_at + MAMBA_C_FROM_B);
     device float4 *s = (device float4 *)(state + (ulong)channel * GH_MAMBA_STATE + lane * 4);
     float4 next = *s * decay + (dt * x) * b;
     *s = next;
@@ -228,20 +235,23 @@ kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[bu
     if (lane == 0) y[channel] = sum + d[head] * x;
 }
 
-/* Gated RMSNorm: normalizes y * silu(gate) over the inner width. */
+/* Gated RMSNorm: normalizes y * silu(gate) within each group of the inner
+ * width. One threadgroup per group. */
 kernel void gh_mamba_norm(device half *out [[buffer(0)]], device const float *y [[buffer(1)]],
                           device const half *projection [[buffer(2)]], device const half *weight [[buffer(3)]],
-                          constant Params &p [[buffer(8)]],
+                          constant Params &p [[buffer(8)]], uint group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    if (group >= GH_MAMBA_GROUPS) return;
+    uint first = group * GH_MAMBA_GROUP_WIDTH, end = first + GH_MAMBA_GROUP_WIDTH;
     float sum = 0.0f;
-    for (uint i = lane; i < GH_MAMBA_INNER; i += width) {
+    for (uint i = first + lane; i < end; i += width) {
         float v = y[i] * silu(float(projection[i]));
         sum += v * v;
     }
     threadgroup float partial[8];
     GROUP_SUM(sum, lane, width, partial)
-    float scale = rsqrt(partial[0] / float(GH_MAMBA_INNER) + p.eps);
-    for (uint i = lane; i < GH_MAMBA_INNER; i += width)
+    float scale = rsqrt(partial[0] / float(GH_MAMBA_GROUP_WIDTH) + p.eps);
+    for (uint i = first + lane; i < end; i += width)
         out[i] = half(y[i] * silu(float(projection[i])) * scale * float(weight[i]));
 }
 
@@ -517,14 +527,15 @@ kernel void gh_mamba_ssm_batched(device float *y [[buffer(0)]], device float *st
     if (channel >= GH_MAMBA_INNER) return;
     uint head = channel / GH_MAMBA_HEAD_DIM;
     float skip = d[head];
+    uint b_at = mamba_b_offset(head) + lane * 4;
     device float4 *s = (device float4 *)(state + (ulong)channel * GH_MAMBA_STATE + lane * 4);
     float4 value = *s;
     for (uint t = 0; t < p.n; ++t) {
         device const float *row = conv + (ulong)t * GH_MAMBA_CONV_DIM;
         float2 step = steps[(ulong)t * GH_MAMBA_HEADS + head];
         float x = row[channel];
-        float4 b = *(device const float4 *)(row + GH_MAMBA_INNER + lane * 4);
-        float4 c = *(device const float4 *)(row + GH_MAMBA_INNER + GH_MAMBA_STATE + lane * 4);
+        float4 b = *(device const float4 *)(row + b_at);
+        float4 c = *(device const float4 *)(row + b_at + MAMBA_C_FROM_B);
         value = value * step.y + (step.x * x) * b;
         float sum = simd_sum(dot(value, c));
         if (lane == 0) y[(ulong)t * GH_MAMBA_INNER + channel] = sum + skip * x;
@@ -532,22 +543,25 @@ kernel void gh_mamba_ssm_batched(device float *y [[buffer(0)]], device float *st
     *s = value;
 }
 
-/* One threadgroup per token. */
+/* One threadgroup per (token, group). */
 kernel void gh_mamba_norm_batched(device half *out [[buffer(0)]], device const float *y [[buffer(1)]],
                                   device const half *projection [[buffer(2)]], device const half *weight [[buffer(3)]],
-                                  constant Params &p [[buffer(8)]], uint row [[threadgroup_position_in_grid]],
+                                  constant Params &p [[buffer(8)]], uint index [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    uint row = index / GH_MAMBA_GROUPS, group = index % GH_MAMBA_GROUPS;
+    if (row >= p.n) return;
+    uint first = group * GH_MAMBA_GROUP_WIDTH, end = first + GH_MAMBA_GROUP_WIDTH;
     device const float *v = y + (ulong)row * GH_MAMBA_INNER;
     device const half *gate = projection + (ulong)row * GH_MAMBA_PROJ;
     float sum = 0.0f;
-    for (uint i = lane; i < GH_MAMBA_INNER; i += width) {
+    for (uint i = first + lane; i < end; i += width) {
         float x = v[i] * silu(float(gate[i]));
         sum += x * x;
     }
     threadgroup float partial[8];
     GROUP_SUM(sum, lane, width, partial)
-    float scale = rsqrt(partial[0] / float(GH_MAMBA_INNER) + p.eps);
-    for (uint i = lane; i < GH_MAMBA_INNER; i += width)
+    float scale = rsqrt(partial[0] / float(GH_MAMBA_GROUP_WIDTH) + p.eps);
+    for (uint i = first + lane; i < end; i += width)
         out[(ulong)row * GH_MAMBA_INNER + i] = half(v[i] * silu(float(gate[i])) * scale * float(weight[i]));
 }
 

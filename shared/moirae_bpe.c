@@ -5,6 +5,12 @@
  * NFC-normalize, split with each pre-tokenizer stage in turn (regex matches
  * and the gaps between them become separate pieces), then apply BPE merges to
  * each piece in rank order.
+ *
+ * SentencePiece-style vocabularies (FLAG_METASPACE) instead turn spaces into
+ * U+2581, prepend one (always, or unless the text starts with one, or never,
+ * depending on the vocabulary's flags), and merge the whole
+ * text as a single piece whose symbols are characters; a character without a
+ * token becomes the byte tokens of its UTF-8 encoding.
  */
 #include <stdio.h>
 #include <string.h>
@@ -13,7 +19,9 @@
 #include "shm_ipc_protocol.h"
 
 enum { OP_CHAR = 1, OP_SET, OP_SPLIT, OP_JMP, OP_NLOOK, OP_EOL, OP_MATCH };
-enum { FLAG_IGNORE_MERGES = 1, FLAG_NFC = 2, FLAG_BYTE_DIGITS = 4 };
+enum { FLAG_IGNORE_MERGES = 1, FLAG_NFC = 2, FLAG_BYTE_DIGITS = 4, FLAG_METASPACE = 8,
+       FLAG_PREPEND_FIRST = 16, FLAG_PREPEND_ALWAYS = 32 };
+#define METASPACE 0x2581u
 
 /* A Digits pre-tokenizer placed after ByteLevel sees one character per byte,
  * so it isolates every byte whose byte-level character is numeric, even inside
@@ -61,7 +69,7 @@ static struct {
     int failed;
 } t;
 
-static uint32_t cps[MAX_CP], scratch[MAX_CP];
+static uint32_t cps[MAX_CP + 1], scratch[MAX_CP];
 static Frame stack[MAX_CP + 64];
 static uint8_t word[4 * MAX_CP];
 static uint32_t symbols[4 * MAX_CP], ranks[4 * MAX_CP], merged[4 * MAX_CP];
@@ -72,8 +80,9 @@ static int fail(const char *message) {
     return -1;
 }
 
-static int decode_utf8(const uint8_t *s, int n) {
-    int count = 0;
+/* Decodes into cps[first..]; returns the number of code points. */
+static int decode_utf8_at(const uint8_t *s, int n, int first) {
+    int count = first;
     for (int i = 0; i < n;) {
         uint32_t c = s[i], cp = RAW_BYTE + c;
         int length = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
@@ -96,8 +105,10 @@ static int decode_utf8(const uint8_t *s, int n) {
         cps[count++] = cp;
         i += length;
     }
-    return count;
+    return count - first;
 }
+
+static int decode_utf8(const uint8_t *s, int n) { return decode_utf8_at(s, n, 0); }
 
 /* ---- NFC ---------------------------------------------------------------- */
 
@@ -310,6 +321,8 @@ static void bpe_word(int32_t start, int32_t end) {
     }
 }
 
+static void merge_and_emit(uint32_t n);
+
 static void bpe_bytes(const uint8_t *piece, uint32_t bytes) {
     if (t.header->flags & FLAG_IGNORE_MERGES) {
         int32_t whole = trie_lookup(piece, bytes);
@@ -318,6 +331,49 @@ static void bpe_bytes(const uint8_t *piece, uint32_t bytes) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < bytes; ++i)
         if (t.byte_ids[piece[i]] != EMPTY) symbols[n++] = t.byte_ids[piece[i]];
+    merge_and_emit(n);
+}
+
+/* With FLAG_METASPACE the decomposition table holds (code point, token ID) pairs. */
+static uint32_t character_token(uint32_t cp) {
+    uint32_t low = 0, high = t.header->decomp_count;
+    while (low < high) {
+        uint32_t mid = (low + high) / 2;
+        if (t.decomp[2 * mid] == cp) return t.decomp[2 * mid + 1];
+        if (t.decomp[2 * mid] < cp) low = mid + 1; else high = mid;
+    }
+    return EMPTY;
+}
+
+/* The whole text, n code points starting at cps[1], as one piece. */
+static void metaspace_text(int n) {
+    for (int i = 1; i <= n; ++i) if (cps[i] == ' ') cps[i] = METASPACE;
+    int start = 1;
+    uint32_t flags = t.header->flags;
+    if ((flags & FLAG_PREPEND_ALWAYS) || ((flags & FLAG_PREPEND_FIRST) && cps[1] != METASPACE))
+        cps[start = 0] = METASPACE;
+    uint32_t count = 0;
+    for (int i = start; i <= n; ++i) {
+        uint32_t cp = cps[i], token = cp < RAW_BYTE ? character_token(cp) : EMPTY;
+        if (token != EMPTY) { symbols[count++] = token; continue; }
+        uint8_t utf8[4]; uint32_t bytes = 0;
+        if (cp >= RAW_BYTE) utf8[bytes++] = (uint8_t)(cp - RAW_BYTE);
+        else if (cp < 0x80) utf8[bytes++] = (uint8_t)cp;
+        else if (cp < 0x800) { utf8[bytes++] = 0xC0 | (cp >> 6); utf8[bytes++] = 0x80 | (cp & 0x3F); }
+        else if (cp < 0x10000) {
+            utf8[bytes++] = 0xE0 | (cp >> 12); utf8[bytes++] = 0x80 | ((cp >> 6) & 0x3F);
+            utf8[bytes++] = 0x80 | (cp & 0x3F);
+        } else {
+            utf8[bytes++] = 0xF0 | (cp >> 18); utf8[bytes++] = 0x80 | ((cp >> 12) & 0x3F);
+            utf8[bytes++] = 0x80 | ((cp >> 6) & 0x3F); utf8[bytes++] = 0x80 | (cp & 0x3F);
+        }
+        for (uint32_t b = 0; b < bytes; ++b) symbols[count++] = t.byte_ids[utf8[b]];
+    }
+    merge_and_emit(count);
+}
+
+/* Applies the merges to symbols[0..n) in rank order, leftmost first, and emits the result. */
+static void merge_and_emit(uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) pair_rank(i, n);
     for (;;) {
         uint32_t best = EMPTY, at = 0;
@@ -384,6 +440,13 @@ int moirae_bpe_tokenize(const void *vocab_map, size_t vocab_size, const char *te
     t.out = token_out;
     t.max = max_tokens;
 
+    if (h->flags & FLAG_METASPACE) {
+        if ((size_t)h->decomp_count * 8 > room - h->off_decomp) return fail("Vocabulary tokenizer section is corrupt.");
+        /* Decoded one slot in, leaving room for the prepended U+2581. */
+        int count = decode_utf8_at((const uint8_t *)text, text_len, 1);
+        if (count) metaspace_text(count);
+        return t.failed ? -1 : (int)t.count;
+    }
     int n = decode_utf8((const uint8_t *)text, text_len);
     if (h->flags & FLAG_NFC) n = nfc(n);
     if (n < 0) return -1;

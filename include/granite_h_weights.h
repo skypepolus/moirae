@@ -15,9 +15,11 @@ typedef struct {
 
 /* Norm gains and the router are FP16; the small Mamba vectors and the
  * convolution are FP32. The other matrices are FP16, Q8_0, or Q4_K/Q6_K,
- * depending on the weight file. The output projection is tied to the embedding. */
+ * depending on the weight file. `output` is the embedding for models that tie
+ * the two. `attention_norm` is the norm before each layer's mixer, Mamba or
+ * attention; the feed-forward tensors exist only for models that have one. */
 typedef struct {
-    GhTensor token_embedding, output_norm;
+    GhTensor token_embedding, output, output_norm;
     GhTensor attention_norm[GH_LAYERS], ffn_norm[GH_LAYERS];
     GhTensor router[GH_LAYERS], expert_in[GH_LAYERS], expert_out[GH_LAYERS];
     GhTensor shared_in[GH_LAYERS], shared_out[GH_LAYERS];

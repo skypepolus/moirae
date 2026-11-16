@@ -30,7 +30,7 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
     if (memcmp(header->magic, "AOTW", 4) || header->version != 1 ||
         header->num_tensors != GH_TENSORS || header->total_size > size ||
         (uint64_t)sizeof(*header) + (uint64_t)header->num_tensors * sizeof(AOTTensorEntry) > size) {
-        fprintf(stderr, "[Granite-H] incompatible AOT header\n");
+        fprintf(stderr, GH_TAG " incompatible AOT header\n");
         return -1;
     }
     const AOTTensorEntry *entries = (const AOTTensorEntry *)((const uint8_t *)map + sizeof(*header));
@@ -59,6 +59,7 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
         const AOTTensorEntry *e = &entries[i];
         if (!strcmp(e->name, "token_embd.weight")) copy_ref(&w->token_embedding, e, size, MATRIX, GH_VOCAB * H);
         else if (!strcmp(e->name, "output_norm.weight")) copy_ref(&w->output_norm, e, size, F16, H);
+        else if (!GH_TIED_OUTPUT && !strcmp(e->name, "output.weight")) copy_ref(&w->output, e, size, MATRIX, GH_VOCAB * H);
         else if (!strncmp(e->name, "blk.", 4)) {
             char *end;
             unsigned long layer = strtoul(e->name + 4, &end, 10);
@@ -70,11 +71,13 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
                 }
         }
     }
-    if (!w->token_embedding.offset || !w->output_norm.offset) return -1;
+    if (GH_TIED_OUTPUT) w->output = w->token_embedding;
+    if (!w->token_embedding.offset || !w->output_norm.offset || !w->output.offset) return -1;
     for (unsigned l = 0; l < GH_LAYERS; ++l) {
-        if (!w->attention_norm[l].offset || !w->ffn_norm[l].offset || !w->router[l].offset ||
+        if (!w->attention_norm[l].offset) return -1;
+        if (GH_HAS_FFN && (!w->ffn_norm[l].offset || !w->router[l].offset ||
             !w->expert_in[l].offset || !w->expert_out[l].offset || !w->shared_in[l].offset ||
-            !w->shared_out[l].offset) return -1;
+            !w->shared_out[l].offset)) return -1;
         if (GH_IS_ATTENTION(l)) {
             if (!w->q[l].offset || !w->k[l].offset || !w->v[l].offset || !w->o[l].offset) return -1;
         } else if (!w->mamba_in[l].offset || !w->mamba_out[l].offset || !w->mamba_norm[l].offset ||

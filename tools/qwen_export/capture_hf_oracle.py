@@ -31,7 +31,15 @@ TOP = 5
 # output differ from its own value projection by about 66%; eager agrees.
 EAGER_ATTENTION = {"granite-h"}
 # Ternary-weight engines are captured in FP32, where their integer products are exact.
-FP32 = {"bitnet", "falcon3"}
+FP32 = {"bitnet", "falcon3", "codestral"}
+# Engines whose tokenizer has no chat template (and needs protobuf to load through
+# Transformers): control token IDs placed before and after the user text.
+MANUAL_PROMPT = {"codestral": ([1, 3], [4])}  # <s>[INST] ... [/INST]
+# Models trained with mamba_ssm's grouped gated norm. Transformers 4.57.6
+# normalizes across the whole inner width instead, which roughly doubles this
+# model's loss on code (1.83 against 0.97 on a 549-token sample), so the
+# reference is patched to normalize within each of the model's groups.
+GROUPED_MAMBA_NORM = {"codestral"}
 # Engines whose prompt starts with the BOS token the tokenizer adds, as in the model card's usage.
 WITH_BOS = {"bitnet"}
 # engine -> (messages before the user turn, the frontend's rendering, stop token IDs)
@@ -79,7 +87,29 @@ ENGINES = {
         "<|user|>\n{prompt}\n<|assistant|>\n",
         (11,),
     ),
+    "codestral": (
+        [],
+        "<s>[INST] {prompt}[/INST]",
+        (2,),
+    ),
 }
+
+
+def patch_grouped_mamba_norm(groups):
+    """Makes Transformers' Mamba2 gated norm normalize within each group, as mamba_ssm does."""
+    from transformers.models.mamba2 import modeling_mamba2
+
+    def forward(self, hidden_states, gate=None):
+        dtype = hidden_states.dtype
+        values = hidden_states.to(torch.float32)
+        if gate is not None:
+            values = values * torch.nn.functional.silu(gate.to(torch.float32))
+        shape = values.shape
+        grouped = values.reshape(*shape[:-1], groups, shape[-1] // groups)
+        grouped = grouped * torch.rsqrt(grouped.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
+        return self.weight * grouped.reshape(shape).to(dtype)
+
+    modeling_mamba2.MambaRMSNormGated.forward = forward
 
 
 def main():
@@ -98,14 +128,23 @@ def main():
         raise SystemExit("--max-new-tokens must be 1..512")
 
     prefix, layout, stop_ids = ENGINES[args.engine]
-    tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
-    messages = prefix + [{"role": "user", "content": args.prompt}]
-    rendered = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-    expected = layout.format(prompt=args.prompt)
-    if rendered != expected:
-        raise SystemExit("chat template differs from the Moirae frontend layout:\n"
-                         f"  template: {rendered!r}\n  frontend: {expected!r}")
-    prompt_ids = tokenizer(rendered, add_special_tokens=args.engine in WITH_BOS)["input_ids"]
+    if args.engine in MANUAL_PROMPT:
+        from tokenizers import Tokenizer
+        tokenizer = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
+        before, after = MANUAL_PROMPT[args.engine]
+        rendered = layout.format(prompt=args.prompt)
+        prompt_ids = before + tokenizer.encode(args.prompt, add_special_tokens=False).ids + after
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
+        messages = prefix + [{"role": "user", "content": args.prompt}]
+        rendered = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        expected = layout.format(prompt=args.prompt)
+        if rendered != expected:
+            raise SystemExit("chat template differs from the Moirae frontend layout:\n"
+                             f"  template: {rendered!r}\n  frontend: {expected!r}")
+        prompt_ids = tokenizer(rendered, add_special_tokens=args.engine in WITH_BOS)["input_ids"]
+    if args.engine in GROUPED_MAMBA_NORM:
+        patch_grouped_mamba_norm(json.loads((args.model_dir / "config.json").read_text())["n_groups"])
     dtype = torch.float32 if args.engine in FP32 else torch.float16
 
     extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
