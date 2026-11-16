@@ -6,14 +6,18 @@
 #include "granite_h_weights.h"
 #include "shm_ipc_protocol.h"
 
-enum { F32 = 0, F16 = 1 };
+/* GGML types, plus MATRIX for tensors that may be FP16 or Q8_0. */
+enum { F32 = 0, F16 = 1, Q8_0 = 8, MATRIX = 1000 };
 
 static void copy_ref(GhTensor *dst, const AOTTensorEntry *entry, size_t size, uint32_t type, uint64_t elements) {
-    if (entry->ggml_type != type || entry->offset % PAGE_SIZE_BYTES || entry->offset > size ||
-        entry->size_bytes > size - entry->offset ||
-        entry->size_bytes != elements * (type == F16 ? sizeof(uint16_t) : sizeof(float))) return;
+    uint32_t stored = entry->ggml_type;
+    if (type == MATRIX ? stored != F16 && stored != Q8_0 : stored != type) return;
+    uint64_t bytes = stored == Q8_0 ? elements / 32 * 34 : elements * (stored == F16 ? sizeof(uint16_t) : sizeof(float));
+    if (entry->offset % PAGE_SIZE_BYTES || entry->offset > size || entry->size_bytes > size - entry->offset ||
+        entry->size_bytes != bytes) return;
     dst->offset = entry->offset;
     dst->bytes = entry->size_bytes;
+    dst->q8 = stored == Q8_0;
 }
 
 int gh_map_weights(void *map, size_t size, GhWeights *w) {
@@ -33,13 +37,13 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
 #define T(name, field, type, elements) {name, offsetof(GhWeights, field), type, elements}
         T("attn_norm.weight", attention_norm, F16, H), T("ffn_norm.weight", ffn_norm, F16, H),
         T("moe.router.weight", router, F16, GH_EXPERTS * H),
-        T("moe.in.weight", expert_in, F16, (uint64_t)GH_EXPERTS * 2 * GH_EXPERT_WIDTH * H),
-        T("moe.out.weight", expert_out, F16, (uint64_t)GH_EXPERTS * H * GH_EXPERT_WIDTH),
-        T("shared.in.weight", shared_in, F16, 2 * GH_SHARED_WIDTH * H),
-        T("shared.out.weight", shared_out, F16, H * GH_SHARED_WIDTH),
-        T("attn.q.weight", q, F16, H * H), T("attn.k.weight", k, F16, GH_KV_WIDTH * H),
-        T("attn.v.weight", v, F16, GH_KV_WIDTH * H), T("attn.o.weight", o, F16, H * H),
-        T("mamba.in.weight", mamba_in, F16, GH_MAMBA_PROJ * H), T("mamba.out.weight", mamba_out, F16, H * I),
+        T("moe.in.weight", expert_in, MATRIX, (uint64_t)GH_EXPERTS * 2 * GH_EXPERT_WIDTH * H),
+        T("moe.out.weight", expert_out, MATRIX, (uint64_t)GH_EXPERTS * H * GH_EXPERT_WIDTH),
+        T("shared.in.weight", shared_in, MATRIX, 2 * GH_SHARED_WIDTH * H),
+        T("shared.out.weight", shared_out, MATRIX, H * GH_SHARED_WIDTH),
+        T("attn.q.weight", q, MATRIX, H * H), T("attn.k.weight", k, MATRIX, GH_KV_WIDTH * H),
+        T("attn.v.weight", v, MATRIX, GH_KV_WIDTH * H), T("attn.o.weight", o, MATRIX, H * H),
+        T("mamba.in.weight", mamba_in, MATRIX, GH_MAMBA_PROJ * H), T("mamba.out.weight", mamba_out, MATRIX, H * I),
         T("mamba.norm.weight", mamba_norm, F16, I),
         T("mamba.conv.weight", conv_weight, F32, GH_MAMBA_CONV_DIM * GH_MAMBA_TAPS),
         T("mamba.conv.bias", conv_bias, F32, GH_MAMBA_CONV_DIM),
@@ -50,7 +54,7 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
     const size_t layer_tensor_count = sizeof(layer_tensors) / sizeof(layer_tensors[0]);
     for (uint32_t i = 0; i < header->num_tensors; ++i) {
         const AOTTensorEntry *e = &entries[i];
-        if (!strcmp(e->name, "token_embd.weight")) copy_ref(&w->token_embedding, e, size, F16, GH_VOCAB * H);
+        if (!strcmp(e->name, "token_embd.weight")) copy_ref(&w->token_embedding, e, size, MATRIX, GH_VOCAB * H);
         else if (!strcmp(e->name, "output_norm.weight")) copy_ref(&w->output_norm, e, size, F16, H);
         else if (!strncmp(e->name, "blk.", 4)) {
             char *end;

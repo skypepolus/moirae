@@ -8,12 +8,14 @@
 #include "shm_ipc_protocol.h"
 
 static int copy_ref(DeepseekV2Tensor *dst, const AOTTensorEntry *entry, size_t size) {
-    if (entry->ggml_type != 1 || entry->offset % PAGE_SIZE_BYTES ||
+    /* FP16 (1) or GGML Q8_0 (8). */
+    if ((entry->ggml_type != 1 && entry->ggml_type != 8) || entry->offset % PAGE_SIZE_BYTES ||
         entry->offset > size || entry->size_bytes > size - entry->offset) {
         return -1;
     }
     dst->offset = entry->offset;
     dst->bytes = entry->size_bytes;
+    dst->q8 = entry->ggml_type == 8;
     return 0;
 }
 
@@ -93,6 +95,11 @@ int deepseek_v2_map_weights(void *map, size_t size, DeepseekV2Weights *w) {
     }
     if (!w->token_embedding.offset || !w->output_norm.offset || !w->output.offset ||
         !w->dense_gate.offset || !w->dense_up.offset || !w->dense_down.offset) return -1;
+    /* The kernels read these as FP16 only. */
+    if (w->output_norm.q8) return -1;
+    for (unsigned l = 0; l < sizeof(w->q) / sizeof(w->q[0]); ++l)
+        if (w->attention_norm[l].q8 || w->ffn_norm[l].q8 || w->kv_norm[l].q8 || w->kv_b[l].q8 ||
+            w->router[l].q8) return -1;
     for (unsigned l = 0; l < 27; ++l) {
         if (!w->attention_norm[l].offset || !w->ffn_norm[l].offset || !w->q[l].offset ||
             !w->kv_a[l].offset || !w->kv_norm[l].offset || !w->kv_b[l].offset || !w->o[l].offset)

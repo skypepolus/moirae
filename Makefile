@@ -175,7 +175,18 @@ $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backe
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(LDFLAGS) -o $@
 
-deepseek_v2_backend: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend
+# The Q8_0 backend is the same program with another default weight directory;
+# it loads the kernels built for FP16, which include the Q8_0 ones.
+$(DEEPSEEK_V2_BUILD_DIR)/q8_0/deepseek_v2_backend: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend
+	mkdir -p $(DEEPSEEK_V2_BUILD_DIR)/q8_0
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -DDEEPSEEK_V2_PRECISION=\"q8_0\" \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_engine.c \
+		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c $(SRC_SHARED)/moirae_sampler.c \
+		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(LDFLAGS) -o $@
+
+deepseek_v2_backend: $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend $(DEEPSEEK_V2_BUILD_DIR)/q8_0/deepseek_v2_backend
 
 deepseek_v2_all: deepseek_v2_kernels deepseek_v2_contract deepseek_v2_backend deepseek_v2_session_create deepseek_v2_session_status deepseek_v2_shutdown deepseek_v2_input_frontend deepseek_v2_output_frontend
 
@@ -251,7 +262,18 @@ $(KANANA_FP16_DIR)/kanana_backend: engines/kanana-2-30b-a3b/backend/kanana_engin
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(LDFLAGS) -o $@
 
-kanana_backend: $(KANANA_FP16_DIR)/kanana_backend
+# The Q8_0 backend is the same program with another default weight directory;
+# it loads the kernels built for FP16, which include the Q8_0 ones.
+$(KANANA_BUILD_DIR)/q8_0/kanana_backend: $(KANANA_FP16_DIR)/kanana_backend
+	mkdir -p $(KANANA_BUILD_DIR)/q8_0
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -DKANANA_PRECISION=\"q8_0\" \
+		engines/kanana-2-30b-a3b/backend/kanana_engine.c \
+		engines/kanana-2-30b-a3b/backend/kanana_weights.c $(SRC_SHARED)/moirae_sampler.c \
+		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		$(LDFLAGS) -o $@
+
+kanana_backend: $(KANANA_FP16_DIR)/kanana_backend $(KANANA_BUILD_DIR)/q8_0/kanana_backend
 
 kanana_all: kanana_kernels kanana_contract kanana_backend kanana_session_create kanana_session_status kanana_shutdown kanana_input_frontend kanana_output_frontend
 
@@ -549,12 +571,48 @@ GRANITE_KERNEL_SOURCES = $(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 GRANITE_BACKEND_SOURCES = $(SRC_GRANITE)/backend/granite_engine.c \
 	$(SRC_GRANITE)/backend/granite_weights.c \
 	$(SRC_GRANITE)/backend/metal_bridge_granite.m \
-	$(SRC_GRANITE)/backend/granite_precision_fp16.c \
 	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
 GRANITE_SESSION_HEADERS = include/qwen_session.h include/qwen_model_config.h
 # 1 opens a <think> block (the model's default); 0 makes it answer directly.
 GRANITE_THINKING ?= 1
+
+# $(1) = size directory and target infix (8b, 30b); $(2) = precision (fp16, q8_0).
+define GRANITE_PRECISION_RULES
+GRANITE_$(1)_$(2) = $$(GRANITE_$(1)_DIR)/$(2)
+GRANITE_$(1)_$(2)_SOURCES = $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+	$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal
+
+$$(GRANITE_$(1)_$(2)):
+	mkdir -p $$@
+
+$$(GRANITE_$(1)_$(2))/granite_kernels.metallib: $$(GRANITE_$(1)_$(2)_SOURCES) \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$(GRANITE_$(1)_$(2))
+	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_$(2))/granite_attention.air
+	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_common.air
+	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm.air
+	xcrun -sdk macosx metallib $$(GRANITE_$(1)_$(2))/granite_attention.air $$(GRANITE_$(1)_$(2))/granite_gemm_common.air $$(GRANITE_$(1)_$(2))/granite_gemm.air -o $$@
+
+$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib: $$(GRANITE_$(1)_$(2)_SOURCES) \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$(GRANITE_$(1)_$(2))
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_$(2))/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_metal4.air
+	xcrun -sdk macosx metallib $$(GRANITE_$(1)_$(2))/granite_attention_metal4.air $$(GRANITE_$(1)_$(2))/granite_gemm_common_metal4.air $$(GRANITE_$(1)_$(2))/granite_gemm_metal4.air -o $$@
+
+$$(GRANITE_$(1)_$(2))/granite_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
+		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
+		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		$$(GRANITE_$(1)_$(2))/granite_kernels.metallib \
+		$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$(GRANITE_$(1)_$(2))
+	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$$(GRANITE_$(1)_$(2))/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib\" \
+		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
+
+granite_$(1)_backend_$(2): $$(GRANITE_$(1)_$(2))/granite_backend
+.PHONY: granite_$(1)_backend_$(2)
+endef
 
 # $(1) = size directory and target infix (8b, 30b); $(2) = size macro for
 # include/granite_config.h.
@@ -567,34 +625,13 @@ GRANITE_$(1)_CFLAGS = -D$(2) -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" \
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
 	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
-	-DMOIRAE_METALLIB_PATH=\"$$(GRANITE_$(1)_FP16)/granite_kernels.metallib\" \
-	-DMOIRAE_METALLIB_METAL4_PATH=\"$$(GRANITE_$(1)_FP16)/granite_kernels_metal4.metallib\" \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GRANITE_WEIGHTS\" \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"$(1)\"
 
-$$(GRANITE_$(1)_FP16):
-	mkdir -p $$@
+$$(eval $$(call GRANITE_PRECISION_RULES,$(1),fp16))
+$$(eval $$(call GRANITE_PRECISION_RULES,$(1),q8_0))
 
-$$(GRANITE_$(1)_FP16)/granite_kernels.metallib: $$(GRANITE_KERNEL_SOURCES) | $$(GRANITE_$(1)_FP16)
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_FP16)/granite_attention.air
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_FP16)/granite_gemm_common.air
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $$(GRANITE_$(1)_FP16)/granite_gemm_fp16.air
-	xcrun -sdk macosx metallib $$(GRANITE_$(1)_FP16)/granite_attention.air $$(GRANITE_$(1)_FP16)/granite_gemm_common.air $$(GRANITE_$(1)_FP16)/granite_gemm_fp16.air -o $$@
-
-$$(GRANITE_$(1)_FP16)/granite_kernels_metal4.metallib: $$(GRANITE_KERNEL_SOURCES) | $$(GRANITE_$(1)_FP16)
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_FP16)/granite_attention_metal4.air
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_FP16)/granite_gemm_common_metal4.air
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $$(GRANITE_$(1)_FP16)/granite_gemm_fp16_metal4.air
-	xcrun -sdk macosx metallib $$(GRANITE_$(1)_FP16)/granite_attention_metal4.air $$(GRANITE_$(1)_FP16)/granite_gemm_common_metal4.air $$(GRANITE_$(1)_FP16)/granite_gemm_fp16_metal4.air -o $$@
-
-$$(GRANITE_$(1)_FP16)/granite_backend: $$(GRANITE_BACKEND_SOURCES) include/granite_config.h \
-		include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		$$(GRANITE_$(1)_FP16)/granite_kernels.metallib \
-		$$(GRANITE_$(1)_FP16)/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) $$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) -o $$@
-
-granite_$(1)_backend: $$(GRANITE_$(1)_FP16)/granite_backend
+granite_$(1)_backend: granite_$(1)_backend_fp16 granite_$(1)_backend_q8_0
 
 granite_$(1)_session_create: tools/qwen_session_create.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$(GRANITE_$(1)_FP16)
 	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_session_create
@@ -666,7 +703,13 @@ $(GRANITE_H_FP16_DIR)/granite_h_backend: $(GRANITE_H_BACKEND_SOURCES) $(GRANITE_
 		$(GRANITE_H_FP16_DIR)/granite_h_kernels_metal4.metallib $(SAMPLING_STAMP) | $(GRANITE_H_FP16_DIR)
 	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) $(LDFLAGS) $(GRANITE_H_BACKEND_SOURCES) -o $@
 
-granite_h_backend: $(GRANITE_H_FP16_DIR)/granite_h_backend
+# The Q8_0 backend is the same program with another default weight directory;
+# it loads the kernels built for FP16, which include the Q8_0 ones.
+$(GRANITE_H_BUILD_DIR)/q8_0/granite_h_backend: $(GRANITE_H_FP16_DIR)/granite_h_backend
+	mkdir -p $(GRANITE_H_BUILD_DIR)/q8_0
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) -DGH_PRECISION=\"q8_0\" $(LDFLAGS) $(GRANITE_H_BACKEND_SOURCES) -o $@
+
+granite_h_backend: $(GRANITE_H_FP16_DIR)/granite_h_backend $(GRANITE_H_BUILD_DIR)/q8_0/granite_h_backend
 
 granite_h_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
 	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) $< shared/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_session_create

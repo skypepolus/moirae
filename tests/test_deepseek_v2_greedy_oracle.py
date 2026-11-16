@@ -25,10 +25,10 @@ import numpy as np
 # the oracles, and (for engines with several precisions) the weights variable.
 ENGINES = {
     "deepseek-v2": dict(build="build/deepseek-v2-lite-chat", prefix="deepseek_v2",
-                        backend="build/deepseek-v2-lite-chat/fp16/deepseek_v2_backend",
+                        backend="build/deepseek-v2-lite-chat/{precision}/deepseek_v2_backend",
                         aot="deepseek-v2-lite-chat"),
     "kanana": dict(build="build/kanana-2-30b-a3b", prefix="kanana",
-                   backend="build/kanana-2-30b-a3b/fp16/kanana_backend", aot="kanana-2-30b-a3b"),
+                   backend="build/kanana-2-30b-a3b/{precision}/kanana_backend", aot="kanana-2-30b-a3b"),
     "qwen": dict(build="build/qwen2.5", prefix="qwen",
                  backend="build/qwen2.5/32b/{precision}/qwen_backend", aot="qwen2.5/32b",
                  weights_env="MOIRAE_QWEN_WEIGHTS"),
@@ -41,7 +41,7 @@ ENGINES = {
                     backend="build/falcon3-10b-instruct-1.58bit/fp16/falcon3_backend",
                     aot="falcon3-10b-instruct-1.58bit"),
     "granite-h": dict(build="build/granite-4.0-h-small", prefix="granite_h",
-                      backend="build/granite-4.0-h-small/fp16/granite_h_backend", aot="granite-4.0-h-small"),
+                      backend="build/granite-4.0-h-small/{precision}/granite_h_backend", aot="granite-4.0-h-small"),
     "granite-8b": dict(build="build/granite-4.2/8b", prefix="granite",
                        backend="build/granite-4.2/8b/{precision}/granite_backend",
                        aot="granite-4.2/8b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
@@ -138,7 +138,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=sorted(ENGINES), default="deepseek-v2")
     parser.add_argument("--precision", choices=("fp16", "q8_0", "q4_k_m"), default="fp16",
-                        help="backend precision for the 32B engines; oracles are FP16, so "
+                        help="backend precision (q4_k_m: Qwen and DeepSeek-R1 only); oracles are FP16, so "
                              "quantized backends are expected to diverge")
     parser.add_argument("--weights", type=Path,
                         help="AOT weight file for the 32B engines (default: the installed one)")

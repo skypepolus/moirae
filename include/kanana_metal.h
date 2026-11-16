@@ -10,7 +10,10 @@ void *kanana_metal_allocate(size_t length);
 void *kanana_metal_contents(void *buffer);
 void kanana_metal_wait(void);
 void kanana_embed(void *, void *, uint64_t, uint32_t);
+void kanana_embed_q8(void *, void *, uint64_t, uint32_t);
 void kanana_gemv(void *, void *, void *, uint64_t, uint32_t, uint32_t);
+/* Q8_0 counterparts of the kernels that read quantizable weights. */
+void kanana_gemv_q8(void *, void *, void *, uint64_t, uint32_t, uint32_t);
 void kanana_rmsnorm(void *, void *, void *, uint64_t, uint32_t);
 void kanana_residual(void *, void *, uint32_t);
 void kanana_swiglu(void *, void *, void *, uint32_t);
@@ -19,6 +22,7 @@ void kanana_cache_append(void *, void *, void *, uint32_t, uint64_t);
 void kanana_attention(void *, void *, void *, void *, void *, void *, void *, uint64_t, uint32_t, uint64_t);
 void kanana_route(void *, void *, void *, void *, uint64_t);
 void kanana_moe(void *, void *, void *, void *, void *, void *, void *, uint32_t);
+void kanana_moe_q8(void *, void *, void *, void *, void *, void *, void *, uint32_t);
 void kanana_argmax(void *, void *, uint32_t);
 
 /* Batched prefill. Kernel order matches the name table in the Metal bridge. */
@@ -36,6 +40,8 @@ typedef enum {
     KANANA_MOE_SCATTER,
     KANANA_GEMM_F16,
     KANANA_GEMM_F32,
+    KANANA_EMBED_BATCHED_Q8,
+    KANANA_DEQUANTIZE,
     KANANA_BATCH_KERNELS
 } KananaBatchKernel;
 

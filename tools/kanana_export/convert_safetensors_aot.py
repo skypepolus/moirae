@@ -9,14 +9,20 @@ the model's MLA and MoE topology.
 import argparse
 import json
 import struct
+import sys
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen_export"))
+import q8_0  # noqa: E402
+
 PAGE = 16384
 HEADER_SIZE = 32
 ENTRY_SIZE = 64
-F16 = 1
+F16, Q8_0 = 1, q8_0.GGML_TYPE_Q8_0
+# AOT suffixes the kernels read as FP16 only; --precision q8_0 quantizes every other tensor.
+KEEP_FP16 = ("norm.weight", "kv_b.weight", "router.weight", "router.bias")
 CONTRACT = {
     "architectures": ["DeepseekV3ForCausalLM"],
     "hidden_size": 2048,
@@ -180,7 +186,7 @@ def shard_header(path):
     return 8 + length, header
 
 
-def layout(input_dir):
+def layout(input_dir, precision="fp16"):
     index = json_file(input_dir / "model.safetensors.index.json")
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict):
@@ -210,7 +216,13 @@ def layout(input_dir):
             raise ValueError(f"invalid BF16 payload size for {source_name}")
         entries.append({"source": source_name, "target": target_name(source_name),
                         "path": path, "data_start": data_start, "offset": offsets[0],
-                        "size": elements * 2})
+                        "source_size": elements * 2})
+        entry = entries[-1]
+        quantized = precision != "fp16" and not entry["target"].endswith(KEEP_FP16)
+        entry["type"] = Q8_0 if quantized and precision == "q8_0" else F16
+        # q8_0-as-fp16 writes the Q8_0 values back as FP16, a reference for the Q8_0 kernels.
+        entry["requantized"] = quantized and precision == "q8_0-as-fp16"
+        entry["size"] = q8_0.quantized_bytes(elements) if entry["type"] == Q8_0 else elements * 2
     targets = {entry["target"] for entry in entries}
     if len(targets) != len(entries) or targets != expected_targets():
         missing, extra = expected_targets() - targets, targets - expected_targets()
@@ -220,20 +232,25 @@ def layout(input_dir):
 
 def write_tensor(source, destination, entry, chunk):
     source.seek(entry["data_start"] + entry["offset"])
-    remaining = entry["size"]
+    remaining = entry["source_size"]
     while remaining:
         raw = source.read(min(remaining, chunk))
         if not raw:
             raise ValueError(f"short payload for {entry['source']}")
         # BF16 -> FP32 -> IEEE FP16, preserving the model's selected FP16 contract.
         fp32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
-        destination.write(fp32.astype("<f2").tobytes())
+        if entry["type"] == Q8_0:
+            destination.write(q8_0.quantize(fp32).tobytes())
+        elif entry["requantized"]:
+            destination.write(q8_0.dequantize(q8_0.quantize(fp32)).astype("<f2").tobytes())
+        else:
+            destination.write(fp32.astype("<f2").tobytes())
         remaining -= len(raw)
 
 
-def convert(input_dir, output, chunk_mib=64):
+def convert(input_dir, output, chunk_mib=64, precision="fp16"):
     validate_config(json_file(input_dir / "config.json"))
-    entries = layout(input_dir)
+    entries = layout(input_dir, precision)
     if chunk_mib <= 0:
         raise ValueError("chunk-mib must be positive")
     offset = align(HEADER_SIZE + ENTRY_SIZE * len(entries))
@@ -247,7 +264,7 @@ def convert(input_dir, output, chunk_mib=64):
             name = entry["target"].encode("ascii")
             if len(name) >= 40:
                 raise ValueError(f"AOT name too long: {entry['target']}")
-            out.write(struct.pack("<40sIIQQ", name, F16, 0, entry["aot_offset"], entry["size"]))
+            out.write(struct.pack("<40sIIQQ", name, entry["type"], 0, entry["aot_offset"], entry["size"]))
         opened, position = {}, out.tell()
         try:
             for entry in entries:
@@ -266,9 +283,11 @@ if __name__ == "__main__":
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--precision", choices=("fp16", "q8_0", "q8_0-as-fp16"), default="fp16",
+                        help="q8_0 writes every matrix except KV-B and the router as GGML Q8_0 blocks")
     arguments = parser.parse_args()
     try:
-        convert(arguments.input_dir, arguments.output, arguments.chunk_mib)
+        convert(arguments.input_dir, arguments.output, arguments.chunk_mib, arguments.precision)
     except (OSError, ValueError) as error:
         raise SystemExit(f"conversion failed: {error}") from error
     print(f"Export completed: {arguments.output}")

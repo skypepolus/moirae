@@ -26,6 +26,53 @@ static inline float silu(float x) { return x / (1.0f + exp(-x)); }
     if (lane == 0) { float total = 0.0f; for (uint g = 0; g < (width + 31) / 32; ++g) total += partial[g]; partial[0] = total; } \
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+/* ---- Q8_0 weights -----------------------------------------------------------
+ * GGML Q8_0: blocks of 32 values stored as an FP16 scale followed by 32 signed
+ * bytes (34 bytes per block), value = scale x byte. Every matrix row here is a
+ * whole number of blocks. */
+constant uint Q8_BLOCK = 34;
+static inline float q8_scale(device const uchar *weights, ulong block) {
+    return float(*(device const half *)(weights + block * Q8_BLOCK));
+}
+static inline device const char *q8_values(device const uchar *weights, ulong block) {
+    return (device const char *)(weights + block * Q8_BLOCK + 2);
+}
+static inline float q8_value(device const uchar *weights, ulong index) {
+    return q8_scale(weights, index / 32) * float(q8_values(weights, index / 32)[index % 32]);
+}
+
+kernel void gh_embed_q8(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                        constant Params &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
+    if (i < GH_HIDDEN) out[i] = half(q8_value(weights, (ulong)p.slot * GH_HIDDEN + i) * p.scale);
+}
+
+kernel void gh_gemv_q8(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                       device const uchar *weights [[buffer(2)]], constant Params &p [[buffer(8)]],
+                       uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                       uint width [[threads_per_threadgroup]]) {
+    if (row >= p.rows) return;
+    ulong first = (ulong)row * (p.cols / 32);
+    float sum = 0.0f;
+    for (uint col = lane * 4; col < p.cols; col += width * 4) {
+        ulong block = first + col / 32;
+        float4 w = float4(*(device const packed_char4 *)(q8_values(weights, block) + col % 32));
+        sum += q8_scale(weights, block) * dot(w, float4(*(device const half4 *)(in + col)));
+    }
+    threadgroup float partial[8];
+    GROUP_SUM(sum, lane, width, partial)
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
+/* Writes rows x cols FP16 values for the batched matrix product to read. */
+kernel void gh_dequantize(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                          constant Params &p [[buffer(8)]], uint block [[thread_position_in_grid]]) {
+    if (block >= p.rows * (p.cols / 32)) return;
+    float scale = q8_scale(weights, block);
+    device const char *q = q8_values(weights, block);
+    device half *o = out + (ulong)block * 32;
+    for (uint i = 0; i < 32; ++i) o[i] = half(scale * float(q[i]));
+}
+
 kernel void gh_embed(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
                      constant Params &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
     if (i < GH_HIDDEN) out[i] = half(float(weights[(ulong)p.slot * GH_HIDDEN + i]) * p.scale);
@@ -230,6 +277,46 @@ kernel void gh_moe_in(device half *out [[buffer(0)]], device const half *in [[bu
     out[index] = half(silu(g) * u);
 }
 
+static inline float q8_row_dot(device const uchar *weights, ulong first_block, device const half *in, uint cols) {
+    float sum = 0.0f;
+    for (uint b = 0; b < cols / 32; ++b) {
+        device const char *q = q8_values(weights, first_block + b);
+        float partial = 0.0f;
+        for (uint i = 0; i < 32; i += 4)
+            partial += dot(float4(*(device const packed_char4 *)(q + i)), float4(*(device const half4 *)(in + b * 32 + i)));
+        sum += q8_scale(weights, first_block + b) * partial;
+    }
+    return sum;
+}
+
+kernel void gh_moe_in_q8(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                         device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                         uint index [[thread_position_in_grid]]) {
+    if (index >= GH_TOPK * GH_EXPERT_WIDTH) return;
+    uint route = index / GH_EXPERT_WIDTH, neuron = index % GH_EXPERT_WIDTH;
+    ulong gate = ((ulong)ids[route] * 2 * GH_EXPERT_WIDTH + neuron) * (GH_HIDDEN / 32);
+    ulong up = gate + (ulong)GH_EXPERT_WIDTH * (GH_HIDDEN / 32);
+    float g = q8_row_dot(weights, gate, in, GH_HIDDEN), u = q8_row_dot(weights, up, in, GH_HIDDEN);
+    out[index] = half(silu(g) * u);
+}
+
+kernel void gh_moe_out_q8(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
+                          device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                          device const half *route_weights [[buffer(4)]],
+                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                          uint width [[threads_per_threadgroup]]) {
+    if (row >= GH_HIDDEN) return;
+    float sum = 0.0f;
+    for (uint k = lane; k < GH_TOPK * GH_EXPERT_WIDTH; k += width) {
+        uint route = k / GH_EXPERT_WIDTH, neuron = k % GH_EXPERT_WIDTH;
+        sum += float(route_weights[route]) * float(intermediate[k]) *
+               q8_value(weights, ((ulong)ids[route] * GH_HIDDEN + row) * GH_EXPERT_WIDTH + neuron);
+    }
+    threadgroup float partial[8];
+    GROUP_SUM(sum, lane, width, partial)
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
 /* Expert output matrices are [expert][hidden][width]; one threadgroup per output row. */
 kernel void gh_moe_out(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
                        device const half *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
@@ -265,6 +352,13 @@ kernel void gh_embed_batched(device half *out [[buffer(0)]], device const half *
                              uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= GH_HIDDEN || gid.y >= p.n) return;
     out[(ulong)gid.y * GH_HIDDEN + gid.x] = half(float(weights[(ulong)tokens[gid.y] * GH_HIDDEN + gid.x]) * p.scale);
+}
+
+kernel void gh_embed_batched_q8(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                                device const uint *tokens [[buffer(2)]], constant Params &p [[buffer(8)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= GH_HIDDEN || gid.y >= p.n) return;
+    out[(ulong)gid.y * GH_HIDDEN + gid.x] = half(q8_value(weights, (ulong)tokens[gid.y] * GH_HIDDEN + gid.x) * p.scale);
 }
 
 /* One threadgroup per token. */

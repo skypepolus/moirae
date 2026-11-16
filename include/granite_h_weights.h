@@ -9,10 +9,12 @@
 typedef struct {
     uint64_t offset;
     uint64_t bytes;
+    uint32_t q8;  /* nonzero when stored as GGML Q8_0 blocks instead of FP16 */
 } GhTensor;
 
-/* Matrices and norm gains are FP16; the small Mamba vectors and the
- * convolution are FP32. The output projection is tied to the embedding. */
+/* Norm gains and the router are FP16; the small Mamba vectors and the
+ * convolution are FP32. The other matrices are FP16 or Q8_0, depending on the
+ * weight file. The output projection is tied to the embedding. */
 typedef struct {
     GhTensor token_embedding, output_norm;
     GhTensor attention_norm[GH_LAYERS], ffn_norm[GH_LAYERS];

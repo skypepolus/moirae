@@ -7,6 +7,7 @@
 typedef struct {
     uint64_t offset;
     uint64_t bytes;
+    uint32_t q8;  /* nonzero when stored as GGML Q8_0 blocks instead of FP16 */
 } DeepseekV2Tensor;
 
 typedef struct {

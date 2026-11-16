@@ -11,6 +11,91 @@ constant float YARN_ATTENTION_SCALE =
     (1.0f + 0.1f * 0.707f * 3.6888794541f) *
     (1.0f + 0.1f * 0.707f * 3.6888794541f);
 
+/* ---- Q8_0 weights -----------------------------------------------------------
+ * GGML Q8_0: blocks of 32 values stored as an FP16 scale followed by 32 signed
+ * bytes (34 bytes per block), value = scale x byte. Every matrix row here is a
+ * whole number of blocks. Norm gains, the router and KV-B stay FP16. */
+constant uint Q8_BLOCK = 34;
+static inline float q8_scale(device const uchar *weights, ulong block) {
+    return float(*(device const half *)(weights + block * Q8_BLOCK));
+}
+static inline device const char *q8_values(device const uchar *weights, ulong block) {
+    return (device const char *)(weights + block * Q8_BLOCK + 2);
+}
+static inline float q8_value(device const uchar *weights, ulong index) {
+    return q8_scale(weights, index / 32) * float(q8_values(weights, index / 32)[index % 32]);
+}
+static inline float q8_row_dot(device const uchar *weights, ulong first_block, device const half *in, uint cols) {
+    float sum = 0.0f;
+    for (uint b = 0; b < cols / 32; ++b) {
+        device const char *q = q8_values(weights, first_block + b);
+        float partial = 0.0f;
+        for (uint i = 0; i < 32; i += 4)
+            partial += dot(float4(*(device const packed_char4 *)(q + i)), float4(*(device const half4 *)(in + b * 32 + i)));
+        sum += q8_scale(weights, first_block + b) * partial;
+    }
+    return sum;
+}
+
+kernel void deepseek_v2_embed_q8(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                         device const uint *token [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < HIDDEN) out[i] = half(q8_value(weights, (ulong)token[0] * HIDDEN + i));
+}
+
+kernel void deepseek_v2_gemv_q8(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                        device const uchar *weights [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                        constant uint &cols [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    if (row >= rows) return;
+    ulong first = (ulong)row * (cols / 32);
+    float sum = 0.0f;
+    for (uint col = lane * 4; col < cols; col += width * 4) {
+        ulong block = first + col / 32;
+        float4 w = float4(*(device const packed_char4 *)(q8_values(weights, block) + col % 32));
+        sum += q8_scale(weights, block) * dot(w, float4(*(device const half4 *)(in + col)));
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) out[row] = half(partial[0]);
+}
+
+/* `offsets` holds byte offsets of each expert's gate, up and down matrices. */
+kernel void deepseek_v2_moe_gate_up_q8(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                               device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                               device const ulong *offsets [[buffer(4)]], constant uint &layer [[buffer(5)]],
+                               uint index [[thread_position_in_grid]]) {
+    if (index >= TOPK * 1408u) return;
+    uint route = index / 1408u, neuron = index % 1408u, expert = ids[route];
+    ulong base = ((ulong)layer * EXPERTS + expert) * 3;
+    float g = q8_row_dot(weights + offsets[base], (ulong)neuron * (HIDDEN / 32), in, HIDDEN);
+    float u = q8_row_dot(weights + offsets[base + 1], (ulong)neuron * (HIDDEN / 32), in, HIDDEN);
+    out[index] = half((g / (1.0f + exp(-g))) * u);
+}
+
+kernel void deepseek_v2_moe_down_q8(device half *out [[buffer(0)]], device const half *intermediate [[buffer(1)]],
+                            device const uchar *weights [[buffer(2)]], device const ushort *ids [[buffer(3)]],
+                            device const half *route_weights [[buffer(4)]], device const ulong *offsets [[buffer(5)]],
+                            constant uint &layer [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]], uint width [[threads_per_threadgroup]]) {
+    if (row >= HIDDEN) return;
+    float sum = 0.0f;
+    for (uint k = lane; k < TOPK * 1408u; k += width) {
+        uint route = k / 1408u, neuron = k % 1408u, expert = ids[route];
+        ulong down = offsets[((ulong)layer * EXPERTS + expert) * 3 + 2];
+        sum += float(route_weights[route]) * q8_value(weights + down, (ulong)row * 1408u + neuron) * float(intermediate[k]);
+    }
+    sum = simd_sum(sum); threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) { float total = 0.0f; for (uint i = 0; i < (width + 31) / 32; ++i) total += partial[i]; partial[0] = total; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!lane) out[row] = half(partial[0]);
+}
+
 kernel void deepseek_v2_embed(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
                               device const uint *token [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < HIDDEN) out[i] = weights[(ulong)token[0] * HIDDEN + i];
@@ -237,6 +322,24 @@ struct BatchParams {
     float scale;
 };
 constant uint CONTEXT = 131072, Q_DIM = 3072, CACHE_Q = 576;
+
+kernel void deepseek_v2_embed_batched_q8(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                                 device const uint *tokens [[buffer(2)]], constant BatchParams &p [[buffer(8)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= HIDDEN || gid.y >= p.tokens) return;
+    out[(ulong)gid.y * HIDDEN + gid.x] = half(q8_value(weights, (ulong)tokens[gid.y] * HIDDEN + gid.x));
+}
+
+/* Writes rows x cols FP16 values for the batched matrix product to read. */
+kernel void deepseek_v2_dequantize(device half *out [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                           constant BatchParams &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint block = gid.x;
+    if (block >= p.rows * (p.cols / 32)) return;
+    float scale = q8_scale(weights, block);
+    device const char *q = q8_values(weights, block);
+    device half *o = out + (ulong)block * 32;
+    for (uint i = 0; i < 32; ++i) o[i] = half(scale * float(q[i]));
+}
 
 kernel void deepseek_v2_embed_batched(device half *out [[buffer(0)]], device const half *weights [[buffer(1)]],
                                       device const uint *tokens [[buffer(2)]], constant BatchParams &p [[buffer(8)]],

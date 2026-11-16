@@ -750,6 +750,44 @@ python3 tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
 make test_bitnet_oracle    # or --engine falcon3 and test_falcon3_oracle
 ```
 
+## Q8_0 weights
+
+Besides the Qwen 2.5 and DeepSeek-R1 Q8_0 builds made from GGUF files, these
+engines can run GGML Q8_0 weights quantized directly from the original
+checkpoint (blocks of 32 values: an FP16 scale and 32 signed bytes):
+
+| Engine | Convert with | Backend | Kept in FP16 |
+| --- | --- | --- | --- |
+| Granite 4.2 8B, 30B | `tools/granite_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.2/<size>/q8_0/granite_backend` | nothing (norm gains are FP32) |
+| Granite 4.0 H Small | `tools/granite_h_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.0-h-small/q8_0/granite_h_backend` | norm gains, expert router (Mamba vectors stay FP32) |
+| Kanana-2 30B | `tools/kanana_export/convert_safetensors_aot.py --precision q8_0` | `build/kanana-2-30b-a3b/q8_0/kanana_backend` | norm gains, KV-B, expert router |
+| DeepSeek-V2-Lite | `tools/deepseek_v2_export/convert_safetensors_aot.py --precision q8_0` | `build/deepseek-v2-lite-chat/q8_0/deepseek_v2_backend` | norm gains, KV-B, expert router |
+
+Write the output to the model's `q8_0` directory, next to `fp16`, with the same
+file name, for example:
+
+```bash
+python3 tools/kanana_export/convert_safetensors_aot.py --precision q8_0 \
+  --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
+  --output ~/.moirae/bin/kanana-2-30b-a3b/q8_0/kanana_weights_aot.bin
+make kanana_all
+./build/kanana-2-30b-a3b/q8_0/kanana_backend --session-id "$SESSION_ID" &
+```
+
+The frontends, session tools and vocabulary are shared with the FP16 build.
+For Granite 4.2 the Q8_0 backend has its own kernels (copied from
+DeepSeek-R1). For the other three it is the same program as the FP16 backend
+with a different default weight directory: every tensor records how it is
+stored, decoding uses Q8_0 kernels that multiply scale and bytes directly, and
+batched prefill first writes each Q8_0 matrix out as FP16 for the Metal 4
+matrix product. Q8_0 does not apply to the ternary engines.
+
+`tests/test_deepseek_v2_greedy_oracle.py --engine <name> --precision q8_0`
+compares a Q8_0 backend with the FP16 oracles; quantized output may diverge
+from them. `--precision q8_0-as-fp16` in the same converters writes the
+quantized values back as FP16, so the FP16 backend can serve as a reference
+for the Q8_0 kernels.
+
 ## Measured Performance
 
 On an M5 Max, a 418-token FP16 prefill measured a median of **306.36 tok/s**

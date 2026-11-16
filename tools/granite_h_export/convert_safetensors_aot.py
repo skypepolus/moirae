@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Export Granite 4.0 H Small BF16 Safetensors as Moirae AOT weights.
 
-Matrices and norm gains are written as FP16. The Mamba convolution and the
+Matrices and norm gains are written as FP16. With --precision q8_0 the
+embedding and the projection, attention and MLP matrices are written as GGML
+Q8_0 blocks instead; norm gains and the small expert router stay FP16. The Mamba convolution and the
 per-head Mamba vectors (A_log, D, dt_bias) are written as FP32, which is how
 the engine's state-space kernels read them. The compact tensor names are part
 of the engine ABI (see engines/granite-4.0-h-small/backend/granite_h_weights.c).
@@ -10,14 +12,20 @@ of the engine ABI (see engines/granite-4.0-h-small/backend/granite_h_weights.c).
 import argparse
 import json
 import struct
+import sys
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen_export"))
+import q8_0  # noqa: E402
+
 PAGE = 16384
 HEADER_SIZE = 32
 ENTRY_SIZE = 64
-F32, F16 = 0, 1
+F32, F16, Q8_0 = 0, 1, q8_0.GGML_TYPE_Q8_0
+# AOT suffixes kept in FP16 when quantizing.
+KEEP_FP16 = ("norm.weight", "moe.router.weight")
 LAYERS = 40
 LAYER_TYPES = ["attention" if layer % 10 == 5 else "mamba" for layer in range(LAYERS)]
 CONTRACT = {
@@ -121,7 +129,7 @@ def shard_header(path):
     return 8 + length, header
 
 
-def layout(input_dir):
+def layout(input_dir, precision="fp16"):
     weight_map = json_file(input_dir / "model.safetensors.index.json").get("weight_map")
     if not isinstance(weight_map, dict):
         raise ValueError("missing Safetensors weight_map")
@@ -148,9 +156,13 @@ def layout(input_dir):
         elements = int(np.prod(shape))
         if (not isinstance(offsets, list) or len(offsets) != 2 or offsets[1] - offsets[0] != elements * 2):
             raise ValueError(f"invalid BF16 payload for {source_name}")
+        quantized = kind == F16 and precision != "fp16" and not target.endswith(KEEP_FP16)
+        if quantized and precision == "q8_0":
+            kind = Q8_0
+        size = q8_0.quantized_bytes(elements) if kind == Q8_0 else elements * (2 if kind == F16 else 4)
         entries.append({"source": source_name, "target": target, "path": path, "data_start": data_start,
-                        "offset": offsets[0], "elements": elements, "type": kind,
-                        "size": elements * (2 if kind == F16 else 4)})
+                        "offset": offsets[0], "elements": elements, "type": kind, "size": size,
+                        "requantized": quantized and precision == "q8_0-as-fp16"})
     return sorted(entries, key=lambda entry: entry["target"])
 
 
@@ -162,16 +174,21 @@ def write_tensor(source, destination, entry, chunk):
         if not raw:
             raise ValueError(f"short payload for {entry['source']}")
         fp32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
-        destination.write(fp32.astype("<f2" if entry["type"] == F16 else "<f4").tobytes())
+        if entry["type"] == Q8_0:
+            destination.write(q8_0.quantize(fp32).tobytes())
+        elif entry["requantized"]:
+            destination.write(q8_0.dequantize(q8_0.quantize(fp32)).astype("<f2").tobytes())
+        else:
+            destination.write(fp32.astype("<f2" if entry["type"] == F16 else "<f4").tobytes())
         remaining -= len(raw)
 
 
-def convert(input_dir, output, chunk_mib=64):
+def convert(input_dir, output, chunk_mib=64, precision="fp16"):
     config = json_file(input_dir / "config.json")
     for key, expected in CONTRACT.items():
         if key not in config or config[key] != expected:
             raise ValueError(f"unsupported config: {key}={config.get(key)!r}, expected {expected!r}")
-    entries = layout(input_dir)
+    entries = layout(input_dir, precision)
     if chunk_mib <= 0:
         raise ValueError("chunk-mib must be positive")
     offset = align(HEADER_SIZE + ENTRY_SIZE * len(entries))
@@ -207,9 +224,11 @@ def main():
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--precision", choices=("fp16", "q8_0", "q8_0-as-fp16"), default="fp16",
+                        help="q8_0-as-fp16 writes the Q8_0 values back as FP16, a reference for the Q8_0 kernels")
     args = parser.parse_args()
     try:
-        count, size = convert(args.input_dir, args.output, args.chunk_mib)
+        count, size = convert(args.input_dir, args.output, args.chunk_mib, args.precision)
     except (OSError, ValueError) as error:
         raise SystemExit(f"Conversion failed: {error}") from error
     print(f"Export completed: {args.output} ({count} tensors, {size / 1e9:.1f} GB)")

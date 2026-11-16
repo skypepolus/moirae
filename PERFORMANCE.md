@@ -219,6 +219,44 @@ after 19 matching tokens, at steps where the reference scored the two tokens
 8-bit rounding boundary, so near-ties are expected to resolve differently more
 often here than in the FP16 engines.
 
+### Q8_0 quantized from the original checkpoints
+
+Fresh greedy backends, one at a time on an M5 Max, on each engine's
+repeated-sentence prompt (about 1.44K tokens), weights already in memory.
+FP16 figures are from the sections above or re-measured in the same session.
+
+| Engine | Weights FP16 -> Q8_0 (GB) | Prefill FP16 -> Q8_0 (tok/s) | Decode FP16 -> Q8_0 (tok/s) |
+| --- | --- | --- | --- |
+| Granite 4.2 8B | 17.6 -> 9.3 | ~1,100 -> ~1,065 | ~26 -> ~49.6 |
+| Granite 4.2 30B | 58.6 -> 31.1 | ~375 -> ~385 | ~7.8 -> ~16.3 |
+| Granite 4.0 H Small | 64.4 -> 34.2 | ~868 -> ~855 | 20.3 -> 26.8 |
+| Kanana-2 30B | 61.3 -> 32.8 | ~670 -> ~675 | 20.0 -> 21.6 |
+| DeepSeek-V2-Lite | 31.4 -> 16.7 | ~1,370 -> ~1,540 | 32.8 -> 36.1 |
+
+Decode nearly doubles for the dense Granite 4.2 models, where it is limited by
+reading every weight once per token. The mixture-of-experts engines read only
+the routed experts, so their decode is limited by kernel and dispatch time and
+gains much less; their Q8_0 kernels are unoptimized.
+
+Greedy token IDs against the FP16 Hugging Face oracles
+(`--precision q8_0`):
+
+- Granite 4.2 8B: all five prompts match. 30B: four match, one diverges after
+  8 tokens at a 0.06 near-tie.
+- Granite 4.0 H Small: all four match on both prefill paths.
+- Kanana-2: three of five match on the default path (two diverge at reference
+  margins of 0.38 and 1.16); DeepSeek-V2-Lite: four match, two exact ties, one
+  diverges at a margin of 0.25.
+
+For Kanana-2 and DeepSeek-V2-Lite the Q8_0 kernels were also checked against
+the FP16 backend running the same quantized values written back as FP16. Over
+a 43-token prompt, the dense first layer agreed to within 0.15%, and in the
+first expert layer the tokens routed to the same experts agreed to within
+0.33%. One or two tokens per prompt were routed to a different near-tied
+expert, which changes that token's expert output by 4-8% and accounts for the
+two runs choosing different tokens later. The same sensitivity explains why
+these two models diverge from the FP16 oracle more readily than the dense ones.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

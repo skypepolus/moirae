@@ -10,7 +10,10 @@ void *deepseek_v2_metal_allocate(size_t length);
 void *deepseek_v2_metal_contents(void *buffer);
 void deepseek_v2_metal_wait(void);
 void deepseek_v2_embed(void *, void *, uint64_t, uint32_t);
+void deepseek_v2_embed_q8(void *, void *, uint64_t, uint32_t);
 void deepseek_v2_gemv(void *, void *, void *, uint64_t, uint32_t, uint32_t);
+/* Q8_0 counterparts of the kernels that read quantizable weights. */
+void deepseek_v2_gemv_q8(void *, void *, void *, uint64_t, uint32_t, uint32_t);
 void deepseek_v2_rmsnorm(void *, void *, void *, uint64_t, uint32_t);
 void deepseek_v2_residual(void *, void *, uint32_t);
 void deepseek_v2_swiglu(void *, void *, void *, uint32_t);
@@ -19,6 +22,7 @@ void deepseek_v2_cache_append(void *, void *, void *, uint32_t, uint64_t);
 void deepseek_v2_attention(void *, void *, void *, void *, void *, void *, void *, uint64_t, uint32_t, uint64_t);
 void deepseek_v2_route(void *, void *, void *);
 void deepseek_v2_moe(void *, void *, void *, void *, void *, void *, void *, uint32_t);
+void deepseek_v2_moe_q8(void *, void *, void *, void *, void *, void *, void *, uint32_t);
 void deepseek_v2_argmax(void *, void *, uint32_t);
 
 /* Batched prefill. Kernel order matches the name table in the Metal bridge. */
@@ -36,6 +40,8 @@ typedef enum {
     DEEPSEEK_V2_MOE_SCATTER,
     DEEPSEEK_V2_GEMM_F16,
     DEEPSEEK_V2_GEMM_F32,
+    DEEPSEEK_V2_EMBED_BATCHED_Q8,
+    DEEPSEEK_V2_DEQUANTIZE,
     DEEPSEEK_V2_BATCH_KERNELS
 } DeepseekV2BatchKernel;
 

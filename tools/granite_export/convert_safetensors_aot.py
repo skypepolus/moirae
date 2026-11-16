@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert Granite 4.2 8B or 30B BF16 Safetensors into Moirae FP16 AOT weights.
+"""Convert Granite 4.2 8B or 30B BF16 Safetensors into Moirae FP16 or Q8_0 AOT weights.
 
 Granite uses the same tensor layout as the Qwen-shaped converter, without
 attention biases, so this reuses it with Granite's expected configuration.
@@ -43,8 +43,11 @@ def main() -> None:
     parser.add_argument("--input-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--chunk-mib", type=int, default=64)
+    parser.add_argument("--precision", choices=base.PRECISIONS, default="fp16",
+                        help="matrix format; q8_0-as-fp16 writes the Q8_0 values as FP16 for testing")
     args = parser.parse_args()
     base.EXPECTED_CONFIG.update(SIZES[args.size])
+    base.PRECISION = args.precision
     try:
         base.convert(args.input_dir, args.output, args.chunk_mib * 1024 * 1024)
     except (OSError, ValueError) as error:
