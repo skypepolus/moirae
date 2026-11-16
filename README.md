@@ -37,7 +37,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B and 30B in FP16
+* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B and 30B, and Granite 4.0 H Small (Mamba2 hybrid), in FP16
 
 
 * **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
@@ -411,6 +411,7 @@ plain `make` uses them:
 | DeepSeek-V2-Lite-Chat | 0.3 | off | off |
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
+| Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
 
 Override any of them through `make`; the rest keep their defaults:
 
@@ -603,6 +604,70 @@ make test_granite_8b_oracle    # or test_granite_30b_oracle
 
 IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. Only FP16 is built.
+
+## Granite 4.0 H Small (Mamba2 hybrid, FP16, 131K)
+
+`engines/granite-4.0-h-small` is a dedicated engine for
+`ibm-granite/granite-4.0-h-small` (Apache 2.0, about 32B parameters). Of its 40
+layers, 36 are Mamba2 state-space layers and 4 (layers 5, 15, 25 and 35) are
+grouped-query attention without positional encoding. Every layer is followed by
+a mixture of 72 experts (10 active, weighted by a softmax over the chosen
+router logits) plus a shared MLP. The embedding is scaled by 12, both residual
+branches by 0.22, and the logits are divided by 16; the output projection is
+the embedding matrix.
+
+A Mamba2 layer keeps a fixed-size state instead of a per-token cache: 8192
+channels of 128 FP32 values plus the last three convolution inputs. For all 36
+layers that is 151 MB per session however long the context is. Only the four
+attention layers keep keys and values, 16 KB per token.
+
+```bash
+python3 tools/granite_h_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/granite-4.0-h-small \
+  --output ~/.moirae/bin/granite-4.0-h-small/fp16/granite_h_weights_aot.bin
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/granite-4.0-h-small/tokenizer.json \
+  --output ~/.moirae/bin/granite-4.0-h-small/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.0-h-small/frontend/granite_h_tokens.c
+make granite_h_all
+
+SESSION_ID=$(./build/granite-4.0-h-small/granite_h_session_create)
+./build/granite-4.0-h-small/granite_h_output_frontend --session-id "$SESSION_ID" &
+./build/granite-4.0-h-small/fp16/granite_h_backend --session-id "$SESSION_ID" &
+./build/granite-4.0-h-small/granite_h_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
+```
+
+The converter checks the configuration and all 586 tensors before writing the
+64.4 GB AOT file. Matrices and norm gains are FP16; the Mamba convolution and
+per-head vectors are FP32. The prompt uses the model's role markers and the
+default system message from its chat template; tools and documents are not
+implemented.
+
+Prompts are prefilled in chunks of up to 512 tokens. Matrix products run over
+the whole chunk with the Metal 4 tensor API, and the state-space recurrence
+runs in token order inside one kernel. Without Metal 4, or with
+`MOIRAE_GRANITE_H_DISABLE_BATCHED_PREFILL=1`, prompts are processed one token
+at a time. `MOIRAE_GRANITE_H_PREFILL_CHUNK` (2-512) shrinks the chunks,
+`MOIRAE_GRANITE_H_WEIGHTS` selects another weight file, and
+`MOIRAE_GRANITE_H_DUMP` writes the hidden state after every mixer and layer
+for comparison with a reference.
+
+Correctness is checked against Hugging Face greedy decoding:
+
+```bash
+python3 tools/qwen_export/capture_hf_oracle.py --engine granite-h \
+  --model-dir ~/.moirae/models/granite-4.0-h-small \
+  --output ~/.moirae/bin/granite-4.0-h-small/oracles/hello.npz \
+  --prompt 'Hello' --max-new-tokens 24
+make test_granite_h_oracle
+```
+
+The capture uses the reference's plain ("eager") attention. With Transformers
+4.57.6 on MPS its default attention path is wrong for this model: the first
+token, which can only attend to itself, comes out 66% away from its own value
+projection, against 0.03% for the eager path. The reference recomputes the
+whole prefix with a memory-heavy Mamba formulation, so captures are slow and
+no oracle was captured for the 1.4K-token benchmark prompt.
 
 ## Measured Performance
 

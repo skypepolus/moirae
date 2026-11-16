@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Export Granite 4.0 H Small BF16 Safetensors as Moirae AOT weights.
+
+Matrices and norm gains are written as FP16. The Mamba convolution and the
+per-head Mamba vectors (A_log, D, dt_bias) are written as FP32, which is how
+the engine's state-space kernels read them. The compact tensor names are part
+of the engine ABI (see engines/granite-4.0-h-small/backend/granite_h_weights.c).
+"""
+
+import argparse
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+
+PAGE = 16384
+HEADER_SIZE = 32
+ENTRY_SIZE = 64
+F32, F16 = 0, 1
+LAYERS = 40
+LAYER_TYPES = ["attention" if layer % 10 == 5 else "mamba" for layer in range(LAYERS)]
+CONTRACT = {
+    "architectures": ["GraniteMoeHybridForCausalLM"],
+    "hidden_size": 4096,
+    "num_hidden_layers": LAYERS,
+    "layer_types": LAYER_TYPES,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "attention_bias": False,
+    "attention_multiplier": 0.0078125,
+    "position_embedding_type": "nope",
+    "num_local_experts": 72,
+    "num_experts_per_tok": 10,
+    "intermediate_size": 768,
+    "shared_intermediate_size": 1536,
+    "mamba_expand": 2,
+    "mamba_n_heads": 128,
+    "mamba_d_head": 64,
+    "mamba_d_state": 128,
+    "mamba_d_conv": 4,
+    "mamba_n_groups": 1,
+    "mamba_conv_bias": True,
+    "mamba_proj_bias": False,
+    "normalization_function": "rmsnorm",
+    "hidden_act": "silu",
+    "rms_norm_eps": 1e-5,
+    "embedding_multiplier": 12,
+    "residual_multiplier": 0.22,
+    "logits_scaling": 16,
+    "tie_word_embeddings": True,
+    "vocab_size": 100352,
+    "max_position_embeddings": 131072,
+    "eos_token_id": 100257,
+}
+
+# Checkpoint suffix -> (AOT suffix, shape, element type).
+COMMON = {
+    "input_layernorm.weight": ("attn_norm.weight", [4096], F16),
+    "post_attention_layernorm.weight": ("ffn_norm.weight", [4096], F16),
+    "block_sparse_moe.router.layer.weight": ("moe.router.weight", [72, 4096], F16),
+    "block_sparse_moe.input_linear.weight": ("moe.in.weight", [72, 1536, 4096], F16),
+    "block_sparse_moe.output_linear.weight": ("moe.out.weight", [72, 4096, 768], F16),
+    "shared_mlp.input_linear.weight": ("shared.in.weight", [3072, 4096], F16),
+    "shared_mlp.output_linear.weight": ("shared.out.weight", [4096, 1536], F16),
+}
+ATTENTION = {
+    "self_attn.q_proj.weight": ("attn.q.weight", [4096, 4096], F16),
+    "self_attn.k_proj.weight": ("attn.k.weight", [1024, 4096], F16),
+    "self_attn.v_proj.weight": ("attn.v.weight", [1024, 4096], F16),
+    "self_attn.o_proj.weight": ("attn.o.weight", [4096, 4096], F16),
+}
+MAMBA = {
+    "mamba.in_proj.weight": ("mamba.in.weight", [16768, 4096], F16),
+    "mamba.out_proj.weight": ("mamba.out.weight", [4096, 8192], F16),
+    "mamba.norm.weight": ("mamba.norm.weight", [8192], F16),
+    "mamba.conv1d.weight": ("mamba.conv.weight", [8448, 1, 4], F32),
+    "mamba.conv1d.bias": ("mamba.conv.bias", [8448], F32),
+    "mamba.A_log": ("mamba.a_log", [128], F32),
+    "mamba.D": ("mamba.d", [128], F32),
+    "mamba.dt_bias": ("mamba.dt_bias", [128], F32),
+}
+GLOBAL = {
+    "model.embed_tokens.weight": ("token_embd.weight", [100352, 4096], F16),
+    "model.norm.weight": ("output_norm.weight", [4096], F16),
+}
+
+
+def expected_tensors():
+    """Checkpoint name -> (AOT name, shape, type) for the whole model."""
+    tensors = dict(GLOBAL)
+    for layer, kind in enumerate(LAYER_TYPES):
+        for suffix, (target, shape, kind_type) in {**COMMON, **(ATTENTION if kind == "attention" else MAMBA)}.items():
+            tensors[f"model.layers.{layer}.{suffix}"] = (f"blk.{layer}.{target}", shape, kind_type)
+    return tensors
+
+
+def align(value):
+    return (value + PAGE - 1) & -PAGE
+
+
+def json_file(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read {path}: {error}") from error
+
+
+def shard_header(path):
+    with path.open("rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError(f"short Safetensors header in {path}")
+        length = struct.unpack("<Q", raw)[0]
+        if length == 0 or length > path.stat().st_size - 8:
+            raise ValueError(f"invalid Safetensors header length in {path}")
+        try:
+            header = json.loads(f.read(length))
+        except json.JSONDecodeError as error:
+            raise ValueError(f"invalid Safetensors JSON in {path}") from error
+    return 8 + length, header
+
+
+def layout(input_dir):
+    weight_map = json_file(input_dir / "model.safetensors.index.json").get("weight_map")
+    if not isinstance(weight_map, dict):
+        raise ValueError("missing Safetensors weight_map")
+    expected = expected_tensors()
+    if set(weight_map) != set(expected):
+        missing, extra = set(expected) - set(weight_map), set(weight_map) - set(expected)
+        raise ValueError(f"checkpoint tensor contract mismatch (missing={sorted(missing)[:3]}, "
+                         f"extra={sorted(extra)[:3]})")
+    headers, entries = {}, []
+    for source_name, shard_name in weight_map.items():
+        if shard_name not in headers:
+            path = input_dir / shard_name
+            if not path.is_file():
+                raise ValueError(f"missing indexed shard {path}")
+            headers[shard_name] = (path, *shard_header(path))
+        path, data_start, header = headers[shard_name]
+        tensor = header.get(source_name)
+        if not isinstance(tensor, dict) or tensor.get("dtype") != "BF16":
+            raise ValueError(f"{source_name} is not BF16")
+        target, shape, kind = expected[source_name]
+        offsets = tensor.get("data_offsets")
+        if tensor.get("shape") != shape:
+            raise ValueError(f"shape contract mismatch for {source_name}: {tensor.get('shape')}")
+        elements = int(np.prod(shape))
+        if (not isinstance(offsets, list) or len(offsets) != 2 or offsets[1] - offsets[0] != elements * 2):
+            raise ValueError(f"invalid BF16 payload for {source_name}")
+        entries.append({"source": source_name, "target": target, "path": path, "data_start": data_start,
+                        "offset": offsets[0], "elements": elements, "type": kind,
+                        "size": elements * (2 if kind == F16 else 4)})
+    return sorted(entries, key=lambda entry: entry["target"])
+
+
+def write_tensor(source, destination, entry, chunk):
+    source.seek(entry["data_start"] + entry["offset"])
+    remaining = entry["elements"] * 2
+    while remaining:
+        raw = source.read(min(remaining, chunk))
+        if not raw:
+            raise ValueError(f"short payload for {entry['source']}")
+        fp32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
+        destination.write(fp32.astype("<f2" if entry["type"] == F16 else "<f4").tobytes())
+        remaining -= len(raw)
+
+
+def convert(input_dir, output, chunk_mib=64):
+    config = json_file(input_dir / "config.json")
+    for key, expected in CONTRACT.items():
+        if key not in config or config[key] != expected:
+            raise ValueError(f"unsupported config: {key}={config.get(key)!r}, expected {expected!r}")
+    entries = layout(input_dir)
+    if chunk_mib <= 0:
+        raise ValueError("chunk-mib must be positive")
+    offset = align(HEADER_SIZE + ENTRY_SIZE * len(entries))
+    for entry in entries:
+        entry["aot_offset"] = offset
+        offset = align(offset + entry["size"])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("wb") as out:
+        out.write(struct.pack("<4sIIIQQ", b"AOTW", 1, len(entries), 0, offset, 0))
+        for entry in entries:
+            name = entry["target"].encode("ascii")
+            if len(name) >= 40:
+                raise ValueError(f"AOT name too long: {entry['target']}")
+            out.write(struct.pack("<40sIIQQ", name, entry["type"], 0, entry["aot_offset"], entry["size"]))
+        opened, position = {}, out.tell()
+        try:
+            for entry in entries:
+                out.write(b"\0" * (entry["aot_offset"] - position))
+                source = opened.get(entry["path"])
+                if source is None:
+                    source = opened[entry["path"]] = entry["path"].open("rb")
+                write_tensor(source, out, entry, chunk_mib * 1024 * 1024)
+                position = out.tell()
+            out.write(b"\0" * (offset - position))
+        finally:
+            for source in opened.values():
+                source.close()
+    return len(entries), offset
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--input-dir", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--chunk-mib", type=int, default=64)
+    args = parser.parse_args()
+    try:
+        count, size = convert(args.input_dir, args.output, args.chunk_mib)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Conversion failed: {error}") from error
+    print(f"Export completed: {args.output} ({count} tensors, {size / 1e9:.1f} GB)")
+
+
+if __name__ == "__main__":
+    main()

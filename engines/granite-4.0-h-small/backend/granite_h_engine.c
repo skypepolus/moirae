@@ -1,0 +1,489 @@
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "granite_h_config.h"
+#include "granite_h_metal.h"
+#include "granite_h_weights.h"
+/* Sampling defaults: the model card gives none, so decoding is greedy unless
+ * overridden with -D (see include/moirae_sampler.h). */
+#ifndef MOIRAE_TEMPERATURE
+#define MOIRAE_TEMPERATURE 0
+#endif
+#include "moirae_sampler.h"
+#include "qwen_session.h"
+#include "shm_ipc_protocol.h"
+
+int prepare_temp_kv_cache_path(uint64_t, char *, size_t);
+void *create_temp_kv_cache(const char *, size_t, int *);
+int setup_uds_server(const char *);
+int server_receive_frame(int, UDSControlFrame *);
+int connect_uds(const char *);
+int send_control_frame(int, const UDSControlFrame *);
+void *map_readonly_aot_file(const char *, size_t *);
+
+#define TAG "[Granite-H]"
+#define BATCH_MAX 512u
+#define PAIRS_MAX (BATCH_MAX * GH_TOPK)
+
+/* Buffers for batched prefill; rows are tokens unless noted. */
+typedef struct {
+    void *tokens, *hidden, *norm, *mix, *down;
+    void *projection, *conv, *steps, *y, *gated;
+    void *q, *k, *v, *attention;
+    void *router, *expert_ids, *expert_weights, *shared, *shared_mid;
+    /* Rows are routed (token, expert) pairs, grouped by expert. */
+    void *pair_token, *pair_position, *expert_in, *expert_pre, *expert_mid, *expert_out;
+} Batch;
+
+typedef struct {
+    Batch b;
+    int batched;
+    void *weights, *cache;
+    /* Per-session Mamba state: fixed size, independent of the context length. */
+    void *ssm_state;   /* [mamba layer][inner][state] FP32 */
+    void *conv_state;  /* [mamba layer][conv dim][3] FP16 */
+    void *hidden, *norm, *mix, *down;
+    void *projection, *conv, *y, *gated;
+    void *q, *k, *v, *attention, *scores;
+    void *router, *expert_ids, *expert_weights, *expert_mid, *shared, *shared_mid;
+    void *logits, *token;
+    const GhWeights *model;
+    FILE *dump;
+} State;
+
+/* MOIRAE_GRANITE_H_DUMP: raw FP16 hidden state after the embedding and, for
+ * every layer, after the mixer and after the feed-forward block, for each
+ * token, for comparison with a reference. */
+static void dump_hidden(State *s) {
+    if (!s->dump) return;
+    gh_metal_wait();
+    fwrite(gh_metal_contents(s->hidden), sizeof(uint16_t), GH_HIDDEN, s->dump);
+    fflush(s->dump);
+}
+
+#define BIND(...) (GhBinding[]){__VA_ARGS__}, (uint32_t)(sizeof((GhBinding[]){__VA_ARGS__}) / sizeof(GhBinding))
+
+static void gemv(State *s, void *out, void *in, uint64_t weight_offset, uint32_t rows, uint32_t cols) {
+    GhParams p = {.rows = rows, .cols = cols};
+    gh_run(GH_GEMV, BIND({out, 0}, {in, 0}, {s->weights, weight_offset}), &p, rows);
+}
+
+static void rmsnorm(State *s, void *out, void *in, uint64_t weight_offset) {
+    GhParams p = {.n = GH_HIDDEN, .eps = GH_RMS_EPS};
+    gh_run(GH_RMSNORM, BIND({out, 0}, {in, 0}, {s->weights, weight_offset}), &p, 1);
+}
+
+static void axpy(void *a, void *b, float scale) {
+    GhParams p = {.n = GH_HIDDEN, .scale = scale};
+    gh_run(GH_AXPY, BIND({a, 0}, {b, 0}), &p, GH_HIDDEN);
+}
+
+/* Mamba2 mixer for one token: s->norm -> s->mix. */
+static void mamba(State *s, uint32_t layer) {
+    const GhWeights *w = s->model;
+    void *W = s->weights;
+    uint32_t slot = GH_MAMBA_SLOT(layer);
+    GhParams p = {.eps = GH_RMS_EPS};
+    gemv(s, s->projection, s->norm, w->mamba_in[layer].offset, GH_MAMBA_PROJ, GH_HIDDEN);
+    gh_run(GH_MAMBA_CONV,
+           BIND({s->conv, 0}, {s->projection, 0},
+                {s->conv_state, (uint64_t)slot * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * sizeof(uint16_t)},
+                {W, w->conv_weight[layer].offset}, {W, w->conv_bias[layer].offset}),
+           &p, GH_MAMBA_CONV_DIM);
+    gh_run(GH_MAMBA_SSM,
+           BIND({s->y, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
+                {s->conv, 0}, {s->projection, 0}, {W, w->a_log[layer].offset}, {W, w->d[layer].offset},
+                {W, w->dt_bias[layer].offset}),
+           &p, GH_MAMBA_INNER);
+    gh_run(GH_MAMBA_NORM, BIND({s->gated, 0}, {s->y, 0}, {s->projection, 0}, {W, w->mamba_norm[layer].offset}), &p, 1);
+    gemv(s, s->mix, s->gated, w->mamba_out[layer].offset, GH_HIDDEN, GH_MAMBA_INNER);
+}
+
+/* Grouped-query attention for one token at `position`: s->norm -> s->mix. */
+static void attention(State *s, uint32_t layer, uint64_t position) {
+    const GhWeights *w = s->model;
+    GhParams p = {.position = position, .slot = GH_ATTENTION_SLOT(layer)};
+    gemv(s, s->q, s->norm, w->q[layer].offset, GH_HIDDEN, GH_HIDDEN);
+    gemv(s, s->k, s->norm, w->k[layer].offset, GH_KV_WIDTH, GH_HIDDEN);
+    gemv(s, s->v, s->norm, w->v[layer].offset, GH_KV_WIDTH, GH_HIDDEN);
+    gh_run(GH_KV_APPEND, BIND({s->cache, 0}, {s->k, 0}, {s->v, 0}), &p, GH_KV_CACHE_VALUES);
+    p.position = position + 1;  /* visible tokens, including this one */
+    gh_run(GH_ATTENTION_SCORES, BIND({s->scores, 0}, {s->q, 0}, {s->cache, 0}), &p, GH_HEADS * p.position);
+    gh_run(GH_ATTENTION_SOFTMAX, BIND({s->scores, 0}), &p, GH_HEADS);
+    gh_run(GH_ATTENTION_VALUES, BIND({s->attention, 0}, {s->scores, 0}, {s->cache, 0}), &p,
+           GH_HEADS * (GH_HEAD_DIM / 4));
+    gemv(s, s->mix, s->attention, w->o[layer].offset, GH_HIDDEN, GH_HIDDEN);
+}
+
+static void forward(State *s, uint64_t position) {
+    const GhWeights *w = s->model;
+    void *W = s->weights;
+    GhParams p = {.n = GH_SHARED_WIDTH};
+    dump_hidden(s);
+    for (uint32_t layer = 0; layer < GH_LAYERS; ++layer) {
+        rmsnorm(s, s->norm, s->hidden, w->attention_norm[layer].offset);
+        if (GH_IS_ATTENTION(layer)) attention(s, layer, position);
+        else mamba(s, layer);
+        axpy(s->hidden, s->mix, GH_RESIDUAL_MULTIPLIER);
+        dump_hidden(s);
+
+        rmsnorm(s, s->norm, s->hidden, w->ffn_norm[layer].offset);
+        gemv(s, s->router, s->norm, w->router[layer].offset, GH_EXPERTS, GH_HIDDEN);
+        gh_run(GH_ROUTE, BIND({s->router, 0}, {s->expert_ids, 0}, {s->expert_weights, 0}), &p, 1);
+        gh_run(GH_MOE_IN, BIND({s->expert_mid, 0}, {s->norm, 0}, {W, w->expert_in[layer].offset}, {s->expert_ids, 0}),
+               &p, GH_TOPK * GH_EXPERT_WIDTH);
+        gh_run(GH_MOE_OUT, BIND({s->down, 0}, {s->expert_mid, 0}, {W, w->expert_out[layer].offset},
+                                {s->expert_ids, 0}, {s->expert_weights, 0}), &p, GH_HIDDEN);
+        gemv(s, s->shared, s->norm, w->shared_in[layer].offset, 2 * GH_SHARED_WIDTH, GH_HIDDEN);
+        gh_run(GH_SWIGLU_SPLIT, BIND({s->shared_mid, 0}, {s->shared, 0}), &p, GH_SHARED_WIDTH);
+        gemv(s, s->mix, s->shared_mid, w->shared_out[layer].offset, GH_HIDDEN, GH_SHARED_WIDTH);
+        axpy(s->down, s->mix, 1.0f);
+        axpy(s->hidden, s->down, GH_RESIDUAL_MULTIPLIER);
+        dump_hidden(s);
+    }
+}
+
+static void gemm(void *c, uint64_t c_offset, void *a, uint64_t a_offset, void *w, uint64_t w_offset,
+                 uint32_t m, uint32_t rows, uint32_t cols) {
+    GhParams p = {.n = m, .rows = rows, .cols = cols};
+    gh_run2(GH_GEMM, BIND({c, c_offset}, {a, a_offset}, {w, w_offset}), &p, m, rows);
+}
+#define GEMM(c, a, w_offset, m, rows, cols) gemm(c, 0, a, 0, W, w_offset, m, rows, cols)
+
+static void axpy_batched(void *a, void *b, float scale, uint32_t m) {
+    GhParams p = {.n = m * GH_HIDDEN, .scale = scale};
+    gh_run(GH_AXPY, BIND({a, 0}, {b, 0}), &p, p.n);
+}
+
+/* Runs all layers for m prompt tokens starting at history position `position`.
+ * The Mamba recurrence still runs in token order inside its kernel; everything
+ * else is a matrix product over the chunk. */
+static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position) {
+    Batch *b = &s->b;
+    const GhWeights *w = s->model;
+    void *W = s->weights;
+    const size_t h = sizeof(uint16_t);
+    uint32_t pairs = m * GH_TOPK;
+    memcpy(gh_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
+    GhParams p = {.position = position, .n = m, .scale = GH_EMBEDDING_MULTIPLIER, .eps = GH_RMS_EPS};
+    gh_run2(GH_EMBED_BATCHED, BIND({b->hidden, 0}, {W, w->token_embedding.offset}, {b->tokens, 0}), &p, GH_HIDDEN, m);
+    for (uint32_t layer = 0; layer < GH_LAYERS; ++layer) {
+        gh_run(GH_RMSNORM_BATCHED, BIND({b->norm, 0}, {b->hidden, 0}, {W, w->attention_norm[layer].offset}), &p, m);
+        if (GH_IS_ATTENTION(layer)) {
+            p.slot = GH_ATTENTION_SLOT(layer);
+            GEMM(b->q, b->norm, w->q[layer].offset, m, GH_HIDDEN, GH_HIDDEN);
+            GEMM(b->k, b->norm, w->k[layer].offset, m, GH_KV_WIDTH, GH_HIDDEN);
+            GEMM(b->v, b->norm, w->v[layer].offset, m, GH_KV_WIDTH, GH_HIDDEN);
+            gh_run2(GH_KV_APPEND_BATCHED, BIND({s->cache, 0}, {b->k, 0}, {b->v, 0}), &p, GH_KV_CACHE_VALUES, m);
+            gh_run2(GH_ATTENTION_BATCHED, BIND({b->attention, 0}, {b->q, 0}, {s->cache, 0}), &p, GH_HEADS, m);
+            GEMM(b->mix, b->attention, w->o[layer].offset, m, GH_HIDDEN, GH_HIDDEN);
+        } else {
+            uint32_t slot = GH_MAMBA_SLOT(layer);
+            GhBinding conv_state = {s->conv_state, (uint64_t)slot * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * h};
+            GEMM(b->projection, b->norm, w->mamba_in[layer].offset, m, GH_MAMBA_PROJ, GH_HIDDEN);
+            gh_run2(GH_MAMBA_CONV_BATCHED,
+                    BIND({b->conv, 0}, {b->projection, 0}, conv_state, {W, w->conv_weight[layer].offset},
+                         {W, w->conv_bias[layer].offset}), &p, GH_MAMBA_CONV_DIM, m);
+            gh_run(GH_MAMBA_CONV_STATE, BIND(conv_state, {b->projection, 0}), &p, GH_MAMBA_CONV_DIM);
+            gh_run2(GH_MAMBA_DT, BIND({b->steps, 0}, {b->projection, 0}, {W, w->a_log[layer].offset},
+                                      {W, w->dt_bias[layer].offset}), &p, GH_MAMBA_HEADS, m);
+            gh_run(GH_MAMBA_SSM_BATCHED,
+                   BIND({b->y, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
+                        {b->conv, 0}, {b->steps, 0}, {W, w->d[layer].offset}), &p, GH_MAMBA_INNER);
+            gh_run(GH_MAMBA_NORM_BATCHED,
+                   BIND({b->gated, 0}, {b->y, 0}, {b->projection, 0}, {W, w->mamba_norm[layer].offset}), &p, m);
+            GEMM(b->mix, b->gated, w->mamba_out[layer].offset, m, GH_HIDDEN, GH_MAMBA_INNER);
+        }
+        axpy_batched(b->hidden, b->mix, GH_RESIDUAL_MULTIPLIER, m);
+
+        gh_run(GH_RMSNORM_BATCHED, BIND({b->norm, 0}, {b->hidden, 0}, {W, w->ffn_norm[layer].offset}), &p, m);
+        GEMM(b->router, b->norm, w->router[layer].offset, m, GH_EXPERTS, GH_HIDDEN);
+        gh_run(GH_ROUTE_BATCHED, BIND({b->router, 0}, {b->expert_ids, 0}, {b->expert_weights, 0}), &p, m);
+        /* One readback per layer per chunk: group the routed (token, expert)
+         * pairs by expert so each expert runs as a single matrix product. */
+        gh_metal_wait();
+        const uint16_t *ids = gh_metal_contents(b->expert_ids);
+        uint32_t *pair_token = gh_metal_contents(b->pair_token);
+        uint32_t *pair_position = gh_metal_contents(b->pair_position);
+        uint32_t counts[GH_EXPERTS] = {0}, starts[GH_EXPERTS], filled[GH_EXPERTS] = {0};
+        for (uint32_t i = 0; i < pairs; ++i) {
+            if (ids[i] >= GH_EXPERTS) return -1;
+            ++counts[ids[i]];
+        }
+        for (uint32_t e = 0, total = 0; e < GH_EXPERTS; total += counts[e++]) starts[e] = total;
+        for (uint32_t i = 0; i < pairs; ++i) {
+            uint32_t e = ids[i], slot = starts[e] + filled[e]++;
+            pair_token[slot] = i / GH_TOPK;
+            pair_position[i] = slot;
+        }
+        gh_run2(GH_MOE_GATHER, BIND({b->expert_in, 0}, {b->norm, 0}, {b->pair_token, 0}), &p, GH_HIDDEN, pairs);
+        const uint64_t in_bytes = (uint64_t)2 * GH_EXPERT_WIDTH * GH_HIDDEN * h;   /* per expert */
+        const uint64_t out_bytes = (uint64_t)GH_HIDDEN * GH_EXPERT_WIDTH * h;
+        for (uint32_t e = 0; e < GH_EXPERTS; ++e)
+            if (counts[e])
+                gemm(b->expert_pre, (uint64_t)starts[e] * 2 * GH_EXPERT_WIDTH * h,
+                     b->expert_in, (uint64_t)starts[e] * GH_HIDDEN * h,
+                     W, w->expert_in[layer].offset + e * in_bytes, counts[e], 2 * GH_EXPERT_WIDTH, GH_HIDDEN);
+        GhParams split = {.rows = pairs, .cols = GH_EXPERT_WIDTH};
+        gh_run2(GH_SWIGLU_SPLIT_BATCHED, BIND({b->expert_mid, 0}, {b->expert_pre, 0}), &split, GH_EXPERT_WIDTH, pairs);
+        for (uint32_t e = 0; e < GH_EXPERTS; ++e)
+            if (counts[e])
+                gemm(b->expert_out, (uint64_t)starts[e] * GH_HIDDEN * h,
+                     b->expert_mid, (uint64_t)starts[e] * GH_EXPERT_WIDTH * h,
+                     W, w->expert_out[layer].offset + e * out_bytes, counts[e], GH_HIDDEN, GH_EXPERT_WIDTH);
+        gh_run2(GH_MOE_SCATTER,
+                BIND({b->down, 0}, {b->expert_out, 0}, {b->expert_weights, 0}, {b->pair_position, 0}), &p, GH_HIDDEN, m);
+        GEMM(b->shared, b->norm, w->shared_in[layer].offset, m, 2 * GH_SHARED_WIDTH, GH_HIDDEN);
+        split = (GhParams){.rows = m, .cols = GH_SHARED_WIDTH};
+        gh_run2(GH_SWIGLU_SPLIT_BATCHED, BIND({b->shared_mid, 0}, {b->shared, 0}), &split, GH_SHARED_WIDTH, m);
+        GEMM(b->mix, b->shared_mid, w->shared_out[layer].offset, m, GH_HIDDEN, GH_SHARED_WIDTH);
+        axpy_batched(b->down, b->mix, 1.0f, m);
+        axpy_batched(b->hidden, b->down, GH_RESIDUAL_MULTIPLIER, m);
+    }
+    /* Later CPU writes to the token and pair buffers must not race this chunk. */
+    gh_metal_wait();
+    return 0;
+}
+
+static int allocate_batch(Batch *b) {
+    const size_t h = sizeof(uint16_t), f = sizeof(float), m = BATCH_MAX, pairs = PAIRS_MAX;
+    struct { void **buffer; size_t bytes; } buffers[] = {
+        {&b->tokens, m * sizeof(uint32_t)}, {&b->hidden, m * GH_HIDDEN * h}, {&b->norm, m * GH_HIDDEN * h},
+        {&b->mix, m * GH_HIDDEN * h}, {&b->down, m * GH_HIDDEN * h},
+        {&b->projection, m * GH_MAMBA_PROJ * h}, {&b->conv, m * GH_MAMBA_CONV_DIM * f},
+        {&b->steps, m * GH_MAMBA_HEADS * 2 * f}, {&b->y, m * GH_MAMBA_INNER * f}, {&b->gated, m * GH_MAMBA_INNER * h},
+        {&b->q, m * GH_HIDDEN * h}, {&b->k, m * GH_KV_WIDTH * h}, {&b->v, m * GH_KV_WIDTH * h},
+        {&b->attention, m * GH_HIDDEN * h},
+        {&b->router, m * GH_EXPERTS * h}, {&b->expert_ids, pairs * sizeof(uint16_t)}, {&b->expert_weights, pairs * h},
+        {&b->shared, m * 2 * GH_SHARED_WIDTH * h}, {&b->shared_mid, m * GH_SHARED_WIDTH * h},
+        {&b->pair_token, pairs * sizeof(uint32_t)}, {&b->pair_position, pairs * sizeof(uint32_t)},
+        {&b->expert_in, pairs * GH_HIDDEN * h}, {&b->expert_pre, pairs * 2 * GH_EXPERT_WIDTH * h},
+        {&b->expert_mid, pairs * GH_EXPERT_WIDTH * h}, {&b->expert_out, pairs * GH_HIDDEN * h},
+    };
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
+        if (!(*buffers[i].buffer = gh_metal_allocate(buffers[i].bytes))) return -1;
+    return 0;
+}
+
+static void embed(State *s, uint32_t token) {
+    GhParams p = {.slot = token, .scale = GH_EMBEDDING_MULTIPLIER};
+    gh_run(GH_EMBED, BIND({s->hidden, 0}, {s->weights, s->model->token_embedding.offset}), &p, GH_HIDDEN);
+}
+
+static MoiraeSampler sampler;
+
+static uint32_t next_token(State *s) {
+    rmsnorm(s, s->norm, s->hidden, s->model->output_norm.offset);
+    /* The output projection is the embedding matrix; logits are divided by 16. */
+    GhParams p = {.n = GH_HIDDEN, .scale = 1.0f / GH_LOGITS_SCALING};
+    gh_run(GH_SCALE, BIND({s->norm, 0}), &p, GH_HIDDEN);
+    gemv(s, s->logits, s->norm, s->model->token_embedding.offset, GH_VOCAB, GH_HIDDEN);
+    p.n = GH_VOCAB;
+    gh_run(GH_ARGMAX, BIND({s->token, 0}, {s->logits, 0}), &p, 1);
+    gh_metal_wait();
+    if (MOIRAE_SAMPLING) return moirae_sampler_pick(&sampler, gh_metal_contents(s->logits), GH_VOCAB);
+    return *(uint32_t *)gh_metal_contents(s->token);
+}
+
+int main(int argc, char **argv) {
+    uint64_t id = 0; int have_id = 0, shutdown_on_eos = 0, shutdown_on_complete = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--session-id") && i + 1 < argc && !have_id &&
+            !qwen_session_parse_id(argv[++i], &id)) have_id = 1;
+        else if (!strcmp(argv[i], "--shutdown-on-eos")) shutdown_on_eos = 1;
+        else if (!strcmp(argv[i], "--shutdown-on-complete")) shutdown_on_complete = 1;
+        else { have_id = 0; break; }
+    }
+    if (!have_id) {
+        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--shutdown-on-eos] [--shutdown-on-complete]\n", argv[0]);
+        return 2;
+    }
+    if (MOIRAE_SAMPLING) moirae_sampler_start(&sampler, TAG);
+    QwenSession session;
+    if (qwen_session_open(id, 0, &session) != 0) {
+        fprintf(stderr, TAG " Session %016llX is not initialized; create it with granite_h_session_create.\n",
+                (unsigned long long)id);
+        return 1;
+    }
+    if (strcmp(session.metadata->model, MOIRAE_MODEL_ID)) {
+        fprintf(stderr, TAG " Session model is '%s', expected '%s'.\n", session.metadata->model, MOIRAE_MODEL_ID);
+        qwen_session_close(&session); return 1;
+    }
+    int lock = qwen_session_claim_backend(id, &session, (uint32_t)getpid(), MOIRAE_MODEL_ID);
+    if (lock < 0) { qwen_session_close(&session); return 1; }
+    char backend_path[4096], output_path[4096], cache_path[QWEN_SESSION_KV_PATH_SIZE];
+    if (qwen_session_backend_socket_path(id, backend_path, sizeof(backend_path)) ||
+        qwen_session_output_socket_path(id, output_path, sizeof(output_path))) return 1;
+    const char *home = getenv("HOME"), *override = getenv("MOIRAE_GRANITE_H_WEIGHTS");
+    char default_path[4096];
+    if (!home || snprintf(default_path, sizeof(default_path),
+                          "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/fp16/granite_h_weights_aot.bin", home) >=
+                     (int)sizeof(default_path)) return 1;
+    const char *path = override && *override ? override : default_path;
+    size_t weight_size; void *weight_map = map_readonly_aot_file(path, &weight_size);
+    if (!weight_map) { fprintf(stderr, TAG " Cannot mmap AOT weights: %s\n", path); return 1; }
+    GhWeights model;
+    if (gh_map_weights(weight_map, weight_size, &model)) { fprintf(stderr, TAG " Invalid AOT weight contract.\n"); return 1; }
+    if (gh_metal_init(MOIRAE_METALLIB_PATH)) return 1;
+    int created = 0;
+    /* Only the four attention layers keep a per-token cache. */
+    size_t cache_bytes = (size_t)GH_ATTENTION_LAYERS * GH_CONTEXT * GH_KV_CACHE_VALUES * sizeof(uint16_t);
+    if (prepare_temp_kv_cache_path(id, cache_path, sizeof(cache_path)) ||
+        qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
+    void *cache_map = create_temp_kv_cache(cache_path, cache_bytes, &created);
+    if (!cache_map) return 1;
+    State s = {.weights = gh_metal_bind(weight_map, weight_size), .cache = gh_metal_bind(cache_map, cache_bytes),
+               .model = &model};
+    const size_t h = sizeof(uint16_t), f = sizeof(float);
+    size_t ssm_bytes = (size_t)GH_MAMBA_LAYERS * GH_MAMBA_INNER * GH_MAMBA_STATE * f;
+    struct { void **buffer; size_t bytes; } buffers[] = {
+        {&s.ssm_state, ssm_bytes},
+        {&s.conv_state, (size_t)GH_MAMBA_LAYERS * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * h},
+        {&s.hidden, GH_HIDDEN * h}, {&s.norm, GH_HIDDEN * h}, {&s.mix, GH_HIDDEN * h}, {&s.down, GH_HIDDEN * h},
+        {&s.projection, GH_MAMBA_PROJ * h}, {&s.conv, GH_MAMBA_CONV_DIM * f}, {&s.y, GH_MAMBA_INNER * f},
+        {&s.gated, GH_MAMBA_INNER * h},
+        {&s.q, GH_HIDDEN * h}, {&s.k, GH_KV_WIDTH * h}, {&s.v, GH_KV_WIDTH * h}, {&s.attention, GH_HIDDEN * h},
+        {&s.scores, (size_t)GH_HEADS * GH_CONTEXT * f},
+        {&s.router, GH_EXPERTS * h}, {&s.expert_ids, GH_TOPK * sizeof(uint16_t)}, {&s.expert_weights, GH_TOPK * h},
+        {&s.expert_mid, GH_TOPK * GH_EXPERT_WIDTH * h}, {&s.shared, 2 * GH_SHARED_WIDTH * h},
+        {&s.shared_mid, GH_SHARED_WIDTH * h}, {&s.logits, GH_VOCAB * h}, {&s.token, sizeof(uint32_t)},
+    };
+    /* New Metal buffers are zero-filled, which is the initial Mamba state. */
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
+        if (!(*buffers[i].buffer = gh_metal_allocate(buffers[i].bytes))) return 1;
+    if (!s.weights || !s.cache) return 1;
+    const char *dump_path = getenv("MOIRAE_GRANITE_H_DUMP");
+    if (dump_path && *dump_path && !(s.dump = fopen(dump_path, "wb"))) {
+        fprintf(stderr, TAG " Cannot open hidden-state dump: %s\n", dump_path);
+        return 1;
+    }
+    /* Batched prefill needs the Metal 4 kernels; hidden-state dumps follow the per-token path. */
+    s.batched = gh_batched_available() && !s.dump && !getenv("MOIRAE_GRANITE_H_DISABLE_BATCHED_PREFILL") &&
+                allocate_batch(&s.b) == 0;
+    /* MOIRAE_GRANITE_H_PREFILL_CHUNK (2..512) shrinks chunks, mainly to test chunk boundaries. */
+    uint32_t chunk_limit = BATCH_MAX;
+    const char *chunk_env = getenv("MOIRAE_GRANITE_H_PREFILL_CHUNK");
+    if (chunk_env && *chunk_env) {
+        char *tail; unsigned long parsed = strtoul(chunk_env, &tail, 10);
+        if (*tail || parsed < 2 || parsed > BATCH_MAX) {
+            fprintf(stderr, TAG " Invalid prefill chunk: %s\n", chunk_env);
+            return 1;
+        }
+        chunk_limit = (uint32_t)parsed;
+    }
+    printf(TAG " Prefill path: %s.\n", s.batched ? "batched Metal 4 GEMM" : "per-token");
+    int server = setup_uds_server(backend_path);
+    if (server < 0) return 1;
+    qwen_session_record_precision(&session, MOIRAE_MODEL_ID, "fp16");
+    printf(TAG " Ready: session %016llX, %d Mamba2 + %d attention layers, FP16 weights, %.0f MB Mamba state.\n",
+           (unsigned long long)id, GH_MAMBA_LAYERS, GH_ATTENTION_LAYERS, ssm_bytes / 1e6);
+    fflush(stdout);
+    uint64_t processed = atomic_load(&session.metadata->start_offset), start = processed;
+    uint32_t sequence = 0; int result = 0;
+    uint64_t backend_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
+    uint64_t no_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
+    for (;;) {
+        UDSControlFrame frame;
+        if (server_receive_frame(server, &frame) != sizeof(frame) || frame.session_id != id) continue;
+        if (frame.cmd == UDS_CMD_SHUTDOWN) break;
+        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT) continue;
+        uint64_t owner = atomic_load_explicit(&session.metadata->owner, memory_order_acquire);
+        uint64_t expected_owner = owner;
+        if (qwen_session_owner_role(owner) != QWEN_SESSION_OWNER_INPUT ||
+            !atomic_compare_exchange_strong_explicit(&session.metadata->owner, &expected_owner, backend_owner,
+                                                     memory_order_acq_rel, memory_order_acquire)) {
+            fprintf(stderr, TAG " Cannot claim prompt history (owner role %u).\n",
+                    (unsigned)qwen_session_owner_role(expected_owner));
+            continue;
+        }
+        uint32_t expected = QWEN_SESSION_PROMPT_READY;
+        if (!atomic_compare_exchange_strong(&session.metadata->status, &expected, QWEN_SESSION_PROCESSING)) {
+            fprintf(stderr, TAG " Session is not prompt-ready (status %u).\n", expected);
+            atomic_store(&session.metadata->owner, no_owner);
+            continue;
+        }
+        uint64_t end = atomic_load(&session.metadata->end_offset);
+        if (!frame.token_count || frame.history_offset < processed ||
+            frame.history_offset + frame.token_count != end || end - start > GH_CONTEXT) {
+            fprintf(stderr, TAG " Invalid session history state.\n");
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            atomic_store(&session.metadata->owner, no_owner);
+            result = 1;
+            continue;
+        }
+        struct timespec generation_start, first_token_time, generation_end;
+        uint64_t prompt_tokens = end - processed;
+        clock_gettime(CLOCK_MONOTONIC, &generation_start);
+        int batch_failed = 0;
+        while (s.batched && end - processed >= 2) {
+            uint32_t m = end - processed < chunk_limit ? (uint32_t)(end - processed) : chunk_limit;
+            if (prefill_chunk(&s, &session.tokens[processed], m, sequence) != 0) { batch_failed = 1; break; }
+            processed += m; sequence += m;
+            if (processed == end)
+                memcpy(gh_metal_contents(s.hidden),
+                       (uint16_t *)gh_metal_contents(s.b.hidden) + (size_t)(m - 1) * GH_HIDDEN,
+                       GH_HIDDEN * sizeof(uint16_t));
+        }
+        if (batch_failed) {
+            fprintf(stderr, TAG " Batched prefill failed; session state is invalid.\n");
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            atomic_store(&session.metadata->owner, no_owner);
+            result = 1;
+            continue;
+        }
+        for (; processed < end; ++processed, ++sequence) {
+            embed(&s, session.tokens[processed]);
+            forward(&s, sequence);
+            /* Bound the work queued in one command buffer. */
+            if ((sequence & 7) == 7) gh_metal_wait();
+        }
+        uint32_t generated = 0, limit = 512, token = next_token(&s);
+        clock_gettime(CLOCK_MONOTONIC, &first_token_time);
+        const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
+        if (limit_env && *limit_env) {
+            char *tail; unsigned long parsed = strtoul(limit_env, &tail, 10);
+            if (!*tail && parsed && parsed <= 512) limit = (uint32_t)parsed;
+        }
+        int out = connect_uds(output_path), eos = 0;
+        while (out >= 0 && generated < limit && token != GH_EOS && sequence < GH_CONTEXT) {
+            uint64_t at = atomic_load(&session.metadata->end_offset);
+            session.tokens[at] = token; atomic_store(&session.metadata->end_offset, at + 1);
+            UDSControlFrame echo = {.cmd = UDS_CMD_ECHO_TOKEN, .session_id = id, .token_count = 1, .history_offset = at};
+            if (send_control_frame(out, &echo) != sizeof(echo)) { result = 1; break; }
+            embed(&s, token);
+            forward(&s, sequence++); token = next_token(&s); ++generated; processed = at + 1;
+        }
+        eos = token == GH_EOS;
+        if (out >= 0 && eos) {
+            UDSControlFrame done = {.cmd = UDS_CMD_ECHO_EOS, .session_id = id, .token_id = token};
+            send_control_frame(out, &done);
+        }
+        if (out >= 0) close(out);
+        clock_gettime(CLOCK_MONOTONIC, &generation_end);
+        atomic_store(&session.metadata->status, sequence >= GH_CONTEXT ? QWEN_SESSION_CONTEXT_FULL : QWEN_SESSION_READY);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        double elapsed = (double)(generation_end.tv_sec - generation_start.tv_sec) +
+            (double)(generation_end.tv_nsec - generation_start.tv_nsec) / 1e9;
+        printf(TAG " Generation complete: %u tokens%s in %.3f seconds.\n", generated, eos ? " (EOS)" : "", elapsed);
+        /* Prefill ends when the first token is available; decode covers the rest. */
+        double prefill = (double)(first_token_time.tv_sec - generation_start.tv_sec) +
+            (double)(first_token_time.tv_nsec - generation_start.tv_nsec) / 1e9;
+        double decode = elapsed - prefill;
+        printf(TAG " Prefill: %llu tokens in %.3f s (%.2f tok/s); decode: %u tokens in %.3f s (%.2f tok/s).\n",
+               (unsigned long long)prompt_tokens, prefill, prefill > 0 ? prompt_tokens / prefill : 0.0,
+               generated, decode, decode > 0 ? generated / decode : 0.0);
+        fflush(stdout);
+        if (shutdown_on_complete || (shutdown_on_eos && eos)) break;
+    }
+    close(server); unlink(backend_path); qwen_session_set_backend_info(&session, 0, ""); qwen_session_close(&session); close(lock);
+    if (created) unlink(cache_path);
+    munmap(weight_map, weight_size);
+    if (s.dump) fclose(s.dump);
+    return result;
+}

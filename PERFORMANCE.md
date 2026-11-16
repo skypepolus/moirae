@@ -145,6 +145,32 @@ The kernels are the DeepSeek-R1 FP16 ones with new sizes; nothing has been
 tuned for these models. Decode reads all layer and output weights once per
 token; the backend reported 410-435 GB/s of memory traffic for either size.
 
+### Granite 4.0 H Small (Mamba2 + attention hybrid, MoE, FP16)
+
+Fresh greedy backends were run one at a time on an M5 Max with the
+repeated-sentence prompt (1,463 prompt tokens with this tokenizer and chat
+template), a 64-token generation cap, and `--shutdown-on-complete`. The weight
+file was already in memory.
+
+| Prefill path | Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| Batched (default, 512-token chunks) | 1 | 870.49 | 20.26 |
+| Batched (default, 512-token chunks) | 2 | 867.42 | 20.27 |
+| Batched (default, 512-token chunks) | 3 | 865.36 | 20.26 |
+| Batched, 100-token chunks | 1 | 389.18 | 20.25 |
+| Per-token (`MOIRAE_GRANITE_H_DISABLE_BATCHED_PREFILL=1`) | 1 | 23.30 | 20.27 |
+
+All five runs generated the same 64 tokens. There is no reference oracle for
+this prompt, so that agreement shows the three prefill paths are consistent
+with each other, not that they are correct at this length. Against Hugging
+Face greedy token IDs on four shorter prompts (31 to 290 prompt tokens,
+`make test_granite_h_oracle`), the default path and 7-token chunks matched on
+all four; the per-token path matched on three and diverged on the fourth at the
+first generated token, where the reference scored the two tokens 0.08 apart.
+
+Nothing has been tuned for this model. The Mamba state is 151 MB per session
+regardless of context length.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

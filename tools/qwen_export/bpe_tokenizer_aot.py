@@ -323,8 +323,13 @@ def split_patterns(pre_tokenizer):
     if kind == "Sequence":
         return [p for item in pre_tokenizer["pretokenizers"] for p in split_patterns(item)]
     if kind == "Split":
-        if pre_tokenizer.get("behavior") != "Isolated" or pre_tokenizer.get("invert"):
-            raise ValueError("only Isolated, non-inverted Split pre-tokenizers are supported")
+        # Inverted + Removed keeps the matches and drops the text between them.
+        # That equals Isolated splitting only when the pattern matches every
+        # character, which holds for the tiktoken-style patterns that use it
+        # (they end in a catch-all); tests/test_bpe_tokenizer.py checks the result.
+        mode = (pre_tokenizer.get("behavior"), bool(pre_tokenizer.get("invert")))
+        if mode not in (("Isolated", False), ("Removed", True)):
+            raise ValueError("only Isolated, or inverted Removed, Split pre-tokenizers are supported")
         pattern = pre_tokenizer["pattern"]
         if "Regex" not in pattern:
             raise ValueError("only regex Split patterns are supported")

@@ -59,7 +59,19 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_GRANITE_CHAT_TEMPLATE
+#if MOIRAE_GRANITE_H_CHAT_TEMPLATE
+    /* Granite 4.0 role markers with the default system message from the model's chat template. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|start_of_role|>""\x1A" "\x1E""system""\x1A" "\x1D""<|end_of_role|>""\x1A"
+            "\x1E""You are a helpful assistant. Please ensure responses are professional, accurate, and safe.""\x1A"
+            "\x1D""<|end_of_text|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|start_of_role|>""\x1A" "\x1E""user""\x1A" "\x1D""<|end_of_role|>""\x1A"
+            "\x1E""%s""\x1A" "\x1D""<|end_of_text|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|start_of_role|>""\x1A" "\x1E""assistant""\x1A" "\x1D""<|end_of_role|>""\x1A"
+            "\x03",
+            prompt);
+#elif MOIRAE_GRANITE_CHAT_TEMPLATE
     /* ChatML with the empty system block the model's chat template always emits. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"

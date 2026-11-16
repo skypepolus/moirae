@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a greedy-decoding oracle for the Qwen 2.5, DeepSeek-R1 or Granite 4.2 engine.
+"""Capture a greedy-decoding oracle for the Qwen 2.5, DeepSeek-R1 or Granite engines.
 
 Runs the original Hugging Face checkpoint in FP16 on the same prompt layout the
 Moirae input frontend produces and records the greedy token IDs.  Each step
@@ -21,6 +21,10 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 TOP = 5
+# Engines whose reference must use plain ("eager") attention. With Transformers
+# 4.57.6 on MPS, Granite 4.0 H's default attention path lets the first token's
+# output differ from its own value projection by about 66%; eager agrees.
+EAGER_ATTENTION = {"granite-h"}
 # engine -> (messages before the user turn, the frontend's rendering, stop token IDs)
 ENGINES = {
     "qwen": (
@@ -40,6 +44,14 @@ ENGINES = {
         [],
         "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{prompt}<|im_end|>\n"
         "<|im_start|>assistant\n<think>\n",
+        (100257,),
+    ),
+    "granite-h": (
+        [],
+        "<|start_of_role|>system<|end_of_role|>You are a helpful assistant. Please ensure "
+        "responses are professional, accurate, and safe.<|end_of_text|>\n"
+        "<|start_of_role|>user<|end_of_role|>{prompt}<|end_of_text|>\n"
+        "<|start_of_role|>assistant<|end_of_role|>",
         (100257,),
     ),
 }
@@ -67,9 +79,10 @@ def main():
                          f"  template: {rendered!r}\n  frontend: {expected!r}")
     prompt_ids = tokenizer(rendered, add_special_tokens=False)["input_ids"]
 
+    extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
     model = AutoModelForCausalLM.from_pretrained(
         args.model_dir, local_files_only=True, dtype=torch.float16,
-        low_cpu_mem_usage=True).to(args.device).eval()
+        low_cpu_mem_usage=True, **extra).to(args.device).eval()
 
     token_ids = torch.tensor([prompt_ids], dtype=torch.long, device=args.device)
     generated, top_ids, top_logits = [], [], []

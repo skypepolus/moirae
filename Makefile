@@ -631,6 +631,72 @@ $(eval $(call GRANITE_RULES,30b,GRANITE_30B))
 
 granite_all: granite_8b_all granite_30b_all
 
+# ---- Granite 4.0 H Small (Mamba2 + attention hybrid with MoE, FP16) ----
+GRANITE_H_BUILD_DIR = build/granite-4.0-h-small
+GRANITE_H_FP16_DIR = $(GRANITE_H_BUILD_DIR)/fp16
+SRC_GRANITE_H = engines/granite-4.0-h-small
+GRANITE_H_HEADERS = include/granite_h_config.h include/granite_h_metal.h include/granite_h_weights.h
+GRANITE_H_BACKEND_SOURCES = $(SRC_GRANITE_H)/backend/granite_h_engine.c \
+	$(SRC_GRANITE_H)/backend/granite_h_weights.c \
+	$(SRC_GRANITE_H)/backend/metal_bridge_granite_h.m \
+	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+GRANITE_H_CFLAGS = -DMOIRAE_MODEL_ID=\"granite-4.0-h-small\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"granite-4.0-h-small\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u \
+	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_GRANITE_H_CHAT_TEMPLATE=1 \
+	-DMOIRAE_METALLIB_PATH=\"$(GRANITE_H_FP16_DIR)/granite_h_kernels.metallib\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.0-h-small\"
+
+$(GRANITE_H_FP16_DIR):
+	mkdir -p $@
+
+$(GRANITE_H_FP16_DIR)/granite_h_kernels.metallib: $(SRC_GRANITE_H)/kernels/granite_h.metal include/granite_h_config.h | $(GRANITE_H_FP16_DIR)
+	xcrun -sdk macosx metal -O3 -I./include -c $< -o $(GRANITE_H_FP16_DIR)/granite_h.air
+	xcrun -sdk macosx metallib $(GRANITE_H_FP16_DIR)/granite_h.air -o $@
+
+$(GRANITE_H_FP16_DIR)/granite_h_kernels_metal4.metallib: $(SRC_GRANITE_H)/kernels/granite_h.metal include/granite_h_config.h | $(GRANITE_H_FP16_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DGH_METAL4 -O3 -I./include -c $< -o $(GRANITE_H_FP16_DIR)/granite_h_metal4.air
+	xcrun -sdk macosx metallib $(GRANITE_H_FP16_DIR)/granite_h_metal4.air -o $@
+
+$(GRANITE_H_FP16_DIR)/granite_h_backend: $(GRANITE_H_BACKEND_SOURCES) $(GRANITE_H_HEADERS) \
+		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		$(GRANITE_H_FP16_DIR)/granite_h_kernels.metallib \
+		$(GRANITE_H_FP16_DIR)/granite_h_kernels_metal4.metallib $(SAMPLING_STAMP) | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) $(LDFLAGS) $(GRANITE_H_BACKEND_SOURCES) -o $@
+
+granite_h_backend: $(GRANITE_H_FP16_DIR)/granite_h_backend
+
+granite_h_session_create: tools/qwen_session_create.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) $< shared/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_session_create
+
+granite_h_session_status: tools/qwen_session_status.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) $< shared/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_session_status
+
+granite_h_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c include/qwen_session.h include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_shutdown
+
+granite_h_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(SRC_GRANITE_H)/frontend/granite_h_tokens.c include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/input_qwen.c $(SRC_GRANITE_H)/frontend/granite_h_tokens.c \
+		$(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_input_frontend
+
+granite_h_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(SRC_GRANITE_H)/frontend/granite_h_tokens.c include/qwen_model_config.h | $(GRANITE_H_FP16_DIR)
+	$(CC) $(CFLAGS) $(GRANITE_H_CFLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/output_qwen.c $(SRC_GRANITE_H)/frontend/granite_h_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(GRANITE_H_BUILD_DIR)/granite_h_output_frontend
+
+granite_h_all: granite_h_backend granite_h_input_frontend granite_h_output_frontend \
+	granite_h_session_create granite_h_session_status granite_h_shutdown
+
+test_granite_h_oracle: granite_h_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-h
+
+.PHONY: granite_h_all granite_h_backend granite_h_input_frontend granite_h_output_frontend \
+	granite_h_session_create granite_h_session_status granite_h_shutdown test_granite_h_oracle
+
 SAMPLER_TEST_CFLAGS = $(filter-out -DMOIRAE_%,$(CFLAGS))
 test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae_sampler.h
 	mkdir -p build
@@ -640,7 +706,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
-test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE
@@ -754,6 +820,7 @@ clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
 	rm -rf $(KANANA_BUILD_DIR)
 	rm -rf build/granite-4.2
+	rm -rf $(GRANITE_H_BUILD_DIR)
 	rm -f build/bpe_tokenize_cli build/test_sampler $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
