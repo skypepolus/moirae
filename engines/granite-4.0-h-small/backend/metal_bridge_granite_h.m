@@ -83,7 +83,15 @@ void *gh_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; 
 
 void gh_metal_wait(void) {
     if (encoder) { [encoder endEncoding]; encoder = nil; }
-    if (command) { [command commit]; [command waitUntilCompleted]; command = nil; }
+    if (command) {
+        [command commit]; [command waitUntilCompleted];
+        /* A failed buffer would otherwise produce garbage tokens silently. */
+        if (command.status == MTLCommandBufferStatusError) {
+            NSLog(@"[Granite-H] GPU command buffer failed: %@", command.error.localizedDescription);
+            exit(1);
+        }
+        command = nil;
+    }
 }
 
 void gh_run2(GhKernel kernel, const GhBinding *bindings, uint32_t binding_count,

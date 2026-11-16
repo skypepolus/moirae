@@ -105,7 +105,18 @@ void deepseek_v2_batched(DeepseekV2BatchKernel kernel, const DeepseekV2Binding *
            threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, pso.maxTotalThreadsPerThreadgroup), 1, 1)];
     }
 }
-void deepseek_v2_metal_wait(void) { if (encoder) { [encoder endEncoding]; encoder = nil; } if (command) { [command commit]; [command waitUntilCompleted]; command = nil; } }
+void deepseek_v2_metal_wait(void) {
+    if (encoder) { [encoder endEncoding]; encoder = nil; }
+    if (command) {
+        [command commit]; [command waitUntilCompleted];
+        /* A failed buffer would otherwise produce garbage tokens silently. */
+        if (command.status == MTLCommandBufferStatusError) {
+            NSLog(@"[DeepSeek-V2] GPU command buffer failed: %@", command.error.localizedDescription);
+            exit(1);
+        }
+        command = nil;
+    }
+}
 /* The token ID is copied at encode time: prompt tokens are encoded before the GPU runs. */
 void deepseek_v2_embed(void *o, void *w, uint64_t off, uint32_t token) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)w offset:off atIndex:1]; [encoder setBytes:&token length:4 atIndex:2]; dispatch(embed, DEEPSEEK_V2_HIDDEN); }
 void deepseek_v2_embed_q8(void *o, void *w, uint64_t off, uint32_t token) { start(); [encoder setBuffer:(__bridge id)o offset:0 atIndex:0]; [encoder setBuffer:(__bridge id)w offset:off atIndex:1]; [encoder setBytes:&token length:4 atIndex:2]; dispatch(embed_q8, DEEPSEEK_V2_HIDDEN); }
