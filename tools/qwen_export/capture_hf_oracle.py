@@ -14,7 +14,12 @@ conversation differently from the Moirae frontend.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+
+# BitNet's reference wraps its quantizers in torch.compile, which needs a
+# working C++ toolchain; eager execution gives the same results.
+os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
 
 import numpy as np
 import torch
@@ -25,6 +30,9 @@ TOP = 5
 # 4.57.6 on MPS, Granite 4.0 H's default attention path lets the first token's
 # output differ from its own value projection by about 66%; eager agrees.
 EAGER_ATTENTION = {"granite-h"}
+# Engines captured in FP32 with a BOS token added by the tokenizer, as in the
+# model card's usage. BitNet's ternary products are exact in FP32.
+FP32_WITH_BOS = {"bitnet"}
 # engine -> (messages before the user turn, the frontend's rendering, stop token IDs)
 ENGINES = {
     "qwen": (
@@ -54,6 +62,11 @@ ENGINES = {
         "<|start_of_role|>assistant<|end_of_role|>",
         (100257,),
     ),
+    "bitnet": (
+        [],
+        "User: {prompt}<|eot_id|>Assistant: ",
+        (128009, 128001),
+    ),
 }
 
 
@@ -77,11 +90,13 @@ def main():
     if rendered != expected:
         raise SystemExit("chat template differs from the Moirae frontend layout:\n"
                          f"  template: {rendered!r}\n  frontend: {expected!r}")
-    prompt_ids = tokenizer(rendered, add_special_tokens=False)["input_ids"]
+    with_bos = args.engine in FP32_WITH_BOS
+    prompt_ids = tokenizer(rendered, add_special_tokens=with_bos)["input_ids"]
+    dtype = torch.float32 if with_bos else torch.float16
 
     extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
     model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir, local_files_only=True, dtype=torch.float16,
+        args.model_dir, local_files_only=True, dtype=dtype,
         low_cpu_mem_usage=True, **extra).to(args.device).eval()
 
     token_ids = torch.tensor([prompt_ids], dtype=torch.long, device=args.device)
@@ -113,7 +128,7 @@ def main():
         "rendered_prompt": rendered,
         "config_sha256": hashlib.sha256((args.model_dir / "config.json").read_bytes()).hexdigest(),
         "device": args.device,
-        "dtype": "float16",
+        "dtype": str(dtype).split(".")[-1],
         "greedy": True,
         "max_new_tokens": args.max_new_tokens,
         "ended_with_eos": ended_with_eos,

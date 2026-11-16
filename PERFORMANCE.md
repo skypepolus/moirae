@@ -171,6 +171,35 @@ first generated token, where the reference scored the two tokens 0.08 apart.
 Nothing has been tuned for this model. The Mamba state is 151 MB per session
 regardless of context length.
 
+### BitNet b1.58 2B (ternary weights)
+
+Fresh greedy backends were run one at a time on an M5 Max with the
+repeated-sentence prompt (1,437 prompt tokens with this tokenizer and chat
+template), a 256-token generation cap, and `--shutdown-on-complete`.
+
+| Ternary product kernel | Trial | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | ---: | ---: |
+| Bit masks and popcount, one SIMD group per row (current) | 1 | 249.66 | 161.79 |
+| Bit masks and popcount, one SIMD group per row (current) | 2 | 248.90 | 161.55 |
+| Bit masks and popcount, one SIMD group per row (current) | 3 | 248.50 | 161.37 |
+| Bit masks and popcount, one thread per row | 1 | 70.97 | 61.53 |
+| Two-bit codes multiplied by 8-bit inputs, serial argmax | 1 | 172.50 | 70.15 |
+
+Prefill is per token (there is no batched prefill), so it is slower than the
+dense engines' batched prefill despite the much smaller model. Decode speed
+falls as the context grows; these figures are at about 1,440 to 1,700 tokens.
+
+In the first version a decoded token took 14.3 ms: about 6.5 ms in an argmax
+over the 128,256 logits that ran on one GPU thread, 3.3 ms in the ternary
+products, 1.6 ms in attention and 1.1 ms in the FP16 output projection. The
+current version uses a threadgroup-wide argmax and popcount products. All
+three versions generated identical tokens.
+
+The engine was compared with Hugging Face greedy token IDs (FP32 reference) on
+five prompts (`make test_bitnet_oracle`). It matched on four, including the
+1,437-token one, and diverged on the Korean prompt after 12 matching tokens,
+at a step where the reference scored the two tokens 0.06 apart.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

@@ -35,6 +35,8 @@ ENGINES = {
     "deepseek-r1": dict(build="build/deepseek-r1-distill-qwen-32b", prefix="deepseek",
                         backend="build/deepseek-r1-distill-qwen-32b/{precision}/deepseek_backend",
                         aot="deepseek-r1-distill-qwen-32b", weights_env="MOIRAE_DEEPSEEK_WEIGHTS"),
+    "bitnet": dict(build="build/bitnet-b1.58-2b-4t", prefix="bitnet",
+                   backend="build/bitnet-b1.58-2b-4t/fp16/bitnet_backend", aot="bitnet-b1.58-2b-4t"),
     "granite-h": dict(build="build/granite-4.0-h-small", prefix="granite_h",
                       backend="build/granite-4.0-h-small/fp16/granite_h_backend", aot="granite-4.0-h-small"),
     "granite-8b": dict(build="build/granite-4.2/8b", prefix="granite",

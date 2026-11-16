@@ -59,7 +59,16 @@ int main(int argc, char** argv) {
 
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
-#if MOIRAE_GRANITE_H_CHAT_TEMPLATE
+#if MOIRAE_BITNET_CHAT_TEMPLATE
+    /* BitNet's template has no role tokens; BOS is added as in the model card's usage. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|begin_of_text|>""\x1A"
+            "\x1E""User: %s""\x1A" "\x1D""<|eot_id|>""\x1A"
+            "\x1E""Assistant: ""\x1A"
+            "\x03",
+            prompt);
+#elif MOIRAE_GRANITE_H_CHAT_TEMPLATE
     /* Granite 4.0 role markers with the default system message from the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
             "\x02"
