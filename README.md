@@ -607,6 +607,70 @@ make test_granite_8b_oracle    # or test_granite_30b_oracle
 IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. Only FP16 is built.
 
+## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
+
+`deepseek-ai/DeepSeek-R1-Distill-Llama-70B` (MIT) runs on the Granite 4.2
+engine, which is a generic dense grouped-query-attention transformer whose
+dimensions come from `include/granite_config.h`. The model has 80 layers,
+hidden size 8192, 64 query heads sharing 8 key/value heads, MLP width 28,672
+and a 128,256-token Llama 3 vocabulary. It adds one thing the engine did not
+have: Llama 3.1 RoPE scaling (`rope_type: llama3`), which stretches the
+long-wavelength rotation frequencies by 8. The kernels' frequencies agree
+with Transformers' to 5e-7.
+
+Its FP16 weights are 141 GB, more than this machine's memory, so FP16 is only
+an intermediate file for the quantizer:
+
+```bash
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/deepseek-r1-distill-llama-70b/tokenizer.json \
+  --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.2/frontend/r1_llama_tokens.c
+python3 tools/granite_export/convert_large_aot.py --model r1-llama-70b \
+  --input-dir ~/.moirae/models/deepseek-r1-distill-llama-70b \
+  --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/fp16/qwen_weights_aot.bin
+make moirae_quantize r1_llama_70b_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/deepseek-r1-distill-llama-70b/fp16/qwen_weights_aot.bin \
+  --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/q4_k_m/qwen_weights_aot.bin
+
+B=build/deepseek-r1-distill-llama-70b
+SESSION_ID=$($B/r1_llama_session_create)
+$B/r1_llama_output_frontend --session-id "$SESSION_ID" &
+$B/q4_k_m/r1_llama_backend --session-id "$SESSION_ID" &
+$B/r1_llama_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
+```
+
+Conversion takes about two minutes and quantization three; the Q4_K_M file is
+42.5 GB and the FP16 file can be deleted afterwards. The prompt is the R1
+layout (`<｜begin▁of▁sentence｜><｜User｜>…<｜Assistant｜><think>\n`), generation
+stops at token 128001 or 128009, and the sampling defaults are DeepSeek's
+temperature 0.6 and top-p 0.95.
+
+The KV cache for the full 131,072-token context is reserved up front and is
+40 GB. With the 75 GB Q8_0 weights (`--precision q8_0` in the converter) that
+is more than the GPU will bind, and the backend exits with an
+insufficient-memory error; Q8_0 needs a smaller context, for example
+`make -B r1_llama_70b_all R1_LLAMA_70B_CONTEXT=16384` (`-B` because the build
+does not track that variable).
+
+Checked against Hugging Face FP16 greedy decoding, captured with half of the
+layers read from disk on every pass (`--engine r1-llama --resident-layers 40`,
+about 23 seconds per token), on three short prompts of 16 to 24 new tokens:
+
+- Q8_0 (16K context): two prompts match in full; the third matches 19 tokens
+  and then differs where the reference's top two logits are 0.125 apart.
+- Q4_K_M: 9, 5 and 19 tokens match, each then differing at a near-tie
+  (margins 0.047, 0.000 and 0.125).
+
+That is all the reference evidence there is: no long prompt, no FP16 run of
+the engine, and batched prefill beyond 41 tokens is unverified for this model
+(the same code is verified on Granite 4.2). `make test_bpe_tokenizer` covers
+the tokenizer.
+
+The Makefile also has `qwen_72b_*` targets for Qwen 2.5 72B on this engine;
+they build but have not been run.
+
 ## Granite 4.0 H Small (Mamba2 hybrid, FP16, 131K)
 
 `engines/granite-4.0-h-small` is a dedicated engine for
@@ -805,6 +869,7 @@ make moirae_quantize kanana_all
 The output goes in the model's `q4_k_m` directory with the same file name as
 the FP16 file, and each engine has a `q4_k_m` backend next to `fp16` and
 `q8_0` (for Granite 4.2, `build/granite-4.2/<size>/q4_k_m/granite_backend`).
+DeepSeek-R1-Distill-Llama-70B is quantized the same way.
 
 The quantizer follows llama.cpp's reference block formats and scale searches,
 and its choice of which tensors get more bits:

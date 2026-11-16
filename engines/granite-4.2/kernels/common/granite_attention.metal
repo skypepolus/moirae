@@ -7,6 +7,23 @@ using namespace mpp::tensor_ops;
 #endif
 using namespace metal;
 
+/* Rotation frequency of pair d of a 128-wide head. With Llama 3.1 scaling,
+ * wavelengths longer than the original 8192-token context are stretched by 8,
+ * those shorter than 2048 are unchanged, and those between are blended. */
+static inline float rope_frequency(float theta_base, uint d) {
+    float freq = 1.0f / pow(theta_base, float(d * 2) / 128.0f);
+#if GRANITE_ROPE_LLAMA3
+    const float factor = 8.0f, low = 1.0f, high = 4.0f, context = 8192.0f;
+    float wavelength = 6.283185307179586f / freq;
+    if (wavelength > context / low) return freq / factor;
+    if (wavelength < context / high) return freq;
+    float smooth = (context / wavelength - low) / (high - low);
+    return (1.0f - smooth) * freq / factor + smooth * freq;
+#else
+    return freq;
+#endif
+}
+
 /* TODO to utilize metal::cooperative_matrix for M5 Neural Accelerator */
 
 // ==============================================================================
@@ -70,7 +87,7 @@ kernel void qwen_rope(
     uint d = gid.y;
     if (d >= 64) return;
 
-    float freq = 1.0f / pow(theta_base, float(d * 2) / 128.0f);
+    float freq = rope_frequency(theta_base, d);
     float angle = float(pos) * freq;
     float cos_val = cos(angle);
     float sin_val = sin(angle);
@@ -330,7 +347,7 @@ kernel void qwen_rope_batched(
     uint t = gid.z; // 0..M-1
     if (d >= 64 || t >= M) return;
 
-    float freq = 1.0f / pow(theta_base, float(d * 2) / 128.0f);
+    float freq = rope_frequency(theta_base, d);
     float angle = float(base_pos + ulong(t)) * freq;
     float cos_val = cos(angle);
     float sin_val = sin(angle);

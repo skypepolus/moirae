@@ -48,6 +48,12 @@ ENGINES = {
     "granite-30b": dict(build="build/granite-4.2/30b", prefix="granite",
                         backend="build/granite-4.2/30b/{precision}/granite_backend",
                         aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "r1-llama-70b": dict(build="build/deepseek-r1-distill-llama-70b", prefix="r1_llama",
+                         backend="build/deepseek-r1-distill-llama-70b/{precision}/r1_llama_backend",
+                         aot="deepseek-r1-distill-llama-70b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "qwen-72b": dict(build="build/qwen2.5/72b", prefix="qwen72",
+                     backend="build/qwen2.5/72b/{precision}/qwen72_backend",
+                     aot="qwen2.5/72b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
 }
 NEAR_TIE = 0.25
 

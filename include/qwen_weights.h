@@ -34,7 +34,7 @@ typedef struct {
     TensorRef        token_embd;   // token_embd.weight
     TensorRef        output_norm;  // output_norm.weight
     TensorRef        lm_head;      // output.weight (or fallback to token_embd)
-    QwenLayerWeights layers[64];
+    QwenLayerWeights layers[80];  /* the largest model on these engines; most use 64 or fewer */
 } QwenModelWeights;
 
 // Metadata parser and offset resolver

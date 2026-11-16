@@ -291,6 +291,25 @@ running the same quantized values written back as FP16 (`--as-fp16`):
 An independent decoder (the `gguf` Python package) reads the quantizer's
 blocks back with a relative error of about 7% for Q4_K and 1.9% for Q6_K.
 
+### DeepSeek-R1-Distill-Llama-70B (dense, Q4_K_M)
+
+The Granite 4.2 engine built for 80 layers and hidden size 8192. M5 Max,
+128 GB, about 1.44K prompt tokens, greedy, 64 generated tokens.
+
+| Weights | Size (GB) | Context | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K_M | 42.5 | 131,072 | ~98 first run, ~130 warm | ~8.5-9.3 |
+| Q8_0 | 75.0 | 16,384 | ~110 first run, ~210 warm | ~7.1 |
+
+Unlike the smaller Granite models, Q8_0 decodes slower than Q4_K_M here: at
+75 GB it is limited by memory bandwidth (about 500 GB/s reported). Q8_0 does
+not fit beside the 40 GB KV cache of the full context. FP16 (141 GB) does not
+fit at all and was never run.
+
+Against the Hugging Face FP16 reference on three short prompts, Q8_0 matched
+two in full and the third up to a 0.125-logit near-tie; Q4_K_M matched 9, 5
+and 19 tokens before near-ties.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

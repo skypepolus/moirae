@@ -579,7 +579,7 @@ test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwe
 test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
 	python3 tests/test_deepseek_v2_greedy_oracle.py --engine deepseek-r1
 
-# ---- Granite 4.2 8B and 30B (dense GQA transformer, FP16) ----
+# ---- Dense GQA engine: Granite 4.2 8B/30B, DeepSeek-R1-Distill-Llama-70B, Qwen 2.5 72B ----
 SRC_GRANITE = engines/granite-4.2
 GRANITE_KERNEL_DIR = $(SRC_GRANITE)/kernels
 GRANITE_KERNEL_SOURCES = $(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
@@ -595,95 +595,119 @@ GRANITE_SESSION_HEADERS = include/qwen_session.h include/qwen_model_config.h
 # 1 opens a <think> block (the model's default); 0 makes it answer directly.
 GRANITE_THINKING ?= 1
 
-# $(1) = size directory and target infix (8b, 30b); $(2) = precision (fp16, q8_0, q4_k_m).
-define GRANITE_PRECISION_RULES
-GRANITE_$(1)_$(2) = $$(GRANITE_$(1)_DIR)/$(2)
-GRANITE_$(1)_$(2)_SOURCES = $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+# The engine is a generic dense grouped-query-attention transformer; its
+# dimensions come from include/granite_config.h, one binary set per model.
+# $(1) = target prefix; $(2) = precision (fp16, q8_0, q4_k_m).
+define DENSE_PRECISION_RULES
+$(1)_$(2) = $$($(1)_DIR)/$(2)
+$(1)_$(2)_SOURCES = $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 	$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal
 
-$$(GRANITE_$(1)_$(2)):
+$$($(1)_$(2)):
 	mkdir -p $$@
 
-$$(GRANITE_$(1)_$(2))/granite_kernels.metallib: $$(GRANITE_$(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$(GRANITE_$(1)_$(2))
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_$(2))/granite_attention.air
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_common.air
-	xcrun -sdk macosx metal $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm.air
-	xcrun -sdk macosx metallib $$(GRANITE_$(1)_$(2))/granite_attention.air $$(GRANITE_$(1)_$(2))/granite_gemm_common.air $$(GRANITE_$(1)_$(2))/granite_gemm.air -o $$@
+$$($(1)_$(2))/granite_kernels.metallib: $$($(1)_$(2)_SOURCES) \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention.air
+	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common.air
+	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm.air
+	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention.air $$($(1)_$(2))/granite_gemm_common.air $$($(1)_$(2))/granite_gemm.air -o $$@
 
-$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib: $$(GRANITE_$(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$(GRANITE_$(1)_$(2))
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$(GRANITE_$(1)_$(2))/granite_attention_metal4.air
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_common_metal4.air
-	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$(GRANITE_$(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$(GRANITE_$(1)_$(2))/granite_gemm_metal4.air
-	xcrun -sdk macosx metallib $$(GRANITE_$(1)_$(2))/granite_attention_metal4.air $$(GRANITE_$(1)_$(2))/granite_gemm_common_metal4.air $$(GRANITE_$(1)_$(2))/granite_gemm_metal4.air -o $$@
+$$($(1)_$(2))/granite_kernels_metal4.metallib: $$($(1)_$(2)_SOURCES) \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm_metal4.air
+	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention_metal4.air $$($(1)_$(2))/granite_gemm_common_metal4.air $$($(1)_$(2))/granite_gemm_metal4.air -o $$@
 
-$$(GRANITE_$(1)_$(2))/granite_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
+$$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		$$(GRANITE_$(1)_$(2))/granite_kernels.metallib \
-		$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$(GRANITE_$(1)_$(2))
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) \
-		-DMOIRAE_METALLIB_PATH=\"$$(GRANITE_$(1)_$(2))/granite_kernels.metallib\" \
-		-DMOIRAE_METALLIB_METAL4_PATH=\"$$(GRANITE_$(1)_$(2))/granite_kernels_metal4.metallib\" \
+		$$($(1)_$(2))/granite_kernels.metallib \
+		$$($(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_$(2))
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$$($(1)_$(2))/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_$(2))/granite_kernels_metal4.metallib\" \
 		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
 
-granite_$(1)_backend_$(2): $$(GRANITE_$(1)_$(2))/granite_backend
-.PHONY: granite_$(1)_backend_$(2)
+$(1)_backend_$(2): $$($(1)_$(2))/$$($(1)_BIN)_backend
+.PHONY: $(1)_backend_$(2)
 endef
 
-# $(1) = size directory and target infix (8b, 30b); $(2) = size macro for
-# include/granite_config.h.
-define GRANITE_RULES
-GRANITE_$(1)_DIR = build/granite-4.2/$(1)
-GRANITE_$(1)_FP16 = $$(GRANITE_$(1)_DIR)/fp16
-GRANITE_$(1)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -D$(2)
-GRANITE_$(1)_CFLAGS = -D$(2) -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" \
-	-DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(1)\" \
+# $(1) = target prefix; $(2) = model macro for include/granite_config.h;
+# $(3) = build directory; $(4) = binary prefix; $(5) = control-token source;
+# $(6) = model-specific compiler flags.
+define DENSE_RULES
+$(1)_DIR = $(3)
+$(1)_BIN = $(4)
+$(1)_FP16 = $$($(1)_DIR)/fp16
+$(1)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -D$(2)
+$(1)_CFLAGS = -D$(2) $(6) -DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GRANITE_WEIGHTS\"
+
+$$(eval $$(call DENSE_PRECISION_RULES,$(1),fp16))
+$$(eval $$(call DENSE_PRECISION_RULES,$(1),q8_0))
+$$(eval $$(call DENSE_PRECISION_RULES,$(1),q4_k_m))
+
+$(1)_backend: $(1)_backend_fp16 $(1)_backend_q8_0 $(1)_backend_q4_k_m
+
+$(1)_session_create: tools/qwen_session_create.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $$($(1)_DIR)/$(4)_session_create
+
+$(1)_session_status: tools/qwen_session_status.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $$($(1)_DIR)/$(4)_session_status
+
+$(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) tools/qwen_shutdown.c $$(SRC_SHARED)/uds_client.c \
+		shared/qwen_session.c -o $$($(1)_DIR)/$(4)_shutdown
+
+$(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $(5) include/qwen_model_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $(5) \
+		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_DIR)/$(4)_input_frontend
+
+$(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $(5) include/qwen_model_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $(5) \
+		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
+		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_DIR)/$(4)_output_frontend
+
+$(1)_all: $(1)_backend $(1)_input_frontend $(1)_output_frontend \
+	$(1)_session_create $(1)_session_status $(1)_shutdown
+
+.PHONY: $(1)_all $(1)_backend $(1)_input_frontend $(1)_output_frontend \
+	$(1)_session_create $(1)_session_status $(1)_shutdown
+endef
+
+# $(1) = size (8b, 30b); $(2) = model macro.
+GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(1)\" \
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
 	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
-	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GRANITE_WEIGHTS\" \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"$(1)\"
+$(eval $(call DENSE_RULES,granite_8b,GRANITE_8B,build/granite-4.2/8b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b)))
+$(eval $(call DENSE_RULES,granite_30b,GRANITE_30B,build/granite-4.2/30b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,30b)))
 
-$$(eval $$(call GRANITE_PRECISION_RULES,$(1),fp16))
-$$(eval $$(call GRANITE_PRECISION_RULES,$(1),q8_0))
-$$(eval $$(call GRANITE_PRECISION_RULES,$(1),q4_k_m))
+test_granite_8b_oracle: granite_8b_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-8b
 
-granite_$(1)_backend: granite_$(1)_backend_fp16 granite_$(1)_backend_q8_0 granite_$(1)_backend_q4_k_m
+test_granite_30b_oracle: granite_30b_all
+	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-30b
 
-granite_$(1)_session_create: tools/qwen_session_create.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_session_create
+# Context sizes of the larger models. The KV cache is reserved up front (40 GB
+# for 131072 tokens), which together with Q8_0 weights is more than 128 GB allows.
+R1_LLAMA_70B_CONTEXT ?= 131072
+# Larger models on the same engine. Their FP16 weights do not fit in 128 GB,
+# so they are meant to run from the q4_k_m (or q8_0) backend.
+$(eval $(call DENSE_RULES,r1_llama_70b,GRANITE_R1_LLAMA_70B,build/deepseek-r1-distill-llama-70b,r1_llama,$(SRC_GRANITE)/frontend/r1_llama_tokens.c,\
+	-DMOIRAE_MODEL_ID=\"deepseek-r1-distill-llama-70b\" -DMOIRAE_MODEL_AOT_ROOT=\"deepseek-r1-distill-llama-70b\" \
+	-DMOIRAE_CONTEXT_LIMIT=$(R1_LLAMA_70B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_EOS_TOKEN=128001u -DMOIRAE_ALT_EOS_TOKEN=128009u -DMOIRAE_DEEPSEEK_CHAT_TEMPLATE=1 \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"deepseek-r1-distill-llama-70b\"))
+$(eval $(call DENSE_RULES,qwen_72b,GRANITE_QWEN_72B,build/qwen2.5/72b,qwen72,$(SRC_QWEN)/frontend/qwen_tokens.c,\
+	-DMOIRAE_MODEL_ID=\"qwen2.5-72b\" -DMOIRAE_MODEL_AOT_ROOT=\"qwen2.5/72b\" \
+	-DMOIRAE_CONTEXT_LIMIT=32768u -DMOIRAE_RMS_NORM_EPS=1e-6f \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"qwen\" -DMOIRAE_SESSION_LINK_SIZE=\"72b\"))
 
-granite_$(1)_session_status: tools/qwen_session_status.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_session_status
-
-granite_$(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $$(GRANITE_SESSION_HEADERS) | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) tools/qwen_shutdown.c $$(SRC_SHARED)/uds_client.c \
-		shared/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_shutdown
-
-granite_$(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_GRANITE)/frontend/granite_tokens.c include/qwen_model_config.h | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_GRANITE)/frontend/granite_tokens.c \
-		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
-		$$(SRC_SHARED)/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_input_frontend
-
-granite_$(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(SRC_GRANITE)/frontend/granite_tokens.c include/qwen_model_config.h | $$(GRANITE_$(1)_FP16)
-	$$(CC) $$(CFLAGS) $$(GRANITE_$(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(SRC_GRANITE)/frontend/granite_tokens.c \
-		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
-		$$(SRC_SHARED)/qwen_session.c -o $$(GRANITE_$(1)_DIR)/granite_output_frontend
-
-granite_$(1)_all: granite_$(1)_backend granite_$(1)_input_frontend granite_$(1)_output_frontend \
-	granite_$(1)_session_create granite_$(1)_session_status granite_$(1)_shutdown
-
-test_granite_$(1)_oracle: granite_$(1)_all
-	python3 tests/test_deepseek_v2_greedy_oracle.py --engine granite-$(1)
-
-.PHONY: granite_$(1)_all granite_$(1)_backend granite_$(1)_input_frontend granite_$(1)_output_frontend \
-	granite_$(1)_session_create granite_$(1)_session_status granite_$(1)_shutdown test_granite_$(1)_oracle
-endef
-
-$(eval $(call GRANITE_RULES,8b,GRANITE_8B))
-$(eval $(call GRANITE_RULES,30b,GRANITE_30B))
+.PHONY: test_granite_8b_oracle test_granite_30b_oracle
 
 granite_all: granite_8b_all granite_30b_all
 
@@ -963,6 +987,7 @@ clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib
 	rm -rf $(KANANA_BUILD_DIR)
 	rm -rf build/granite-4.2
+	rm -rf build/deepseek-r1-distill-llama-70b build/qwen2.5/72b
 	rm -rf $(GRANITE_H_BUILD_DIR)
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)

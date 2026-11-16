@@ -827,6 +827,13 @@ void metal_commit_and_wait(void) {
     if (command_buffer) {
         [command_buffer commit];
         [command_buffer waitUntilCompleted];
+        // A failed buffer (typically weights plus KV cache exceeding what the
+        // GPU can bind) would otherwise produce garbage tokens silently.
+        if (command_buffer.status == MTLCommandBufferStatusError) {
+            NSLog(@"[Metal Bridge] GPU command buffer failed: %@",
+                  command_buffer.error.localizedDescription);
+            exit(1);
+        }
     }
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
     q4_cpu_weight_pipeline_active = NO;

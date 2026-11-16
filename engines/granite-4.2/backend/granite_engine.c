@@ -11,15 +11,28 @@
 #include "qwen_session.h"
 #include "qwen_model_config.h"
 #include "granite_config.h"
-/* Sampling defaults recommended for Granite 4.2. Override with -D; temperature 0 is greedy. */
+/* Sampling defaults recommended for each model. Override with -D; temperature 0 is greedy. */
+#if defined(GRANITE_R1_LLAMA_70B)
+#define DEFAULT_TEMPERATURE 0.6
+#define DEFAULT_TOP_P 0.95
+#define DEFAULT_TOP_K 0
+#elif defined(GRANITE_QWEN_72B)
+#define DEFAULT_TEMPERATURE 0.7
+#define DEFAULT_TOP_P 0.8
+#define DEFAULT_TOP_K 20
+#else
+#define DEFAULT_TEMPERATURE 1.0
+#define DEFAULT_TOP_P 0.95
+#define DEFAULT_TOP_K 0
+#endif
 #ifndef MOIRAE_TEMPERATURE
-#define MOIRAE_TEMPERATURE 1.0
+#define MOIRAE_TEMPERATURE DEFAULT_TEMPERATURE
 #endif
 #ifndef MOIRAE_TOP_P
-#define MOIRAE_TOP_P 0.95
+#define MOIRAE_TOP_P DEFAULT_TOP_P
 #endif
 #ifndef MOIRAE_TOP_K
-#define MOIRAE_TOP_K 0
+#define MOIRAE_TOP_K DEFAULT_TOP_K
 #endif
 #include "moirae_sampler.h"
 #include <sys/time.h>

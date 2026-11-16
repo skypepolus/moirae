@@ -48,6 +48,12 @@ ENGINES = {
         "<\uff5cAssistant\uff5c><think>\n",
         (151643,),
     ),
+    "r1-llama": (
+        [],
+        "<\uff5cbegin\u2581of\u2581sentence\uff5c><\uff5cUser\uff5c>{prompt}"
+        "<\uff5cAssistant\uff5c><think>\n",
+        (128001, 128009),
+    ),
     # Thinking mode, the template's default; the frontend opens the <think> block.
     "granite": (
         [],
@@ -84,6 +90,9 @@ def main():
     parser.add_argument("--prompt", default="Hello", help="User message text")
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--device", choices=("mps", "cpu"), default="mps")
+    parser.add_argument("--resident-layers", type=int,
+                        help="for a model larger than memory: keep this many decoder layers on "
+                             "the device and read the rest from the checkpoint on every pass")
     args = parser.parse_args()
     if not 1 <= args.max_new_tokens <= 512:
         raise SystemExit("--max-new-tokens must be 1..512")
@@ -100,9 +109,19 @@ def main():
     dtype = torch.float32 if args.engine in FP32 else torch.float16
 
     extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_dir, local_files_only=True, dtype=dtype,
-        low_cpu_mem_usage=True, **extra).to(args.device).eval()
+    if args.resident_layers is None:
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model_dir, local_files_only=True, dtype=dtype,
+            low_cpu_mem_usage=True, **extra).to(args.device).eval()
+    else:
+        layers = json.loads((args.model_dir / "config.json").read_text())["num_hidden_layers"]
+        device_map = {"model.embed_tokens": args.device, "model.norm": args.device,
+                      "model.rotary_emb": args.device, "lm_head": args.device}
+        for layer in range(layers):
+            device_map[f"model.layers.{layer}"] = args.device if layer < args.resident_layers else "disk"
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model_dir, local_files_only=True, dtype=dtype, device_map=device_map,
+            offload_folder=str(args.output.parent / "offload"), **extra).eval()
 
     token_ids = torch.tensor([prompt_ids], dtype=torch.long, device=args.device)
     generated, top_ids, top_logits = [], [], []

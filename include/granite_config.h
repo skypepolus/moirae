@@ -2,29 +2,57 @@
 #define GRANITE_CONFIG_H
 
 /*
- * Granite 4.2 (GraniteForCausalLM) dimensions, shared by the C backend and
- * the Metal kernels. Build with -DGRANITE_8B or -DGRANITE_30B. Hidden size,
- * head counts, head width (128) and vocabulary are the same for both.
+ * Dimensions of the dense grouped-query-attention engine in
+ * engines/granite-4.2, shared by the C backend and the Metal kernels. The
+ * engine was written for Granite 4.2 and keeps its name; build it with one of
+ *   -DGRANITE_8B, -DGRANITE_30B     ibm-granite/granite-4.2-{8b,30b}
+ *   -DGRANITE_R1_LLAMA_70B          deepseek-ai/DeepSeek-R1-Distill-Llama-70B
+ *   -DGRANITE_QWEN_72B              Qwen/Qwen2.5-72B-Instruct
+ * Every model has 8 key/value heads of width 128, which the kernels assume.
  */
+#if defined(GRANITE_30B) || defined(GRANITE_8B)
 #if defined(GRANITE_30B)
 #define GRANITE_LAYERS 64
 #define GRANITE_MLP 32768
 #define GRANITE_ROPE_THETA 50000000.0f
-#elif defined(GRANITE_8B)
+#else
 #define GRANITE_LAYERS 40
 #define GRANITE_MLP 12800
 #define GRANITE_ROPE_THETA 10000000.0f
-#else
-#error "Define GRANITE_8B or GRANITE_30B"
 #endif
-
 #define GRANITE_HIDDEN 4096
 #define GRANITE_HEADS 32
-#define GRANITE_KV_HEADS 8
-#define GRANITE_GROUP (GRANITE_HEADS / GRANITE_KV_HEADS)
-#define GRANITE_KV_WIDTH (GRANITE_KV_HEADS * 128)
 #define GRANITE_VOCAB 100352
 /* config.json attention_multiplier: scores are scaled by 1/128, not 1/sqrt(128). */
 #define GRANITE_ATTENTION_SCALE 0.0078125f
+#elif defined(GRANITE_R1_LLAMA_70B)
+#define GRANITE_LAYERS 80
+#define GRANITE_MLP 28672
+#define GRANITE_ROPE_THETA 500000.0f
+#define GRANITE_HIDDEN 8192
+#define GRANITE_HEADS 64
+#define GRANITE_VOCAB 128256
+#define GRANITE_ATTENTION_SCALE 0.08838834764831845f  /* 1 / sqrt(128) */
+/* Llama 3.1 RoPE scaling (rope_type "llama3"): factor 8, low/high frequency
+ * factors 1 and 4, original context 8192. */
+#define GRANITE_ROPE_LLAMA3 1
+#elif defined(GRANITE_QWEN_72B)
+#define GRANITE_LAYERS 80
+#define GRANITE_MLP 29568
+#define GRANITE_ROPE_THETA 1000000.0f
+#define GRANITE_HIDDEN 8192
+#define GRANITE_HEADS 64
+#define GRANITE_VOCAB 152064
+#define GRANITE_ATTENTION_SCALE 0.08838834764831845f  /* 1 / sqrt(128) */
+#else
+#error "Define GRANITE_8B, GRANITE_30B, GRANITE_R1_LLAMA_70B or GRANITE_QWEN_72B"
+#endif
+
+#ifndef GRANITE_ROPE_LLAMA3
+#define GRANITE_ROPE_LLAMA3 0
+#endif
+#define GRANITE_KV_HEADS 8
+#define GRANITE_GROUP (GRANITE_HEADS / GRANITE_KV_HEADS)
+#define GRANITE_KV_WIDTH (GRANITE_KV_HEADS * 128)
 
 #endif
