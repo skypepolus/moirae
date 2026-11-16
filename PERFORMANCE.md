@@ -352,6 +352,21 @@ Against the Hugging Face FP16 reference on three short prompts, Q8_0 matched
 two in full and the third up to a 0.125-logit near-tie; Q4_K_M matched 9, 5
 and 19 tokens before near-ties.
 
+### Qwen 2.5 72B (dense, Q4_K_M and Q8_0)
+
+Same engine and method as the 70B above, 1,452 prompt tokens, 32K context,
+two runs each.
+
+| Weights | Size (GB) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 44.0 | ~122-129 | ~7.1-8.2 |
+| Q8_0 | 77.5 | ~143-157 | ~6.5 |
+
+Against the Hugging Face FP16 reference on three short prompts, Q8_0 matched
+all three in full; Q4_K_M matched two in full and 23 of 24 tokens on the
+third. Before the MLP was padded to a whole number of K-quant blocks (see the
+README), Q4_K_M produced one constant wrong token while Q8_0 was correct.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

@@ -16,6 +16,7 @@ except ImportError as error:
     ) from error
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # for importers that load this file by path
 import q8_0  # noqa: E402  (same directory)
 
 PAGE_SIZE_BYTES = 16384
@@ -29,6 +30,10 @@ TENSORS_PER_LAYER = 12  # 9 weights plus q/k/v biases
 PRECISIONS = ("fp16", "q8_0", "q8_0-as-fp16")
 PRECISION = "fp16"
 TENSOR_ENTRY_SIZE = 64
+# Optional MLP width to pad to with zero neurons (zero rows in the gate and up
+# projections, zero columns in the down projection), for models whose MLP width
+# is not a multiple of the 256-value K-quant block. The model is unchanged.
+MLP_PADDED_SIZE = None
 EXPECTED_CONFIG = {
     "architectures": ["Qwen2ForCausalLM"],
     "model_type": "qwen2",
@@ -164,7 +169,24 @@ def read_layout(input_dir: Path) -> list[dict]:
         if source_size != element_count * 2:
             raise ValueError(f"{source_name} has inconsistent BF16 byte size")
         target = target_name(source_name)
+        tail_pad = row_values = row_pad = 0
+        if MLP_PADDED_SIZE is not None:
+            hidden, mlp = EXPECTED_CONFIG["hidden_size"], EXPECTED_CONFIG["intermediate_size"]
+            extra = MLP_PADDED_SIZE - mlp
+            if target.endswith((".ffn_gate.weight", ".ffn_up.weight")):
+                if shape != [mlp, hidden]:
+                    raise ValueError(f"{source_name} has unexpected shape {shape}")
+                tail_pad = extra * hidden
+            elif target.endswith(".ffn_down.weight"):
+                if shape != [hidden, mlp]:
+                    raise ValueError(f"{source_name} has unexpected shape {shape}")
+                row_values, row_pad = mlp, extra
         layout.append({
+            "tail_pad": tail_pad,
+            "row_values": row_values,
+            "row_pad": row_pad,
+            # Values written, including padding.
+            "values": element_count + tail_pad + (element_count // row_values * row_pad if row_values else 0),
             "source_name": source_name,
             "target_name": target,
             "shard_path": shard_path,
@@ -187,25 +209,35 @@ def header_data_start(path: Path) -> int:
         return 8 + struct.unpack("<Q", file.read(8))[0]
 
 
+def convert_values(fp32, matrix: bool):
+    if not matrix:
+        return fp32.astype("<f4")
+    if PRECISION == "fp16":
+        return fp32.astype("<f2")
+    converted = q8_0.quantize(fp32)
+    if PRECISION == "q8_0-as-fp16":
+        converted = q8_0.dequantize(converted).astype("<f2")
+    return converted
+
+
 def write_converted_tensor(source, destination, entry: dict, chunk_bytes: int) -> None:
     source.seek(header_data_start(entry["shard_path"]) + entry["source_offset"])
     remaining = entry["source_size"]
+    row_bytes = entry["row_values"] * 2
+    if row_bytes:  # read whole rows, so that each can be padded
+        chunk_bytes = max(1, chunk_bytes // row_bytes) * row_bytes
     while remaining:
         raw = source.read(min(remaining, chunk_bytes))
-        if not raw:
+        if len(raw) != min(remaining, chunk_bytes):
             raise ValueError(f"Short read for {entry['source_name']}")
         bf16 = np.frombuffer(raw, dtype="<u2")
         fp32 = (bf16.astype("<u4") << 16).view("<f4")
-        if not entry["matrix"]:
-            converted = fp32.astype("<f4")
-        elif PRECISION == "fp16":
-            converted = fp32.astype("<f2")
-        else:
-            converted = q8_0.quantize(fp32)
-            if PRECISION == "q8_0-as-fp16":
-                converted = q8_0.dequantize(converted).astype("<f2")
-        destination.write(converted.tobytes())
+        if row_bytes:
+            fp32 = np.pad(fp32.reshape(-1, entry["row_values"]), ((0, 0), (0, entry["row_pad"]))).reshape(-1)
+        destination.write(convert_values(fp32, entry["matrix"]).tobytes())
         remaining -= len(raw)
+    if entry["tail_pad"]:
+        destination.write(convert_values(np.zeros(entry["tail_pad"], dtype="<f4"), entry["matrix"]).tobytes())
 
 
 def convert(input_dir: Path, output: Path, chunk_bytes: int) -> None:
@@ -218,11 +250,11 @@ def convert(input_dir: Path, output: Path, chunk_bytes: int) -> None:
     for entry in layout:
         entry["offset"] = current_offset
         if not entry["matrix"]:
-            entry["target_size"] = entry["source_size"] * 2
+            entry["target_size"] = entry["values"] * 4
         elif PRECISION == "q8_0":
-            entry["target_size"] = q8_0.quantized_bytes(entry["source_size"] // 2)
+            entry["target_size"] = q8_0.quantized_bytes(entry["values"])
         else:
-            entry["target_size"] = entry["source_size"]
+            entry["target_size"] = entry["values"] * 2
         current_offset = align_offset(current_offset + entry["target_size"])
 
     output.parent.mkdir(parents=True, exist_ok=True)

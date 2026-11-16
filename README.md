@@ -668,8 +668,47 @@ the engine, and batched prefill beyond 41 tokens is unverified for this model
 (the same code is verified on Granite 4.2). `make test_bpe_tokenizer` covers
 the tokenizer.
 
-The Makefile also has `qwen_72b_*` targets for Qwen 2.5 72B on this engine;
-they build but have not been run.
+## Qwen 2.5 72B (Q4_K_M and Q8_0, 32K)
+
+`Qwen/Qwen2.5-72B-Instruct` (Qwen licence, not Apache 2.0) runs on the same
+engine: 80 layers, hidden size 8192, 64 query heads sharing 8 key/value
+heads, with q/k/v biases. It uses the Qwen 32B tokenizer, chat template and
+sampling defaults (0.7, top-p 0.8, top-k 20; the repetition penalty of 1.05
+is not implemented).
+
+Its MLP width, 29,568, is 115.5 K-quant blocks of 256 values, and the K-quant
+kernels need whole blocks per matrix row. The converter therefore pads the
+MLP to 29,696 with 128 zero neurons (zero rows in the gate and up
+projections, zero columns in the down projection), which leaves the model's
+output unchanged, and the engine is built for that width.
+
+```bash
+mkdir -p ~/.moirae/bin/qwen2.5/72b
+cp ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin ~/.moirae/bin/qwen2.5/72b/
+python3 tools/granite_export/convert_large_aot.py --model qwen-72b \
+  --input-dir ~/.moirae/models/qwen2.5-72b-instruct \
+  --output ~/.moirae/bin/qwen2.5/72b/fp16/qwen_weights_aot.bin
+make moirae_quantize qwen_72b_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/qwen2.5/72b/fp16/qwen_weights_aot.bin \
+  --output ~/.moirae/bin/qwen2.5/72b/q4_k_m/qwen_weights_aot.bin
+
+B=build/qwen2.5/72b
+SESSION_ID=$($B/qwen72_session_create)
+$B/qwen72_output_frontend --session-id "$SESSION_ID" &
+$B/q4_k_m/qwen72_backend --session-id "$SESSION_ID" &
+$B/qwen72_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
+```
+
+The FP16 file (146 GB) is only the quantizer's input. Q4_K_M is 44.0 GB.
+Q8_0 (`--precision q8_0`, 77.5 GB) also runs here, because the 32K context's
+KV cache is 10.7 GB.
+
+Checked against Hugging Face FP16 greedy decoding (`--engine qwen
+--resident-layers 40`) on three short prompts: Q8_0 matches all three in
+full (9 tokens through EOS, 24 and 24); Q4_K_M matches two in full and 23 of
+24 tokens on the third, where the reference's margin is 0.25. As for the
+70B, there is no long-prompt reference and no FP16 run of the engine.
 
 ## Granite 4.0 H Small (Mamba2 hybrid, FP16, 131K)
 

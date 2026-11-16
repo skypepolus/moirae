@@ -20,7 +20,8 @@ COMMON = {
     "tie_word_embeddings": False,
 }
 # Per-model values; they must agree with include/granite_config.h.
-# The second item is the tensor count per layer (9 weights, plus q/k/v biases for Qwen).
+# The second item is the tensor count per layer (9 weights, plus q/k/v biases for Qwen);
+# the third an MLP width to pad to (see MLP_PADDED_SIZE in the base converter).
 MODELS = {
     "r1-llama-70b": ({
         "architectures": ["LlamaForCausalLM"],
@@ -34,7 +35,7 @@ MODELS = {
                          "original_max_position_embeddings": 8192, "rope_type": "llama3"},
         "attention_bias": False,
         "mlp_bias": False,
-    }, 9),
+    }, 9, None),
     "qwen-72b": ({
         "architectures": ["Qwen2ForCausalLM"],
         "model_type": "qwen2",
@@ -42,7 +43,8 @@ MODELS = {
         "vocab_size": 152064,
         "rms_norm_eps": 1e-6,
         "rope_theta": 1000000.0,
-    }, 12),
+    # 29568 is 115.5 K-quant blocks; the engine is built for 29696.
+    }, 12, 29696),
 }
 
 
@@ -55,7 +57,8 @@ def main() -> None:
     parser.add_argument("--precision", choices=base.PRECISIONS, default="fp16",
                         help="matrix format; q8_0-as-fp16 writes the Q8_0 values as FP16 for testing")
     args = parser.parse_args()
-    config, tensors_per_layer = MODELS[args.model]
+    config, tensors_per_layer, mlp_padded = MODELS[args.model]
+    base.MLP_PADDED_SIZE = mlp_padded
     base.EXPECTED_CONFIG = {**COMMON, **config}
     base.TENSORS_PER_LAYER = tensors_per_layer
     base.PRECISION = args.precision

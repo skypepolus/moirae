@@ -38,7 +38,9 @@
 #define GRANITE_ROPE_LLAMA3 1
 #elif defined(GRANITE_QWEN_72B)
 #define GRANITE_LAYERS 80
-#define GRANITE_MLP 29568
+/* The model's MLP width is 29568, which is not a whole number of 256-value
+ * K-quant blocks. The converter pads it with 128 zero neurons. */
+#define GRANITE_MLP 29696
 #define GRANITE_ROPE_THETA 1000000.0f
 #define GRANITE_HIDDEN 8192
 #define GRANITE_HEADS 64
