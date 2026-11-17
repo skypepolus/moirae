@@ -23,8 +23,12 @@ typedef struct {
     GhTensor attention_norm[GH_LAYERS], ffn_norm[GH_LAYERS];
     GhTensor router[GH_LAYERS], expert_in[GH_LAYERS], expert_out[GH_LAYERS];
     GhTensor shared_in[GH_LAYERS], shared_out[GH_LAYERS];
-    /* Attention layers only. */
+    /* Attention layers only. For Zamba2 these, shared_in/out and the two
+     * shared norms are the weights of a shared block, held at the layers
+     * GH_BLOCK_LAYER names; linear and the adapters belong to each hybrid layer. */
     GhTensor q[GH_LAYERS], k[GH_LAYERS], v[GH_LAYERS], o[GH_LAYERS];
+    GhTensor shared_norm[GH_LAYERS], shared_ffn_norm[GH_LAYERS];
+    GhTensor linear[GH_LAYERS], adapter_a[GH_LAYERS], adapter_b[GH_LAYERS];
     /* Mamba layers only. */
     GhTensor mamba_in[GH_LAYERS], mamba_out[GH_LAYERS], mamba_norm[GH_LAYERS];
     GhTensor conv_weight[GH_LAYERS], conv_bias[GH_LAYERS];

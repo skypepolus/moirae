@@ -31,7 +31,18 @@ TOP = 5
 # output differ from its own value projection by about 66%; eager agrees.
 EAGER_ATTENTION = {"granite-h"}
 # Ternary-weight engines are captured in FP32, where their integer products are exact.
-FP32 = {"bitnet", "falcon3", "codestral"}
+FP32 = {"bitnet", "falcon3", "codestral", "zamba2"}
+# Engines whose slow tokenizer needs protobuf to load through Transformers: the
+# rendered prompt is tokenized with the tokenizers library instead. Its layout
+# is the model's chat template with add_generation_prompt, checked by hand.
+TOKENIZERS_LIBRARY = {"zamba2"}
+# Engines whose reference is run one token at a time through its cache.
+# Transformers 4.57.6 evaluates Zamba2's Mamba layers in chunks of 256 tokens
+# when given a whole sequence, and its results from the second chunk on differ
+# from the recurrence (13% in the hidden state five layers in, on a 315-token
+# prompt; one chunk spanning the prompt, or one token at a time, agree with
+# each other). Feeding single tokens uses the plain recurrence throughout.
+INCREMENTAL = {"zamba2"}
 # Engines whose tokenizer has no chat template (and needs protobuf to load through
 # Transformers): control token IDs placed before and after the user text.
 MANUAL_PROMPT = {"codestral": ([1, 3], [4])}  # <s>[INST] ... [/INST]
@@ -92,6 +103,11 @@ ENGINES = {
         "<s>[INST] {prompt}[/INST]",
         (2,),
     ),
+    "zamba2": (
+        [],
+        "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n",
+        (2,),
+    ),
 }
 
 
@@ -134,6 +150,11 @@ def main():
         before, after = MANUAL_PROMPT[args.engine]
         rendered = layout.format(prompt=args.prompt)
         prompt_ids = before + tokenizer.encode(args.prompt, add_special_tokens=False).ids + after
+    elif args.engine in TOKENIZERS_LIBRARY:
+        from tokenizers import Tokenizer
+        tokenizer = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
+        rendered = layout.format(prompt=args.prompt)
+        prompt_ids = tokenizer.encode(rendered, add_special_tokens=False).ids
     else:
         tokenizer = AutoTokenizer.from_pretrained(args.model_dir, local_files_only=True)
         messages = prefix + [{"role": "user", "content": args.prompt}]
@@ -165,9 +186,17 @@ def main():
     token_ids = torch.tensor([prompt_ids], dtype=torch.long, device=args.device)
     generated, top_ids, top_logits = [], [], []
     ended_with_eos = False
+    past, pending = None, list(prompt_ids)
     with torch.inference_mode():
         for _ in range(args.max_new_tokens):
-            last = model(input_ids=token_ids, use_cache=False).logits[0, -1].float()
+            if args.engine in INCREMENTAL:
+                for token in pending:
+                    output = model(input_ids=torch.tensor([[token]], dtype=torch.long, device=args.device),
+                                   past_key_values=past, use_cache=True)
+                    past = output.past_key_values
+                last = output.logits[0, -1].float()
+            else:
+                last = model(input_ids=token_ids, use_cache=False).logits[0, -1].float()
             best = torch.topk(last, TOP)
             top_ids.append(best.indices.cpu().numpy())
             top_logits.append(best.values.cpu().numpy())
@@ -176,6 +205,7 @@ def main():
                 ended_with_eos = True
                 break
             generated.append(next_token)
+            pending = [next_token]
             token_ids = torch.cat(
                 (token_ids, torch.tensor([[next_token]], dtype=torch.long, device=args.device)), dim=1)
 

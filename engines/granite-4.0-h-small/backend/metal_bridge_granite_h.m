@@ -19,7 +19,7 @@ static const struct { const char *name; uint32_t group_width; } kernels[GH_KERNE
     [GH_KV_APPEND] = {"gh_kv_append", 0}, [GH_ATTENTION_SCORES] = {"gh_attention_scores", 0},
     [GH_ATTENTION_SOFTMAX] = {"gh_attention_softmax", 32}, [GH_ATTENTION_VALUES] = {"gh_attention_values", 32},
     [GH_ROUTE] = {"gh_route", 0}, [GH_MOE_IN] = {"gh_moe_in", 0}, [GH_MOE_OUT] = {"gh_moe_out", 256},
-    [GH_ARGMAX] = {"gh_argmax", 256},
+    [GH_ARGMAX] = {"gh_argmax", 256}, [GH_CONCAT] = {"gh_concat", 0}, [GH_ROPE] = {"gh_rope", 0},
     [GH_EMBED_Q8] = {"gh_embed_q8", 0}, [GH_GEMV_Q8] = {"gh_gemv_q8", 256},
     [GH_MOE_IN_Q8] = {"gh_moe_in_q8", 0}, [GH_MOE_OUT_Q8] = {"gh_moe_out_q8", 256},
     [GH_EMBED_K] = {"gh_embed_k", 0}, [GH_GEMV_K] = {"gh_gemv_k", 256},

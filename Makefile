@@ -794,13 +794,21 @@ $(eval $(call MAMBA_RULES,codestral,build/mamba-codestral-7b,-DGH_MODEL_CODESTRA
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_MISTRAL_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"mamba-codestral-7b\"))
 
+$(eval $(call MAMBA_RULES,zamba2,build/zamba2-7b-instruct,-DGH_MODEL_ZAMBA2,$(SRC_GRANITE_H)/frontend/zamba2_tokens.c,\
+	-DMOIRAE_MODEL_ID=\"zamba2-7b-instruct\" -DMOIRAE_MODEL_AOT_ROOT=\"zamba2-7b-instruct\" \
+	-DMOIRAE_CONTEXT_LIMIT=4096u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_ZAMBA2_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"zamba2-7b-instruct\"))
+
 test_granite_h_oracle: granite_h_all
 	python3 tests/test_greedy_oracle.py --engine granite-h
+
+test_zamba2_oracle: zamba2_all
+	python3 tests/test_greedy_oracle.py --engine zamba2
 
 test_codestral_oracle: codestral_all
 	python3 tests/test_greedy_oracle.py --engine codestral
 
-.PHONY: test_granite_h_oracle test_codestral_oracle
+.PHONY: test_granite_h_oracle test_codestral_oracle test_zamba2_oracle
 
 # ---- Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit ----
 SRC_BITNET = engines/bitnet
@@ -887,7 +895,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
-test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_codestral_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_codestral_oracle test_zamba2_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE
@@ -1002,7 +1010,7 @@ clean:
 	rm -rf $(KANANA_BUILD_DIR)
 	rm -rf build/granite-4.2
 	rm -rf build/deepseek-r1-distill-llama-70b build/qwen2.5/72b
-	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b
+	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

@@ -19,6 +19,34 @@ struct Params {
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
+#if GH_MLP_GELU
+/* GELU with the exact error function, which Metal lacks: Abramowitz and
+ * Stegun 7.1.26, accurate to 1.5e-7. */
+static inline float gelu(float x) {
+    float z = abs(x) * 0.7071067811865476f;
+    float t = 1.0f / (1.0f + 0.3275911f * z);
+    float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+    float erf_z = 1.0f - poly * exp(-z * z);
+    return 0.5f * x * (1.0f + (x < 0.0f ? -erf_z : erf_z));
+}
+#endif
+/* Activation of the two-halves MLPs: out = act(first half) x second half. */
+static inline float mlp_activation(float x) {
+#if GH_MLP_GELU
+    return gelu(x);
+#else
+    return silu(x);
+#endif
+}
+
+/* The state-space kernels give each of a SIMD group's 32 lanes an equal share of a channel's state. */
+#if GH_MAMBA_STATE_PER_LANE == 4
+typedef float4 StateVec;
+#else
+typedef float2 StateVec;
+#endif
+static_assert(GH_MAMBA_STATE == 32 * GH_MAMBA_STATE_PER_LANE, "state size must be 32 lanes of StateVec");
+
 /* Sums one value per thread across a threadgroup of up to 256 threads. */
 #define GROUP_SUM(value, lane, width, partial) \
     value = simd_sum(value); \
@@ -184,7 +212,7 @@ kernel void gh_scale(device half *a [[buffer(0)]], constant Params &p [[buffer(8
 /* The MLPs store gate and up rows in one matrix: out = silu(first half) x second half. */
 kernel void gh_swiglu_split(device half *out [[buffer(0)]], device const half *in [[buffer(1)]],
                             constant Params &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
-    if (i < p.n) out[i] = half(silu(float(in[i])) * float(in[p.n + i]));
+    if (i < p.n) out[i] = half(mlp_activation(float(in[i])) * float(in[p.n + i]));
 }
 
 /* ---- Mamba2 ----------------------------------------------------------------
@@ -211,7 +239,7 @@ kernel void gh_mamba_conv(device float *out [[buffer(0)]], device const half *pr
 }
 
 /* Selective state-space step. One SIMD group per inner channel; each lane
- * owns four of the channel's 128 state values:
+ * owns an equal share (a StateVec) of the channel's state values:
  *   state = state * exp(dt * A) + dt * x * B;  y = state . C + D * x
  * with dt, A and D per head and B, C per group. */
 kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[buffer(1)]],
@@ -222,14 +250,14 @@ kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[bu
     if (channel >= GH_MAMBA_INNER) return;
     uint head = channel / GH_MAMBA_HEAD_DIM;
     float raw = float(projection[GH_MAMBA_DT_OFFSET + head]) + dt_bias[head];
-    float dt = raw > 20.0f ? raw : log(1.0f + exp(raw));
+    float dt = max(raw > 20.0f ? raw : log(1.0f + exp(raw)), GH_MAMBA_DT_MIN);
     float decay = exp(-exp(a_log[head]) * dt);
     float x = conv[channel];
-    uint b_at = mamba_b_offset(head) + lane * 4;
-    float4 b = *(device const float4 *)(conv + b_at);
-    float4 c = *(device const float4 *)(conv + b_at + MAMBA_C_FROM_B);
-    device float4 *s = (device float4 *)(state + (ulong)channel * GH_MAMBA_STATE + lane * 4);
-    float4 next = *s * decay + (dt * x) * b;
+    uint b_at = mamba_b_offset(head) + lane * GH_MAMBA_STATE_PER_LANE;
+    StateVec b = *(device const StateVec *)(conv + b_at);
+    StateVec c = *(device const StateVec *)(conv + b_at + MAMBA_C_FROM_B);
+    device StateVec *s = (device StateVec *)(state + (ulong)channel * GH_MAMBA_STATE + lane * GH_MAMBA_STATE_PER_LANE);
+    StateVec next = *s * decay + (dt * x) * b;
     *s = next;
     float sum = simd_sum(dot(next, c));
     if (lane == 0) y[channel] = sum + d[head] * x;
@@ -311,6 +339,36 @@ kernel void gh_attention_values(device half *out [[buffer(0)]], device const flo
     sum = float4(simd_sum(sum.x), simd_sum(sum.y), simd_sum(sum.z), simd_sum(sum.w));
     if (lane == 0) *(device half4 *)(out + head * GH_HEAD_DIM + chunk * 4) = half4(sum);
 }
+
+/* Joins two rows of GH_HIDDEN values per token into one of twice the width. */
+kernel void gh_concat(device half *out [[buffer(0)]], device const half *first [[buffer(1)]],
+                      device const half *second [[buffer(2)]], constant Params &p [[buffer(8)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= 2 * GH_HIDDEN || gid.y >= p.n) return;
+    ulong row = (ulong)gid.y * GH_HIDDEN;
+    out[2 * row + gid.x] = gid.x < GH_HIDDEN ? first[row + gid.x] : second[row + gid.x - GH_HIDDEN];
+}
+
+#if GH_SHARED_BLOCKS
+/* Rotary position encoding in place on the queries and keys of p.n tokens
+ * starting at p.position: dimension d of a head pairs with d + half its width. */
+kernel void gh_rope(device half *q [[buffer(0)]], device half *k [[buffer(1)]],
+                    constant Params &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    const uint half_dim = GH_HEAD_DIM / 2;
+    if (gid.x >= (GH_HEADS + GH_KV_HEADS) * half_dim || gid.y >= p.n) return;
+    uint head = gid.x / half_dim, pair = gid.x % half_dim;
+    float angle = float(p.position + gid.y) * pow(GH_ROPE_THETA, -float(pair) / float(half_dim));
+    float c = cos(angle), s = sin(angle);
+    device half *x = head < GH_HEADS ? q + (ulong)gid.y * GH_ATTENTION_WIDTH + head * GH_HEAD_DIM
+                                     : k + (ulong)gid.y * GH_KV_WIDTH + (head - GH_HEADS) * GH_HEAD_DIM;
+    float a = float(x[pair]), b = float(x[pair + half_dim]);
+    x[pair] = half(a * c - b * s);
+    x[pair + half_dim] = half(b * c + a * s);
+}
+#else
+kernel void gh_rope(device half *q [[buffer(0)]], device half *k [[buffer(1)]],
+                    constant Params &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {}
+#endif
 
 /* ---- Mixture of experts ----------------------------------------------------
  * Routing: the ten largest router logits, weighted by a softmax over just those. */
@@ -461,14 +519,16 @@ kernel void gh_rmsnorm_batched(device half *out [[buffer(0)]], device const half
                                device const half *weight [[buffer(2)]], constant Params &p [[buffer(8)]],
                                uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
                                uint width [[threads_per_threadgroup]]) {
-    device const half *x = in + (ulong)row * GH_HIDDEN;
-    device half *y = out + (ulong)row * GH_HIDDEN;
+    /* Rows are GH_HIDDEN wide unless p.cols gives another width. */
+    uint n = p.cols ? p.cols : (uint)GH_HIDDEN;
+    device const half *x = in + (ulong)row * n;
+    device half *y = out + (ulong)row * n;
     float sum = 0.0f;
-    for (uint i = lane; i < GH_HIDDEN; i += width) sum += float(x[i]) * float(x[i]);
+    for (uint i = lane; i < n; i += width) sum += float(x[i]) * float(x[i]);
     threadgroup float partial[8];
     GROUP_SUM(sum, lane, width, partial)
-    float scale = rsqrt(partial[0] / float(GH_HIDDEN) + p.eps);
-    for (uint i = lane; i < GH_HIDDEN; i += width) y[i] = half(float(x[i]) * scale * float(weight[i]));
+    float scale = rsqrt(partial[0] / float(n) + p.eps);
+    for (uint i = lane; i < n; i += width) y[i] = half(float(x[i]) * scale * float(weight[i]));
 }
 
 /* Rows are [n] outputs from [2n] inputs: silu(first half) x second half. */
@@ -476,7 +536,7 @@ kernel void gh_swiglu_split_batched(device half *out [[buffer(0)]], device const
                                     constant Params &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= p.cols || gid.y >= p.rows) return;
     device const half *x = in + (ulong)gid.y * 2 * p.cols;
-    out[(ulong)gid.y * p.cols + gid.x] = half(silu(float(x[gid.x])) * float(x[p.cols + gid.x]));
+    out[(ulong)gid.y * p.cols + gid.x] = half(mlp_activation(float(x[gid.x])) * float(x[p.cols + gid.x]));
 }
 
 /* Convolution for every token of the chunk; inputs before the chunk come from the state. */
@@ -514,7 +574,7 @@ kernel void gh_mamba_dt(device float2 *out [[buffer(0)]], device const half *pro
     uint head = gid.x, t = gid.y;
     if (head >= GH_MAMBA_HEADS || t >= p.n) return;
     float raw = float(projection[(ulong)t * GH_MAMBA_PROJ + GH_MAMBA_DT_OFFSET + head]) + dt_bias[head];
-    float dt = raw > 20.0f ? raw : log(1.0f + exp(raw));
+    float dt = max(raw > 20.0f ? raw : log(1.0f + exp(raw)), GH_MAMBA_DT_MIN);
     out[(ulong)t * GH_MAMBA_HEADS + head] = float2(dt, exp(-exp(a_log[head]) * dt));
 }
 
@@ -527,15 +587,15 @@ kernel void gh_mamba_ssm_batched(device float *y [[buffer(0)]], device float *st
     if (channel >= GH_MAMBA_INNER) return;
     uint head = channel / GH_MAMBA_HEAD_DIM;
     float skip = d[head];
-    uint b_at = mamba_b_offset(head) + lane * 4;
-    device float4 *s = (device float4 *)(state + (ulong)channel * GH_MAMBA_STATE + lane * 4);
-    float4 value = *s;
+    uint b_at = mamba_b_offset(head) + lane * GH_MAMBA_STATE_PER_LANE;
+    device StateVec *s = (device StateVec *)(state + (ulong)channel * GH_MAMBA_STATE + lane * GH_MAMBA_STATE_PER_LANE);
+    StateVec value = *s;
     for (uint t = 0; t < p.n; ++t) {
         device const float *row = conv + (ulong)t * GH_MAMBA_CONV_DIM;
         float2 step = steps[(ulong)t * GH_MAMBA_HEADS + head];
         float x = row[channel];
-        float4 b = *(device const float4 *)(row + b_at);
-        float4 c = *(device const float4 *)(row + b_at + MAMBA_C_FROM_B);
+        StateVec b = *(device const StateVec *)(row + b_at);
+        StateVec c = *(device const StateVec *)(row + b_at + MAMBA_C_FROM_B);
         value = value * step.y + (step.x * x) * b;
         float sum = simd_sum(dot(value, c));
         if (lane == 0) y[(ulong)t * GH_MAMBA_INNER + channel] = sum + skip * x;
@@ -575,28 +635,47 @@ kernel void gh_kv_append_batched(device half *cache [[buffer(0)]], device const 
 }
 
 /* Causal attention for every (head, token) of the chunk: one SIMD group each,
- * every lane owning four of the head's dimensions, with a running softmax. */
+ * the lanes sharing the head's dimensions four at a time (one or two float4
+ * per lane), with a running softmax. */
+constant uint ATTENTION_CHUNKS = GH_HEAD_DIM / 4;
+constant uint ATTENTION_PER_LANE = (ATTENTION_CHUNKS + 31) / 32;
 kernel void gh_attention_batched(device half *out [[buffer(0)]], device const half *q [[buffer(1)]],
                                  device const half *cache [[buffer(2)]], constant Params &p [[buffer(8)]],
                                  uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
     uint head = group.x, t = group.y;
     if (head >= GH_HEADS || t >= p.n) return;
-    uint kv = (head / (GH_HEADS / GH_KV_HEADS)) * GH_HEAD_DIM + lane * 4;
-    ulong at = (ulong)t * GH_HIDDEN + head * GH_HEAD_DIM + lane * 4;
-    float4 query = float4(*(device const half4 *)(q + at));
-    float4 sum = float4(0.0f);
+    uint kv = (head / (GH_HEADS / GH_KV_HEADS)) * GH_HEAD_DIM;
+    ulong at = (ulong)t * GH_ATTENTION_WIDTH + head * GH_HEAD_DIM;
+    float4 query[ATTENTION_PER_LANE], sum[ATTENTION_PER_LANE];
+    for (uint j = 0; j < ATTENTION_PER_LANE; ++j) {
+        uint chunk = lane + 32 * j;
+        query[j] = chunk < ATTENTION_CHUNKS ? float4(*(device const half4 *)(q + at + chunk * 4)) : float4(0.0f);
+        sum[j] = float4(0.0f);
+    }
     float maximum = -INFINITY, denominator = 0.0f;
     ulong visible = p.position + t + 1;
     for (ulong token = 0; token < visible; ++token) {
         device const half *row = cache + cache_index(p.slot, token);
-        float score = simd_sum(dot(query, float4(*(device const half4 *)(row + kv)))) * GH_ATTENTION_SCALE;
+        float partial = 0.0f;
+        for (uint j = 0; j < ATTENTION_PER_LANE; ++j) {
+            uint chunk = lane + 32 * j;
+            if (chunk < ATTENTION_CHUNKS) partial += dot(query[j], float4(*(device const half4 *)(row + kv + chunk * 4)));
+        }
+        float score = simd_sum(partial) * GH_ATTENTION_SCALE;
         float next = max(maximum, score);
         float keep = exp(maximum - next), weight = exp(score - next);
         denominator = denominator * keep + weight;
-        sum = sum * keep + weight * float4(*(device const half4 *)(row + GH_KV_WIDTH + kv));
+        for (uint j = 0; j < ATTENTION_PER_LANE; ++j) {
+            uint chunk = lane + 32 * j;
+            if (chunk < ATTENTION_CHUNKS)
+                sum[j] = sum[j] * keep + weight * float4(*(device const half4 *)(row + GH_KV_WIDTH + kv + chunk * 4));
+        }
         maximum = next;
     }
-    *(device half4 *)(out + at) = half4(sum / denominator);
+    for (uint j = 0; j < ATTENTION_PER_LANE; ++j) {
+        uint chunk = lane + 32 * j;
+        if (chunk < ATTENTION_CHUNKS) *(device half4 *)(out + at + chunk * 4) = half4(sum[j] / denominator);
+    }
 }
 
 kernel void gh_route_batched(device const half *logits [[buffer(0)]], device ushort *indices [[buffer(1)]],

@@ -188,6 +188,22 @@ a token costs the same after 2,344 tokens as after 13 (36.3 tok/s in FP16).
 The Hugging Face reference took 21 minutes for the 16 tokens of the long
 prompt's oracle.
 
+### Zamba2-7B-Instruct (Mamba2 with shared attention blocks)
+
+The Granite 4.0 H engine built for Zamba2. M5 Max, 2,351 prompt tokens,
+greedy, 128-token cap.
+
+| Weights | Size (GB) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| FP16 | 14.7 | ~860-970 | ~21.6 |
+| Q8_0 | 7.8 | ~790 | ~32 |
+| Q4_K_M | 4.5 | ~840 | ~38 |
+
+It is slower than Mamba-Codestral-7B (36.7 tok/s in FP16) at the same size
+because 13 of its 81 layers also run a transformer block whose projections
+are 7,168 wide. Decode is 23.7 tok/s at 20 tokens of context, so the 13
+attention layers cost about 9% by 2,351 tokens.
+
 ### BitNet b1.58 2B (ternary weights)
 
 Fresh greedy backends were run one at a time on an M5 Max with the

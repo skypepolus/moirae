@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Granite 4.0 H Small or Mamba-Codestral-7B BF16 Safetensors as Moirae AOT weights.
+"""Export Granite 4.0 H Small, Mamba-Codestral-7B or Zamba2-7B BF16 Safetensors as Moirae AOT weights.
 
 Matrices and norm gains are written as FP16. With --precision q8_0 the
 embedding and the projection, attention and MLP matrices are written as GGML
@@ -148,10 +148,94 @@ def codestral_tensors():
     return tensors
 
 
+# Zyphra/Zamba2-7B-Instruct: 81 Mamba2 layers; 13 of them ("hybrid") are preceded by one of two
+# shared transformer blocks, whose weights the checkpoint stores at layers 6 and 11.
+ZAMBA2_HYBRID = [6, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65, 71, 77]
+ZAMBA2_CONTRACT = {
+    "architectures": ["Zamba2ForCausalLM"],
+    "hidden_size": 3584,
+    "num_hidden_layers": 81,
+    "hybrid_layer_ids": ZAMBA2_HYBRID,
+    "num_mem_blocks": 2,
+    "attention_hidden_size": 7168,
+    "attention_head_dim": 224,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 32,
+    "use_mem_rope": True,
+    "rope_theta": 10000,
+    "use_shared_attention_adapter": False,
+    "use_shared_mlp_adapter": True,
+    "adapter_rank": 128,
+    "intermediate_size": 14336,
+    "hidden_act": "gelu",
+    "add_bias_linear": False,
+    "mamba_expand": 2,
+    "n_mamba_heads": 112,
+    "mamba_headdim": 64,
+    "mamba_d_state": 64,
+    "mamba_d_conv": 4,
+    "mamba_ngroups": 2,
+    "use_conv_bias": True,
+    "time_step_min": 0.001,
+    "rms_norm_eps": 1e-5,
+    "max_position_embeddings": 4096,
+    "use_long_context": False,
+    "vocab_size": 32000,
+    "eos_token_id": 2,
+}
+
+
+def zamba2_tensors():
+    tensors = {
+        "model.embed_tokens.weight": ("token_embd.weight", [32000, 3584], F16),
+        "model.final_layernorm.weight": ("output_norm.weight", [3584], F16),
+    }
+    mixer = {
+        "input_layernorm.weight": ("attn_norm.weight", [3584], F16),
+        "mamba.in_proj.weight": ("mamba.in.weight", [14704, 3584], F16),
+        "mamba.out_proj.weight": ("mamba.out.weight", [3584, 7168], F16),
+        "mamba.norm.weight": ("mamba.norm.weight", [7168], F16),
+        "mamba.conv1d.weight": ("mamba.conv.weight", [7424, 1, 4], F32),
+        "mamba.conv1d.bias": ("mamba.conv.bias", [7424], F32),
+        "mamba.A_log": ("mamba.a_log", [112], F32),
+        "mamba.D": ("mamba.d", [112], F32),
+        "mamba.dt_bias": ("mamba.dt_bias", [112], F32),
+    }
+    block = {
+        "input_layernorm.weight": ("shared.norm.weight", [7168], F16),
+        "pre_ff_layernorm.weight": ("shared.ffn_norm.weight", [3584], F16),
+        "self_attn.q_proj.weight": ("attn.q.weight", [7168, 7168], F16),
+        "self_attn.k_proj.weight": ("attn.k.weight", [7168, 7168], F16),
+        "self_attn.v_proj.weight": ("attn.v.weight", [7168, 7168], F16),
+        "self_attn.o_proj.weight": ("attn.o.weight", [3584, 7168], F16),
+        "feed_forward.gate_up_proj.weight": ("shared.in.weight", [28672, 3584], F16),
+        "feed_forward.down_proj.weight": ("shared.out.weight", [3584, 14336], F16),
+    }
+    for layer in range(81):
+        hybrid = layer in ZAMBA2_HYBRID
+        prefix = f"model.layers.{layer}." + ("mamba_decoder." if hybrid else "")
+        for suffix, (target, shape, kind) in mixer.items():
+            tensors[prefix + suffix] = (f"blk.{layer}.{target}", shape, kind)
+        if hybrid:
+            tensors[f"model.layers.{layer}.linear.weight"] = (f"blk.{layer}.linear.weight", [3584, 3584], F16)
+    for block_id, holder in enumerate(ZAMBA2_HYBRID[:2]):
+        base = f"model.layers.{holder}.shared_transformer."
+        for suffix, (target, shape, kind) in block.items():
+            tensors[base + suffix] = (f"blk.{holder}.{target}", shape, kind)
+        # Each use of the block has its own adapter, named in the engine after the layer that uses it.
+        for slot in range(block_id, len(ZAMBA2_HYBRID), 2):
+            adapter = f"{base}feed_forward.gate_up_proj_adapter_list.{slot}."
+            layer = ZAMBA2_HYBRID[slot]
+            tensors[adapter + "0.weight"] = (f"blk.{layer}.adapter.a.weight", [128, 3584], F16)
+            tensors[adapter + "1.weight"] = (f"blk.{layer}.adapter.b.weight", [28672, 128], F16)
+    return tensors
+
+
 # Model -> (config contract, tensor table); the tables must agree with include/granite_h_config.h.
 MODELS = {
     "granite-h-small": (CONTRACT, granite_tensors),
     "codestral-mamba": (CODESTRAL_CONTRACT, codestral_tensors),
+    "zamba2-7b": (ZAMBA2_CONTRACT, zamba2_tensors),
 }
 
 

@@ -858,6 +858,59 @@ five prompts, including a 2,344-token one, with both prefill paths and with
 7-token chunks. Q4_K_M matches two and leaves the reference on the other
 three after 10 to 12 tokens, at margins of 0.07, 0.13 and 0.51.
 
+## Zamba2-7B-Instruct (Mamba2 with shared attention blocks; FP16, Q8_0, Q4_K_M; 4K context)
+
+`Zyphra/Zamba2-7B-Instruct` (Apache 2.0) is 81 Mamba2 layers. Before 13 of
+them a transformer block computes a correction that is added to that layer's
+input: attention over the hidden state joined with the token's own embedding
+(so 7,168 wide, 32 heads of 224, rotary positions), then a GELU MLP. The 13
+uses share just two sets of block weights, alternately; each use has its own
+low-rank adapter on the MLP and its own final linear map. The block has no
+residual connections of its own, and the residual stream only ever receives
+the Mamba layers' outputs.
+
+It is the third model on the Granite 4.0 H engine (`-DGH_MODEL_ZAMBA2`). Its
+Mamba2 layers differ from the others only in size (hidden 3584, 112 heads,
+state 64, 2 groups) and in clamping the step size from below.
+
+```bash
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/zamba2-7b-instruct/tokenizer.json \
+  --output ~/.moirae/bin/zamba2-7b-instruct/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.0-h-small/frontend/zamba2_tokens.c
+python3 tools/granite_h_export/convert_safetensors_aot.py --model zamba2-7b \
+  --input-dir ~/.moirae/models/zamba2-7b-instruct \
+  --output ~/.moirae/bin/zamba2-7b-instruct/fp16/granite_h_weights_aot.bin
+make zamba2_all
+
+B=build/zamba2-7b-instruct
+SESSION_ID=$($B/zamba2_session_create)
+$B/zamba2_output_frontend --session-id "$SESSION_ID" &
+$B/fp16/zamba2_backend --session-id "$SESSION_ID" &
+$B/zamba2_input_frontend --session-id "$SESSION_ID" --prompt "Hello"
+```
+
+Q8_0 and Q4_K_M are made as for Codestral. The prompt is the model's ChatML
+template without a system turn; generation stops at `<|im_end|>`; decoding is
+greedy unless built otherwise, as the model publishes no sampling settings.
+The context is 4,096 tokens (the checkpoint's `use_long_context` variant is
+not implemented), and the 13 key/value caches take 1.5 GB of it.
+
+**The reference.** Given a whole sequence, Transformers 4.57.6 evaluates
+Zamba2's Mamba layers in chunks of 256 tokens, and from the second chunk on
+its results differ from the recurrence: on a 315-token prompt the hidden
+state five layers in is 13% off from token 256 onwards, and the first
+generated token changes. Run with one chunk spanning the prompt, or one token
+at a time through its cache, Transformers agrees with itself and with this
+engine to about 0.1%. `capture_hf_oracle.py --engine zamba2` therefore feeds
+the reference one token at a time. Prompts under 256 tokens are unaffected.
+
+Against that reference (`make test_zamba2_oracle`), FP16 matches all five
+prompts, including a 2,351-token one, with both prefill paths and with
+7-token chunks. Q8_0 matches four and leaves the fifth at a 0.03 near-tie
+after 43 tokens. Q4_K_M matches two, leaves two at near-ties after 18 and 19
+tokens, and on the fifth ends its reply after 9 of the reference's 23 tokens.
+
 ## Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit
 
 `engines/bitnet` is a dedicated engine for models whose linear layers have

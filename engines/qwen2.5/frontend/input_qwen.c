@@ -85,6 +85,14 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
             "\x1E""Assistant: ""\x1A"
             "\x03",
             prompt);
+#elif MOIRAE_ZAMBA2_CHAT_TEMPLATE
+    /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
+            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
+            "\x03",
+            prompt);
 #elif MOIRAE_MISTRAL_CHAT_TEMPLATE
     /* Mistral v3 instruct layout: <s>[INST] user text [/INST]. The tokenizer puts
      * the space before the text; none follows it. */

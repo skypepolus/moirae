@@ -44,8 +44,15 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
         T("moe.out.weight", expert_out, MATRIX, (uint64_t)GH_EXPERTS * H * GH_EXPERT_WIDTH),
         T("shared.in.weight", shared_in, MATRIX, 2 * GH_SHARED_WIDTH * H),
         T("shared.out.weight", shared_out, MATRIX, H * GH_SHARED_WIDTH),
-        T("attn.q.weight", q, MATRIX, H * H), T("attn.k.weight", k, MATRIX, GH_KV_WIDTH * H),
-        T("attn.v.weight", v, MATRIX, GH_KV_WIDTH * H), T("attn.o.weight", o, MATRIX, H * H),
+        T("attn.q.weight", q, MATRIX, (uint64_t)GH_ATTENTION_WIDTH * GH_ATTENTION_INPUT),
+        T("attn.k.weight", k, MATRIX, (uint64_t)GH_KV_WIDTH * GH_ATTENTION_INPUT),
+        T("attn.v.weight", v, MATRIX, (uint64_t)GH_KV_WIDTH * GH_ATTENTION_INPUT),
+        T("attn.o.weight", o, MATRIX, H * GH_ATTENTION_WIDTH),
+        T("shared.norm.weight", shared_norm, F16, GH_ATTENTION_INPUT),
+        T("shared.ffn_norm.weight", shared_ffn_norm, F16, H),
+        T("linear.weight", linear, MATRIX, H * H),
+        T("adapter.a.weight", adapter_a, MATRIX, GH_ADAPTER_RANK * H),
+        T("adapter.b.weight", adapter_b, MATRIX, (uint64_t)2 * GH_SHARED_WIDTH * GH_ADAPTER_RANK),
         T("mamba.in.weight", mamba_in, MATRIX, GH_MAMBA_PROJ * H), T("mamba.out.weight", mamba_out, MATRIX, H * I),
         T("mamba.norm.weight", mamba_norm, F16, I),
         T("mamba.conv.weight", conv_weight, F32, GH_MAMBA_CONV_DIM * GH_MAMBA_TAPS),
@@ -78,6 +85,13 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
         if (GH_HAS_FFN && (!w->ffn_norm[l].offset || !w->router[l].offset ||
             !w->expert_in[l].offset || !w->expert_out[l].offset || !w->shared_in[l].offset ||
             !w->shared_out[l].offset)) return -1;
+        if (GH_IS_HYBRID(l)) {
+            unsigned block = GH_BLOCK_LAYER(GH_HYBRID_SLOT(l));
+            if (!w->linear[l].offset || !w->adapter_a[l].offset || !w->adapter_b[l].offset ||
+                !w->q[block].offset || !w->k[block].offset || !w->v[block].offset || !w->o[block].offset ||
+                !w->shared_norm[block].offset || !w->shared_ffn_norm[block].offset ||
+                !w->shared_in[block].offset || !w->shared_out[block].offset) return -1;
+        }
         if (GH_IS_ATTENTION(l)) {
             if (!w->q[l].offset || !w->k[l].offset || !w->v[l].offset || !w->o[l].offset) return -1;
         } else if (!w->mamba_in[l].offset || !w->mamba_out[l].offset || !w->mamba_norm[l].offset ||
