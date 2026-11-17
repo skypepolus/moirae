@@ -24,19 +24,22 @@ static void write_delimiter(int delimiter) {
 
 int main(int argc, char** argv) {
     uint64_t session_id;
-    /* --color: control tokens the model generates as coloured text, for a
-     * terminal; otherwise as GS name SUB, for a program. */
-    int color = 0, have_id = 0, usage = 0;
+    /* Control tokens the model generates are written as coloured text for a
+     * person and as GS name SUB for a program: coloured when standard output
+     * is a terminal, unless --color or --no-color says otherwise. */
+    int color = -1, have_id = 0, usage = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--color") == 0) color = 1;
+        else if (strcmp(argv[i], "--no-color") == 0) color = 0;
         else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc && !have_id &&
                  qwen_session_parse_id(argv[++i], &session_id) == 0) have_id = 1;
         else usage = 1;
     }
     if (usage || !have_id) {
-        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--color]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--color | --no-color]\n", argv[0]);
         return 1;
     }
+    if (color < 0) color = isatty(STDOUT_FILENO);
     const char* home = getenv("HOME");
     if (!home || !home[0]) {
         fprintf(stderr, "[Output Frontend] HOME environment variable not set.\n");

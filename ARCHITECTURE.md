@@ -4,6 +4,12 @@
 
 A multi-process, low-latency LLM inference engine written in C and Metal, designed specifically for rapid sequential execution and frontend-multiplexed orchestration on Apple Silicon (M5 Max, 128 GB UMA, 8 TB NVMe SSD).
 
+This document describes the design through its first engine, Qwen 2.5 32B.
+The same three-process layout, session files and AOT formats serve every
+later model; the [README](README.md#supported-models) lists them, and
+[PROTOCOL.md](PROTOCOL.md) specifies how prompts and replies are framed and
+what the processes send each other.
+
 ## 1. System Overview
 
 
@@ -203,9 +209,10 @@ and restart the backend. Coordinator changes must be made while the backend is
 stopped.
 
 UDS frames notify the backend and output frontend that shared history changed;
-they no longer refer to ring-buffer slots. When the model samples an EOS token,
-the backend sends its token ID in a separate output notification so the frontend
-prints the marker; EOS notifications do not append to history.
+they no longer refer to ring-buffer slots. The backend brackets each reply with
+a begin frame and an end frame that says how it ended (the model's EOS token,
+truncation, or a backend error); the output frontend writes these as STX and
+ETX, EOT or CAN. The EOS token is not appended to history and is not printed.
 Each session has its own `backend.sock` and `output.sock`, owned by its backend
 and output frontend. The input frontend checks both endpoints before appending
 a prompt and notifying the backend.
@@ -229,17 +236,24 @@ on clean exit. Crashes can leave stale temporary files and socket paths.
 #define PAGE_SIZE_BYTES 16384 // 16 KB VM Alignment Boundary
 
 typedef enum {
-    UDS_CMD_SUBMIT_PROMPT = 0x01, //
-    UDS_CMD_ECHO_TOKEN    = 0x02, //
-    UDS_CMD_FREE_SESSION  = 0x04, //
-    UDS_CMD_SHUTDOWN      = 0x08
+    UDS_CMD_SUBMIT_PROMPT  = 0x01, //
+    UDS_CMD_ECHO_TOKEN     = 0x02, //
+    UDS_CMD_FREE_SESSION   = 0x04, //
+    UDS_CMD_SHUTDOWN       = 0x08,
+    UDS_CMD_ECHO_EOS       = 0x10, // reply ended by the model
+    UDS_CMD_ECHO_BEGIN     = 0x20, // reply starts
+    UDS_CMD_ECHO_TRUNCATED = 0x40, // reply cut off
+    UDS_CMD_ECHO_ERROR     = 0x80  // backend failed mid-reply
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket
 typedef struct __attribute__((packed)) {
     uint32_t cmd;           // UDSCmdType
     uint64_t session_id;    // Session identifier
-    uint32_t token_count;   // Newly appended token count
+    union {
+        uint32_t token_count; // Newly appended token count
+        uint32_t token_id;    // EOS token for UDS_CMD_ECHO_EOS
+    };
     uint64_t history_offset;// Absolute token offset in session history
 } UDSControlFrame; //
 

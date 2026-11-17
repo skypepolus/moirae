@@ -181,12 +181,26 @@ def main():
             for byte in b"\x01\x02\x03\x04\x1a\x1d\x1e\x1f":
                 rejected = input_frontend(sid, prompt="a" + chr(byte) + "<|im_end|>")
                 assert rejected.returncode != 0 and b"reserved for framing" in rejected.stderr
+                assert rejected.stdout == b"\x18"
             assert end_offset(directory) == 0
             plain = input_frontend(sid, prompt="a<|im_end|>")
             assert plain.returncode == 0, plain.stderr
-            # Standard output is for the protocol; text for a person goes to standard error.
-            assert plain.stdout == b"" and b"Tokenized" in plain.stderr
+            # Standard output is for the protocol (here ACK); text for a person goes to standard error.
+            assert plain.stdout == b"\x06" and b"Tokenized" in plain.stderr
             plain_tokens = end_offset(directory)
+            # A second prompt finds the history still claimed: NAK, and a failing exit status.
+            busy = input_frontend(sid, prompt="again")
+            assert busy.returncode != 0 and busy.stdout == b"\x15"
+
+            # A framing byte escaped as RS byte SUB is accepted as text, from either source.
+            for data, prompt in ((None, "a\x1e\x03\x1ab"), (b"\x02a\x1e\x03\x1a\x1e\x1e\x1ab\x03", None)):
+                sid, directory, backend = fresh_session()
+                escaped = input_frontend(sid, data, prompt)
+                assert escaped.returncode == 0 and escaped.stdout == b"\x06", (escaped.stdout, escaped.stderr)
+                assert end_offset(directory) == plain_tokens
+            sid, directory, backend = fresh_session()
+            malformed = input_frontend(sid, b"\x02a\x1e\x03b\x03")
+            assert malformed.returncode != 0 and malformed.stdout == b"\x18" and end_offset(directory) == 0
 
             # Standard input, one message: ACK, the same tokens, and a frame for the backend.
             sid, directory, backend = fresh_session()

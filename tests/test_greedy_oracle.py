@@ -62,6 +62,27 @@ ENGINES = {
                      aot="qwen2.5/72b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
 }
 NEAR_TIE = 0.25
+# --all: every engine with the precisions it is built for. The first is the one
+# closest to the reference (FP16 where it fits in memory) and decides the exit
+# status; the others are reported only, since a quantized model is expected to
+# leave an FP16 reference. DeepSeek-R1-Distill-Llama-70B has no full-context
+# Q8_0 run, so its Q4_K_M result is the only one.
+SUITE = {
+    "qwen": ("fp16", "q8_0", "q4_k_m"),
+    "deepseek-r1": ("fp16", "q8_0", "q4_k_m"),
+    "deepseek-v2": ("fp16", "q8_0", "q4_k_m"),
+    "kanana": ("fp16", "q8_0", "q4_k_m"),
+    "granite-8b": ("fp16", "q8_0", "q4_k_m"),
+    "granite-30b": ("fp16", "q8_0", "q4_k_m"),
+    "granite-h": ("fp16", "q8_0", "q4_k_m"),
+    "codestral": ("fp16", "q8_0", "q4_k_m"),
+    "zamba2": ("fp16", "q8_0", "q4_k_m"),
+    "jamba": ("q8_0", "q4_k_m"),
+    "r1-llama-70b": ("q4_k_m",),
+    "qwen-72b": ("q8_0", "q4_k_m"),
+    "bitnet": ("fp16",),
+    "falcon3": ("fp16",),
+}
 
 
 def wait_for(path, seconds):
@@ -146,8 +167,57 @@ def run_case(oracle_path, timeout, engine, precision, weights):
     return True
 
 
+def run_suite(timeout):
+    """One line per engine and precision; fails only if a deciding precision does."""
+    home = Path.home() / ".moirae/bin"
+    failed = False
+    started = time.time()
+    for name, precisions in SUITE.items():
+        engine = ENGINES[name]
+        for index, precision in enumerate(precisions):
+            label = f"{name:13s} {precision:7s}"
+            decides = index == 0
+            if not Path(engine["backend"].format(precision=precision)).exists():
+                state = "backend not built"
+            elif not list((home / engine["aot"] / "oracles").glob("*.npz")):
+                state = "no oracles"
+            elif not list((home / engine["aot"] / precision).glob("*weights_aot.bin")):
+                state = "no weights"
+            else:
+                state = None
+            if state:
+                # Missing pieces are not a regression, but they are not a pass either.
+                print(f"{label} SKIPPED ({state})", flush=True)
+                continue
+            try:
+                run = subprocess.run([sys.executable, __file__, "--engine", name, "--precision", precision,
+                                      "--timeout", str(timeout)], capture_output=True, text=True, timeout=timeout * 6)
+                lines = (run.stdout + run.stderr).splitlines()
+            except subprocess.TimeoutExpired:
+                run, lines = None, ["timed out"]
+            counts = {kind: sum(line.startswith(kind) for line in lines) for kind in ("PASS", "NEAR-TIE", "FAIL")}
+            summary = f"{counts['PASS']} match, {counts['NEAR-TIE']} near-tie, {counts['FAIL']} diverge"
+            if run is None or (run.returncode and not counts["FAIL"]):
+                # The run itself broke: always a failure, whatever the precision.
+                print(f"{label} ERROR: {lines[-1] if lines else 'no output'}", flush=True)
+                failed = True
+            elif counts["FAIL"] and decides:
+                print(f"{label} FAILED  {summary}", flush=True)
+                for line in lines:
+                    if line.startswith("FAIL"):
+                        print("    " + line)
+                failed = True
+            else:
+                print(f"{label} {'ok    ' if decides else 'info  '}  {summary}", flush=True)
+    print(f"{'Some deciding runs failed' if failed else 'All deciding runs passed'} "
+          f"({time.time() - started:.0f} s). Lines marked info are quantized runs, reported only.")
+    return not failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--all", action="store_true",
+                        help="run every engine and precision and print one line for each")
     parser.add_argument("--engine", choices=sorted(ENGINES), default="deepseek-v2")
     parser.add_argument("--precision", choices=("fp16", "q8_0", "q4_k_m"), default="fp16",
                         help="backend precision (the ternary engines have only fp16); oracles are FP16, so "
@@ -158,6 +228,8 @@ def main():
                         help="default: ~/.moirae/bin/<model>/oracles")
     parser.add_argument("--timeout", type=float, default=900)
     args = parser.parse_args()
+    if args.all:
+        sys.exit(0 if run_suite(args.timeout) else 1)
     engine = ENGINES[args.engine]
     oracle_dir = args.oracle_dir or Path.home() / ".moirae/bin" / engine["aot"] / "oracles"
     oracles = sorted(oracle_dir.glob("*.npz"))

@@ -9,7 +9,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 1. **Shared IPC & Memory Primitives**: UDS carries control notifications; session-specific, memory-mapped token histories carry prompt and generated tokens.
 
 
-2. **Dedicated Backend Engines**: Each model family (starting with Qwen, followed by DeepSeek) gets its own bespoke C backend and Metal MSL kernels.
+2. **Dedicated Backend Engines**: Each model family gets its own bespoke C backend and Metal MSL kernels. There are seven engines; closely related models are builds of one engine with different compile-time dimensions.
 
 
 3. **Acceptable Duplication**: We aggressively duplicate C code and Metal shaders between model engines if abstracting them would cost a single microsecond of dispatch overhead or cause suboptimal memory alignment.
@@ -22,13 +22,14 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 
 * **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules (NFC normalization, pre-tokenizer splits and ranked merges, compiled into the AOT vocabulary) and appends tokens to the session history.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules (NFC normalization, pre-tokenizer splits and ranked merges, or SentencePiece-style whole-text merging, compiled into the AOT vocabulary) and appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
 * **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
 
 
 * **Multi-Process Isolation**: Input tokenizer, backend engine, and output detokenizer communicate with session metadata and UDS POD notifications.
+* **Framed Transport**: Prompts and replies are framed with ASCII control characters (STX/ETX, ACK/NAK/CAN), so a program can drive a session through pipes; see [PROTOCOL.md](PROTOCOL.md).
 
 
 
@@ -37,55 +38,91 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: Qwen 2.5 32B and DeepSeek-R1-Distill-Qwen-32B, each with FP16, Q8_0, and Q4_K_M AOT weight builds; DeepSeek-V2-Lite-Chat and Kakao Kanana-2 30B (MLA + MoE) in FP16; IBM Granite 4.2 8B and 30B, and Granite 4.0 H Small (Mamba2 hybrid), in FP16; Microsoft BitNet b1.58 2B and TII Falcon3 10B 1.58bit with ternary weights
-
-
-* **Future Targets**: Additional DeepSeek series and Llama 3 series (each with dedicated engines)
+* **Current Targets**: the 14 models listed under [Supported models](#supported-models)
 
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
 
 
 
+## Supported models
+
+| Model | Architecture | Engine (`engines/`) | Build target | Precisions | Context |
+| --- | --- | --- | --- | --- | ---: |
+| Qwen 2.5 32B | dense, grouped-query attention | `qwen2.5` | `qwen_all` | FP16, Q8_0, Q4_K_M | 32K |
+| DeepSeek-R1-Distill-Qwen-32B | dense GQA | `deepseek-r1-distill-qwen-32b` | `deepseek_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Granite 4.2 8B | dense GQA | `granite-4.2` | `granite_8b_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
+| DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
+| Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
+| DeepSeek-V2-Lite-Chat | latent attention (MLA), experts | `deepseek-v2-lite-chat` | `deepseek_v2_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Kanana-2 30B | MLA, experts | `kanana-2-30b-a3b` | `kanana_all` | FP16, Q8_0, Q4_K_M | 32K |
+| Granite 4.0 H Small | Mamba 2 + attention, experts | `granite-4.0-h-small` | `granite_h_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Mamba-Codestral-7B | Mamba 2 only | `granite-4.0-h-small` | `codestral_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Zamba2-7B-Instruct | Mamba 2 + shared attention blocks | `granite-4.0-h-small` | `zamba2_all` | FP16, Q8_0, Q4_K_M | 4K |
+| Jamba v0.1 | Mamba 1 + attention, experts | `granite-4.0-h-small` | `jamba_all` | Q8_0, Q4_K_M | 256K |
+| BitNet b1.58 2B | dense GQA, ternary weights | `bitnet` | `bitnet_all` | ternary | 4K |
+| Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
+
+Where FP16 is missing, the FP16 weights do not fit this machine's memory.
+Each model has its own section below with conversion and run commands, and
+[PERFORMANCE.md](PERFORMANCE.md) has the measurements. `make models_all`
+builds every model's binaries.
+
+Every model is checked against a reference implementation by comparing
+greedy token IDs. `make test_all_oracles` runs all of them, with every
+precision, and prints one line for each; it needs each model's weights and
+captured references and reports what is missing as skipped. The result is
+decided by each model's most precise build; quantized builds are reported
+for information, since a quantized model is expected to leave an FP16
+reference. The target rebuilds the backends for greedy decoding, so run
+`make models_all` afterwards to get the sampling builds back.
+
 ## Directory Structure
 
 The repository is structured to isolate model-specific execution logic while sharing core system primitives.
 
-(Note: `paged_kv_core.h` and `test_cow_branching.c` have been removed as they are deprecated in this linear architecture).
-
 ```text
- ARCHITECTURE.md          # Architectural specification & POSIX SHM layout
+ ARCHITECTURE.md          # Architectural specification & session layout
+ PROTOCOL.md              # Prompt and reply framing; frames between the processes
+ PERFORMANCE.md           # Measurements and lessons
  PHASE.md                 # Development roadmap & milestone checklists
- README.md                # Project landing page & quick start guide
- Makefile                 # Clang + Metal compilation build scripts (per engine)
- include/                 # Shared System Headers (Strictly performance-neutral)
-     shm_ipc_protocol.h   # UDS control frames & SHM ring slot structures
-     metal_bridge.h       # C interface to Metal compute pipelines
- shared/                  # Core IPC & VM Utilities (Shared across all engines)
-     shm_utils.c          # shm_open, mmap, and VM alignment helpers
-     uds_client.c         # Frontend UDS communication routines
-     uds_server.c         # Backend UDS listening loop
-     moirae_bpe.c         # Byte-level BPE tokenizer driven by the AOT vocabulary
- engines/                 # Dedicated Per-Model Implementations
-     qwen2.5/             # Qwen-specific Tokenization, C Backend, and MSL
+ README.md                # Project landing page & per-model instructions
+ Makefile                 # Clang + Metal build rules (per engine and model)
+ include/                 # Shared headers and each engine's configuration
+     shm_ipc_protocol.h   # UDS control frames and AOT file headers
+     qwen_session.h       # Session metadata, history and ownership
+     moirae_sampler.h     # Compile-time sampling settings
+     *_config.h           # Per-engine dimensions, shared by C and Metal
+ shared/                  # Code shared across all engines
+     shm_utils.c          # mmap and VM alignment helpers
+     uds_client.c, uds_server.c  # Datagram control frames
+     qwen_session.c       # Session files
+     moirae_bpe.c         # Tokenizer driven by the AOT vocabulary
+     moirae_sampler.c     # Temperature, top-k, top-p, repetition penalty
+     kernels/             # Metal code shared by engines (K-quant decoding)
+ engines/                 # Dedicated per-model implementations
+     qwen2.5/             # Qwen 2.5 32B, and the frontends every model uses
          frontend/
-             input_qwen.c     # Chat-template formatting and BPE tokenization with State Multiplexing
-             output_qwen.c    # Direct String Pool Offset Lookup De-tokenizer
-         backend/
-             qwen_engine.c    # Qwen-specific MRU session logic and metal dispatch
-             metal_bridge_qwen.m # Objective-C Runtime bindings for Qwen buffers
-         kernels/
-             common/
-                 qwen_attention.metal   # Shared attention and transformer kernels
-                 qwen_gemm_common.metal # Shared GEMM utilities
-                 qwen_gemm_types.metal  # Shared GEMM data types
-             fp16/qwen_gemm.metal       # FP16 GEMM kernels
-             q8_0/qwen_gemm.metal       # Q8_0 GEMM kernels
-             q4_k_m/qwen_gemm.metal     # Q4_K_M GEMM kernels
- tools/                   # Offline AOT binary conversion tools
- tests/                   # Verification harness
-     test_ipc_echo.c      # Phase 1 Echo data-path harness
-     benchmark_bandwidth.c# Memory bandwidth utilization benchmark
+             input_qwen.c     # Chat templates, tokenization, prompt transport
+             output_qwen.c    # Detokenizer and reply framing
+         backend/             # Engine and Objective-C Metal bridge
+         kernels/             # common/, fp16/, q8_0/, q4_k_m/
+     deepseek-r1-distill-qwen-32b/   # DeepSeek-R1-Distill-Qwen-32B
+     granite-4.2/             # Dense GQA: Granite 4.2, R1-Distill-Llama-70B, Qwen 2.5 72B
+     deepseek-v2-lite-chat/   # MLA + experts
+     kanana-2-30b-a3b/        # MLA + experts
+     granite-4.0-h-small/     # Mamba: Granite 4.0 H, Codestral, Zamba2, Jamba
+     bitnet/                  # Ternary weights: BitNet b1.58, Falcon3 1.58bit
+ tools/                   # Converters to AOT files, quantizer, session tools
+     moirae_quantize.c    # FP16 AOT -> Q4_K_M
+     qwen_export/         # Vocabulary converter, reference capture, 32B converters
+     *_export/            # Per-engine weight converters
+ tests/                   # Verification
+     test_greedy_oracle.py    # Every engine against reference token IDs
+     test_bpe_tokenizer.py    # Tokenizer against the reference library
+     test_qwen_output.py      # Frontends and the transport protocol
+     test_sampler.c           # Sampling
 
 ```
 
@@ -309,17 +346,18 @@ characters, so a program can drive a session through pipes;
 [PROTOCOL.md](PROTOCOL.md) is the specification. In short:
 
 - **Prompts.** `--prompt "<text>"`, or without it `STX text ETX` on standard
-  input: one message, or several after a leading SOH until EOT. Each
-  standard-input message is answered with ACK (submitted), NAK (the session
-  history is in use, try again) or CAN (rejected) on standard output.
+  input: one message, or several after a leading SOH until EOT. Each prompt
+  is answered with ACK (submitted), NAK (the session history is in use, try
+  again) or CAN (rejected) on standard output.
 - **Replies.** The output frontend writes STX, the text, then ETX (the model
   ended the reply), EOT (it was cut off) or CAN (the backend failed). The
   end-of-sequence token is not printed. Other control tokens the model
   generates, such as `<think>`, are written as GS name SUB, or as coloured
-  text when the output frontend is started with `--color`. A reserved byte
-  in generated text is escaped as RS byte SUB.
+  text when standard output is a terminal (`--color` and `--no-color`
+  override that).
 - **Framing bytes** (`\x01`-`\x04`, `\x1A`, `\x1D`-`\x1F`) in user text are
-  rejected, never stripped: they could otherwise insert control tokens.
+  rejected, never stripped: they could otherwise insert control tokens. One
+  that is meant as text is escaped as RS byte SUB, in prompts and replies.
 
 ```bash
 printf '\x01\x02Hello\x03\x04' | ./build/qwen2.5/qwen_input_frontend --session-id "$SESSION_ID"
@@ -468,7 +506,7 @@ has not been measured.
 
 Kanana's model card advises against greedy decoding because it can loop.
 
-## DeepSeek-V2-Lite-Chat (FP16, 131K)
+## DeepSeek-V2-Lite-Chat (FP16, Q8_0, Q4_K_M; 131K)
 
 The DeepSeek-V2-Lite target is separate from the Qwen and DeepSeek-R1 engines:
 it validates the `DeepseekV2ForCausalLM` contract, has the V2 conversation
@@ -522,7 +560,7 @@ without selected-probability normalization. The
 converter rejects non-BF16 shards and every architecture/config/tensor-contract
 mismatch before writing an AOT artifact.
 
-## Kanana-2 30B (FP16, 32K)
+## Kanana-2 30B (FP16, Q8_0, Q4_K_M; 32K)
 
 `engines/kanana-2-30b-a3b` is a dedicated engine for
 `kakaocorp/kanana-2-30b-a3b-instruct-2601`, a DeepSeek-V3-style model: MLA
@@ -573,7 +611,7 @@ attention path fails on this model with Transformers 4.57.6. The model card
 advises against greedy decoding; see [Sampling](#sampling) for its recommended
 settings.
 
-## Granite 4.2 8B and 30B (FP16, 131K)
+## Granite 4.2 8B and 30B (FP16, Q8_0, Q4_K_M; 131K)
 
 `engines/granite-4.2` is a dedicated engine for `ibm-granite/granite-4.2-8b`
 and `ibm-granite/granite-4.2-30b` (Apache 2.0), dense transformers close to
@@ -636,7 +674,8 @@ make test_granite_8b_oracle    # or test_granite_30b_oracle
 ```
 
 IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
-engine's [sampling](#sampling) defaults. Only FP16 is built.
+engine's [sampling](#sampling) defaults. The steps above make FP16;
+see [Q8_0 weights](#q8_0-weights) and [Q4_K_M weights](#q4_k_m-weights) for the others.
 
 ## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
 
@@ -740,7 +779,7 @@ full (9 tokens through EOS, 24 and 24); Q4_K_M matches two in full and 23 of
 24 tokens on the third, where the reference's margin is 0.25. As for the
 70B, there is no long-prompt reference and no FP16 run of the engine.
 
-## Granite 4.0 H Small (Mamba2 hybrid, FP16, 131K)
+## Granite 4.0 H Small (Mamba2 hybrid; FP16, Q8_0, Q4_K_M; 131K)
 
 `engines/granite-4.0-h-small` is a dedicated engine for
 `ibm-granite/granite-4.0-h-small` (Apache 2.0, about 32B parameters). Of its 40

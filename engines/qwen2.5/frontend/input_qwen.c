@@ -24,12 +24,15 @@ int send_control_frame(int sock, const UDSControlFrame* frame);
  * with GS (a control token by name), RS (plain text) or US (a token ID in
  * decimal) and end with SUB. The frontend builds that message from the user's
  * text and the model's chat template, so user text must not contain any of
- * these bytes: it could otherwise insert control tokens or end the message.
+ * these bytes as such: it could otherwise insert control tokens or end the
+ * message. A byte the user does want in the text is written RS byte SUB, the
+ * escape the output frontend uses, and reaches the tokenizer as that byte.
  *
  * On standard input the user's text arrives as STX text ETX. A leading SOH
  * announces several such messages, ended by EOT. Each message is answered on
  * standard output with ACK (appended and submitted), NAK (the session history
- * is in use by the backend; try again) or CAN (rejected).
+ * is in use by the backend; try again) or CAN (rejected). A --prompt is
+ * answered the same way.
  *
  * Standard output carries only those reply bytes; every message for a person,
  * progress and errors alike, goes to standard error.
@@ -66,8 +69,11 @@ uint32_t decimal_tokenize(const char* text, int text_len) {
 /* Applies the chat template to the user's text, tokenizes it, appends it to
  * the session history and notifies the backend. */
 static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t vocab_size,
-                                  const char* prompt) {
-    // Format prompts with control tokens kept out of user-provided text.
+                                  const char* user_text, size_t user_length) {
+    // Format prompts with control tokens kept out of user-provided text. The
+    // templates are filled with a lone STX where the user's text belongs, and
+    // the text, which may hold any byte, is spliced in afterwards.
+    const char* prompt = "\x02";
     char formatted_prompt[16384];
 #if MOIRAE_FALCON3_CHAT_TEMPLATE
     /* Falcon3's role markers are ordinary text, not control tokens, and it has no BOS. */
@@ -172,6 +178,16 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
         return SUBMIT_REJECTED;
     }
+    char* slot = memchr(formatted_prompt + 1, STX, (size_t)formatted_prompt_len - 1);
+    if (!slot || (size_t)formatted_prompt_len - 1 + user_length >= sizeof(formatted_prompt)) {
+        fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
+        return SUBMIT_REJECTED;
+    }
+    /* The user's text occupies [user_begin, user_end) and is never parsed for framing. */
+    int user_begin = (int)(slot - formatted_prompt), user_end = user_begin + (int)user_length;
+    memmove(slot + user_length, slot + 1, (size_t)(formatted_prompt_len - user_begin - 1));
+    memcpy(slot, user_text, user_length);
+    formatted_prompt_len += (int)user_length - 1;
 
     // 3. Tokenize Formatted Prompt
     static uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
@@ -181,6 +197,10 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
 	for(i = 0; i < formatted_prompt_len && STX != formatted_prompt[i]; i++); 
 	for(int text_len = 0; ETX != state && i < formatted_prompt_len; i++) {
 		char* text;
+		if (i >= user_begin && i < user_end) {
+			text_len++;
+			continue;
+		}
 		switch(formatted_prompt[i]) {
 		case STX:
 			state = STX;
@@ -397,11 +417,17 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
     return SUBMIT_ACCEPTED;
 }
 
+static void reply(SubmitResult result) {
+    putchar(result == SUBMIT_ACCEPTED ? ACK : result == SUBMIT_BUSY ? NAK : CAN);
+    fflush(stdout);
+}
+
+static char text[16384];  /* the user's text, with escapes resolved */
+
 /* Reads STX text ETX messages from standard input and answers each with ACK,
  * NAK or CAN. Without a leading SOH only the first message is read. Bytes
  * outside a message are ignored. */
 static int read_standard_input(uint64_t session_id, void* vocab_map, size_t vocab_size) {
-    static char text[16384];
     int c = getchar();
     int many = c == SOH;
     if (many) c = getchar();
@@ -410,24 +436,34 @@ static int read_standard_input(uint64_t session_id, void* vocab_map, size_t voca
         size_t length = 0;
         const char* problem = NULL;
         while ((c = getchar()) != EOF && c != ETX) {
-            if (is_framing_byte(c) || c == 0) problem = "contains a control byte reserved for framing";
+            if (c == RS) {
+                /* RS byte SUB: the byte is text, whatever its value. */
+                int byte = getchar(), end = byte == EOF ? EOF : getchar();
+                if (end != SUB) {
+                    problem = "has a malformed RS byte SUB escape";
+                    if (end == EOF || end == ETX) { c = end; break; }
+                    continue;
+                }
+                c = byte;
+            } else if (is_framing_byte(c)) {
+                problem = "contains a control byte reserved for framing";
+                continue;
+            }
+            if (c == 0) problem = "contains a NUL byte";
             else if (length + 1 >= sizeof(text)) problem = "is too long";
             else text[length++] = (char)c;
         }
         if (c == EOF) problem = "ended before ETX";
-        text[length] = 0;
         SubmitResult result = SUBMIT_REJECTED;
         if (problem) fprintf(stderr, "[Input Frontend] Message rejected: it %s.\n", problem);
-        else result = submit_prompt(session_id, vocab_map, vocab_size, text);
-        putchar(result == SUBMIT_ACCEPTED ? ACK : result == SUBMIT_BUSY ? NAK : CAN);
-        fflush(stdout);
+        else result = submit_prompt(session_id, vocab_map, vocab_size, text, length);
+        reply(result);
         if (c == EOF) return 1;
         if (!many) return result == SUBMIT_ACCEPTED ? 0 : 1;
     }
     if (many) return 0;
     fprintf(stderr, "[Input Frontend] No STX ... ETX message on standard input.\n");
-    putchar(CAN);
-    fflush(stdout);
+    reply(SUBMIT_REJECTED);
     return 1;
 }
 
@@ -452,17 +488,31 @@ int main(int argc, char** argv) {
     if (usage || (!prompt && isatty(STDIN_FILENO))) {
         fprintf(stderr, "Usage: %s [--session-id <16-hex-digits>] [--prompt \"<text>\"]\n"
                "Without --prompt, reads STX text ETX messages from standard input (SOH first for\n"
-               "several, ended by EOT) and answers each with ACK, NAK or CAN on standard output.\n",
+               "several, ended by EOT). Each prompt is answered with ACK, NAK or CAN on standard\n"
+               "output. A framing byte meant as text is written RS byte SUB.\n",
                argv[0]);
         return 1;
     }
+    size_t length = 0;
     if (prompt) {
-        for (const char* c = prompt; *c; c++) {
-            if (is_framing_byte((unsigned char)*c)) {
+        /* Framing bytes are rejected unless escaped as RS byte SUB. */
+        for (const unsigned char* c = (const unsigned char*)prompt; *c; c++) {
+            unsigned char byte = *c;
+            if (byte == RS && c[1] && c[2] == SUB) {
+                byte = c[1];
+                c += 2;
+            } else if (is_framing_byte(byte)) {
                 fprintf(stderr, "[Input Frontend] Prompt rejected: it contains the control byte 0x%02X, "
-                                "which is reserved for framing.\n", (unsigned char)*c);
+                                "which is reserved for framing; write it as RS byte SUB.\n", byte);
+                reply(SUBMIT_REJECTED);
                 return 1;
             }
+            if (length + 1 >= sizeof(text)) {
+                fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
+                reply(SUBMIT_REJECTED);
+                return 1;
+            }
+            text[length++] = (char)byte;
         }
     }
 
@@ -490,6 +540,7 @@ int main(int argc, char** argv) {
     }
 
     if (!prompt) return read_standard_input(session_id, vocab_map, vocab_size);
-    SubmitResult result = submit_prompt(session_id, vocab_map, vocab_size, prompt);
+    SubmitResult result = submit_prompt(session_id, vocab_map, vocab_size, text, length);
+    reply(result);
     return result == SUBMIT_ACCEPTED || result == SUBMIT_EMPTY ? 0 : 1;
 }

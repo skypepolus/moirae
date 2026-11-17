@@ -900,7 +900,18 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
-test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_codestral_oracle test_zamba2_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+# Every model's binaries, and every oracle test in one run: one line per model
+# and precision. Needs each model's weights and oracles; whatever is missing is
+# reported as skipped.
+models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
+	granite_all r1_llama_70b_all qwen_72b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all
+
+test_all_oracles: models_all
+	python3 tests/test_greedy_oracle.py --all
+
+.PHONY: models_all test_all_oracles
+
+test_all_oracles test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_codestral_oracle test_zamba2_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE

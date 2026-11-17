@@ -30,14 +30,18 @@ shared history, and small datagrams say which part of it to read.
 | `0x06` | ACK | | prompt accepted | |
 | `0x15` | NAK | | history busy, retry | |
 | `0x18` | CAN | | message rejected | the backend failed |
-| `0x1A` | SUB | reserved (ends a segment) | | a control token ends |
+| `0x1A` | SUB | ends an escape | | a control token or escape ends |
 | `0x1D` | GS | reserved (control token) | | a control token starts |
-| `0x1E` | RS | reserved (plain text) | | an escaped byte follows |
+| `0x1E` | RS | an escaped byte follows | | an escaped byte follows |
 | `0x1F` | US | reserved (token ID) | | |
 
 The eight bytes in the first column that have a meaning on the way in (SOH,
 STX, ETX, EOT, SUB, GS, RS, US) are the **framing bytes**. User text must not
-contain them.
+contain them as such.
+
+**Escape.** In both directions a framing byte that is meant as text is
+written `RS byte SUB`: after RS, the next byte is text whatever its value,
+and SUB must follow. Replies also escape CAN this way.
 
 ## Sending prompts
 
@@ -50,10 +54,10 @@ template itself; the client sends only the user's text.
 <model>_input_frontend --session-id <id> --prompt "<text>"
 ```
 
-One prompt, then exit. Exit status 0 means the prompt was appended to the
-history and submitted. Text containing a framing byte is rejected with an
-error and a non-zero status; nothing is appended. Nothing is written to
-standard output.
+One prompt, then exit. The frontend writes one reply byte to standard
+output, ACK, NAK or CAN as described below, and exits with status 0 only
+after ACK. Text containing an unescaped framing byte gets CAN and an error
+message; nothing is appended.
 
 ### Standard input
 
@@ -70,8 +74,8 @@ stream   = SOH { STX text ETX } EOT
   with status 0. End of input ends the stream the same way.
 - Bytes outside a message are ignored, so messages may be separated by
   newlines.
-- `text` is UTF-8 with no framing byte and no NUL. Together with the model's
-  chat template it must stay under 16 KB.
+- `text` is UTF-8 with no unescaped framing byte and no NUL. Together with
+  the model's chat template it must stay under 16 KB.
 
 Every message is answered with exactly one byte on standard output, in order:
 
@@ -81,8 +85,8 @@ Every message is answered with exactly one byte on standard output, in order:
 | NAK | The history is in use: the backend is generating, or an earlier prompt is still waiting for it. Nothing was appended. | Send the message again later. |
 | CAN | The message was rejected, or could not be delivered. Nothing usable was appended. | Do not retry unchanged; see standard error. |
 
-CAN covers a framing byte or NUL in the text, a text that is too long, a
-message cut short by end of input, a prompt that does not fit the context or
+CAN covers an unescaped framing byte, a malformed escape or a NUL in the
+text, a text that is too long, a message cut short by end of input, a prompt that does not fit the context or
 the history, a session that is not ready (for example after an error), and a
 backend or output frontend that is not running. If standard input holds no
 message at all, the frontend writes CAN and exits non-zero.
@@ -108,7 +112,9 @@ segment  = GS name SUB        a control token, by name, e.g. <|im_start|>
 
 A framing byte inside user text would be read as part of this structure: it
 could insert a real control token, or end the message before the assistant
-header. Such text is therefore rejected, never stripped. Text that merely
+header. An unescaped one is therefore rejected, never stripped. An escaped
+one is placed in the text after the structure has been built and is never
+parsed, so it reaches the tokenizer as an ordinary byte. Text that merely
 looks like a control token, such as the characters `<|im_end|>`, is safe: it
 is tokenized as ordinary text.
 
@@ -135,9 +141,10 @@ reply = STX { text | GS name SUB | RS byte SUB } ( ETX | EOT | CAN )
 - Other control tokens the model generates, such as `<think>`, are written as
   `GS name SUB`, the same segment the input side uses, so a program can tell
   them from text that merely looks like one.
-- Started with `--color`, the output frontend writes those tokens as text in
-  ANSI colour escapes (`ESC [ 3x m … ESC [ 0 m`) instead, for reading in a
-  terminal. The reply delimiters are the same in both modes.
+- For a person, the output frontend writes those tokens as text in ANSI
+  colour escapes (`ESC [ 3x m … ESC [ 0 m`) instead. It does so when standard
+  output is a terminal; `--color` and `--no-color` override that. The reply
+  delimiters and escapes are the same in both modes.
 - A model can generate a reserved byte as ordinary text. Each such byte is
   written as `RS byte SUB`: after RS, take the next byte as text whatever its
   value, then expect SUB. The escaped bytes are the eight framing bytes and
@@ -216,8 +223,6 @@ reply.
 
 ## Not specified yet
 
-- The escape `RS byte SUB` exists only in replies; prompts cannot carry a
-  framing byte at all.
 - The reason for a CAN is only on standard error.
 - There is no way to cancel a reply that is being generated.
 - A client cannot supply its own system prompt or earlier turns; the template
