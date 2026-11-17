@@ -911,7 +911,62 @@ prompts, including a 2,351-token one, with both prefill paths and with
 after 43 tokens. Q4_K_M matches two, leaves two at near-ties after 18 and 19
 tokens, and on the fifth ends its reply after 9 of the reference's 23 tokens.
 
-## Ternary-weight models: BitNet b1.58 2B and Falcon3 10B 1.58bit
+## Jamba v0.1 (Mamba + attention with MoE; Q8_0, Q4_K_M; 256K context)
+
+`ai21labs/Jamba-v0.1` (Apache 2.0, 51.6B parameters) is a base model: it
+continues text and has no chat template. Its 32 layers are 28 Mamba layers
+and 4 attention layers (grouped-query, no positional encoding), each followed
+by a feed-forward block: sixteen experts with two chosen per token in odd
+layers, and a single MLP in even layers. It is the fourth model on the
+Granite 4.0 H engine (`-DGH_MODEL_JAMBA`), and the first with **Mamba 1**:
+every channel has 16 states with their own decay, and the step size, B and C
+come from a second projection of the convolution's output, each through an
+RMSNorm that Jamba adds. There are no heads and no gated norm.
+
+Two details differ from Granite's mixture of experts: a layer has experts or
+an MLP, not both, and the two chosen experts are weighted by their share of a
+softmax over all sixteen, so the weights sum to less than one. The converter
+stacks each layer's 48 expert matrices into the two tensors the kernels use.
+
+Its FP16 weights are 103 GB, which this machine cannot run, so FP16 is an
+intermediate for the quantized files:
+
+```bash
+python3 tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/jamba-v0.1/tokenizer.json \
+  --output ~/.moirae/bin/jamba-v0.1/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.0-h-small/frontend/jamba_tokens.c
+python3 tools/granite_h_export/convert_safetensors_aot.py --model jamba-v0.1 \
+  --input-dir ~/.moirae/models/jamba-v0.1 \
+  --output ~/.moirae/bin/jamba-v0.1/fp16/granite_h_weights_aot.bin
+make moirae_quantize jamba_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/jamba-v0.1/fp16/granite_h_weights_aot.bin \
+  --output ~/.moirae/bin/jamba-v0.1/q4_k_m/granite_h_weights_aot.bin
+
+B=build/jamba-v0.1
+SESSION_ID=$($B/jamba_session_create)
+$B/jamba_output_frontend --session-id "$SESSION_ID" &
+$B/q4_k_m/jamba_backend --session-id "$SESSION_ID" &
+$B/jamba_input_frontend --session-id "$SESSION_ID" --prompt "The capital of France is"
+```
+
+The Q4_K_M file is 31.3 GB and the Q8_0 file (`--precision q8_0` in the
+converter) 54.8 GB. The prompt is the text after `<|startoftext|>`,
+generation stops at `<|endoftext|>`, and decoding is greedy unless built
+otherwise. The FP16 backend exits at start: the GPU will not bind a 103 GB
+weight buffer on a 128 GB machine.
+
+The reference is Transformers in FP16 with ten of the 32 layers read from
+disk on every pass (`capture_hf_oracle.py --engine jamba --resident-layers
+22`, about ten seconds per token), so the oracles are short: five prompts of
+2 to 279 tokens with 8 to 24 new tokens each. Against them
+(`python3 tests/test_greedy_oracle.py --engine jamba --precision q8_0`),
+Q8_0 matches all five, with both prefill paths and with 7-token chunks.
+Q4_K_M matches two, leaves two at near-ties after 2 and 12 tokens, and
+leaves the fifth after 12 tokens where the reference's margin is 0.58.
+There is no FP16 run of the engine and no long-prompt reference.
+
 
 `engines/bitnet` is a dedicated engine for models whose linear layers have
 weights of -1, 0 or +1 times one scale per matrix, and whose linear-layer

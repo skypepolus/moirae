@@ -35,7 +35,12 @@ FP32 = {"bitnet", "falcon3", "codestral", "zamba2"}
 # Engines whose slow tokenizer needs protobuf to load through Transformers: the
 # rendered prompt is tokenized with the tokenizers library instead. Its layout
 # is the model's chat template with add_generation_prompt, checked by hand.
-TOKENIZERS_LIBRARY = {"zamba2"}
+TOKENIZERS_LIBRARY = {"zamba2", "jamba"}
+# Extra from_pretrained arguments. Jamba's configuration asks for the mamba_ssm
+# CUDA kernels; without them Transformers needs to be told to use its own code.
+MODEL_ARGUMENTS = {"jamba": {"use_mamba_kernels": False}}
+# Name of the final norm module, for --resident-layers.
+FINAL_NORM = {"jamba": ["model.final_layernorm"]}
 # Engines whose reference is run one token at a time through its cache.
 # Transformers 4.57.6 evaluates Zamba2's Mamba layers in chunks of 256 tokens
 # when given a whole sequence, and its results from the second chunk on differ
@@ -101,6 +106,12 @@ ENGINES = {
     "codestral": (
         [],
         "<s>[INST] {prompt}[/INST]",
+        (2,),
+    ),
+    # A base model without a chat template: the text is continued after BOS.
+    "jamba": (
+        [],
+        "<|startoftext|>{prompt}",
         (2,),
     ),
     "zamba2": (
@@ -169,14 +180,16 @@ def main():
     dtype = torch.float32 if args.engine in FP32 else torch.float16
 
     extra = {"attn_implementation": "eager"} if args.engine in EAGER_ATTENTION else {}
+    extra.update(MODEL_ARGUMENTS.get(args.engine, {}))
     if args.resident_layers is None:
         model = AutoModelForCausalLM.from_pretrained(
             args.model_dir, local_files_only=True, dtype=dtype,
             low_cpu_mem_usage=True, **extra).to(args.device).eval()
     else:
         layers = json.loads((args.model_dir / "config.json").read_text())["num_hidden_layers"]
-        device_map = {"model.embed_tokens": args.device, "model.norm": args.device,
-                      "model.rotary_emb": args.device, "lm_head": args.device}
+        device_map = {"model.embed_tokens": args.device, "lm_head": args.device}
+        for name in FINAL_NORM.get(args.engine, ["model.norm", "model.rotary_emb"]):
+            device_map[name] = args.device
         for layer in range(layers):
             device_map[f"model.layers.{layer}"] = args.device if layer < args.resident_layers else "disk"
         model = AutoModelForCausalLM.from_pretrained(

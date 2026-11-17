@@ -36,7 +36,7 @@ void *map_readonly_aot_file(const char *, size_t *);
 #define PAIRS_MAX (BATCH_MAX * GH_TOPK)
 #define MAX2(a, b) ((a) > (b) ? (a) : (b))
 /* The largest matrix a batched product stages as FP16, in values. */
-#define STAGE_VALUES MAX2((size_t)GH_MAMBA_PROJ * GH_HIDDEN, \
+#define STAGE_VALUES MAX2(MAX2((size_t)GH_MAMBA_PROJ * GH_HIDDEN, (size_t)2 * GH_EXPERT_WIDTH * GH_HIDDEN), \
                           MAX2((size_t)2 * GH_SHARED_WIDTH * GH_HIDDEN, (size_t)GH_ATTENTION_WIDTH * GH_ATTENTION_INPUT))
 
 /* Buffers for batched prefill; rows are tokens unless noted. */
@@ -46,6 +46,7 @@ typedef struct {
     void *q, *k, *v, *attention;
     void *router, *expert_ids, *expert_weights, *shared, *shared_mid;
     void *original, *joined, *joined_norm, *adapter, *adapter_out;  /* Zamba2's shared blocks */
+    void *conv_half, *x_proj, *dt_in, *bc, *dt_raw, *dt;            /* Mamba 1 */
     /* Rows are routed (token, expert) pairs, grouped by expert. */
     void *pair_token, *pair_position, *expert_in, *expert_pre, *expert_mid, *expert_out;
     void *stage;  /* FP16 copy of the Q8_0 matrix being multiplied */
@@ -63,6 +64,7 @@ typedef struct {
     void *q, *k, *v, *attention, *scores;
     void *router, *expert_ids, *expert_weights, *expert_mid, *shared, *shared_mid;
     void *original, *joined, *joined_norm, *adapter, *adapter_out;  /* Zamba2's shared blocks */
+    void *conv_half, *x_proj, *dt_in, *bc, *dt_raw, *dt;            /* Mamba 1 */
     void *logits, *token;
     const GhWeights *model;
     FILE *dump;
@@ -97,7 +99,7 @@ static void axpy_n(void *a, void *b, float scale, uint32_t n) {
 }
 static void axpy(void *a, void *b, float scale) { axpy_n(a, b, scale, GH_HIDDEN); }
 
-/* Mamba2 mixer for one token: s->norm -> s->mix. */
+/* Mamba mixer for one token: s->norm -> s->mix. */
 static void mamba(State *s, uint32_t layer) {
     const GhWeights *w = s->model;
     void *W = s->weights;
@@ -109,6 +111,24 @@ static void mamba(State *s, uint32_t layer) {
                 {s->conv_state, (uint64_t)slot * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * sizeof(uint16_t)},
                 {W, w->conv_weight[layer].offset}, {W, w->conv_bias[layer].offset}),
            &p, GH_MAMBA_CONV_DIM);
+#if GH_MAMBA1
+    /* Step size, B and C come from a projection of the convolution's output. */
+    p.n = GH_MAMBA_INNER;
+    gh_run(GH_TO_HALF, BIND({s->conv_half, 0}, {s->conv, 0}), &p, GH_MAMBA_INNER);
+    gemv(s, s->x_proj, s->conv_half, &w->mamba_x[layer], GH_MAMBA_X_PROJ, GH_MAMBA_INNER);
+    p.n = 1;  /* one token */
+    gh_run2(GH_MAMBA1_NORMS,
+            BIND({s->dt_in, 0}, {s->bc, 0}, {s->x_proj, 0}, {W, w->dt_norm[layer].offset},
+                 {W, w->b_norm[layer].offset}, {W, w->c_norm[layer].offset}), &p, 3, 1);
+    gemv(s, s->dt_raw, s->dt_in, &w->mamba_dt[layer], GH_MAMBA_INNER, GH_MAMBA_DT_RANK);
+    gh_run(GH_MAMBA1_DT, BIND({s->dt, 0}, {s->dt_raw, 0}, {W, w->dt_bias[layer].offset}), &p, GH_MAMBA_INNER);
+    gh_run(GH_MAMBA1_SSM,
+           BIND({s->gated, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
+                {s->conv, 0}, {s->dt, 0}, {s->bc, 0}, {s->projection, 0},
+                {W, w->a_log[layer].offset}, {W, w->d[layer].offset}), &p, GH_MAMBA_INNER);
+    gemv(s, s->mix, s->gated, &w->mamba_out[layer], GH_HIDDEN, GH_MAMBA_INNER);
+    return;
+#endif
     gh_run(GH_MAMBA_SSM,
            BIND({s->y, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
                 {s->conv, 0}, {s->projection, 0}, {W, w->a_log[layer].offset}, {W, w->d[layer].offset},
@@ -189,25 +209,31 @@ static void forward(State *s, uint64_t position) {
         axpy(s->hidden, s->mix, GH_RESIDUAL_MULTIPLIER);
         dump_hidden(s);
 #if GH_HAS_FFN
+        /* Routed experts (-> s->down), one MLP (-> s->mix), or both, by layer. */
         void *W = s->weights;
         GhParams p = {.n = GH_SHARED_WIDTH};
+        int has_moe = GH_LAYER_HAS_MOE(layer), has_mlp = GH_LAYER_HAS_MLP(layer);
         rmsnorm(s, s->norm, s->hidden, w->ffn_norm[layer].offset);
-        gemv(s, s->router, s->norm, &w->router[layer], GH_EXPERTS, GH_HIDDEN);
-        gh_run(GH_ROUTE, BIND({s->router, 0}, {s->expert_ids, 0}, {s->expert_weights, 0}), &p, 1);
-        const GhTensor *in = &w->expert_in[layer], *out = &w->expert_out[layer];
-        GhParams typed = {.slot = in->kq};
-        gh_run(in->kq ? GH_MOE_IN_K : in->q8 ? GH_MOE_IN_Q8 : GH_MOE_IN,
-               BIND({s->expert_mid, 0}, {s->norm, 0}, {W, in->offset}, {s->expert_ids, 0}),
-               &typed, GH_TOPK * GH_EXPERT_WIDTH);
-        typed.slot = out->kq;
-        gh_run(out->kq ? GH_MOE_OUT_K : out->q8 ? GH_MOE_OUT_Q8 : GH_MOE_OUT,
-               BIND({s->down, 0}, {s->expert_mid, 0}, {W, out->offset},
-                                {s->expert_ids, 0}, {s->expert_weights, 0}), &typed, GH_HIDDEN);
-        gemv(s, s->shared, s->norm, &w->shared_in[layer], 2 * GH_SHARED_WIDTH, GH_HIDDEN);
-        gh_run(GH_SWIGLU_SPLIT, BIND({s->shared_mid, 0}, {s->shared, 0}), &p, GH_SHARED_WIDTH);
-        gemv(s, s->mix, s->shared_mid, &w->shared_out[layer], GH_HIDDEN, GH_SHARED_WIDTH);
-        axpy(s->down, s->mix, 1.0f);
-        axpy(s->hidden, s->down, GH_RESIDUAL_MULTIPLIER);
+        if (has_moe) {
+            gemv(s, s->router, s->norm, &w->router[layer], GH_EXPERTS, GH_HIDDEN);
+            gh_run(GH_ROUTE, BIND({s->router, 0}, {s->expert_ids, 0}, {s->expert_weights, 0}), &p, 1);
+            const GhTensor *in = &w->expert_in[layer], *out = &w->expert_out[layer];
+            GhParams typed = {.slot = in->kq};
+            gh_run(in->kq ? GH_MOE_IN_K : in->q8 ? GH_MOE_IN_Q8 : GH_MOE_IN,
+                   BIND({s->expert_mid, 0}, {s->norm, 0}, {W, in->offset}, {s->expert_ids, 0}),
+                   &typed, GH_TOPK * GH_EXPERT_WIDTH);
+            typed.slot = out->kq;
+            gh_run(out->kq ? GH_MOE_OUT_K : out->q8 ? GH_MOE_OUT_Q8 : GH_MOE_OUT,
+                   BIND({s->down, 0}, {s->expert_mid, 0}, {W, out->offset},
+                                    {s->expert_ids, 0}, {s->expert_weights, 0}), &typed, GH_HIDDEN);
+        }
+        if (has_mlp) {
+            gemv(s, s->shared, s->norm, &w->shared_in[layer], 2 * GH_SHARED_WIDTH, GH_HIDDEN);
+            gh_run(GH_SWIGLU_SPLIT, BIND({s->shared_mid, 0}, {s->shared, 0}), &p, GH_SHARED_WIDTH);
+            gemv(s, s->mix, s->shared_mid, &w->shared_out[layer], GH_HIDDEN, GH_SHARED_WIDTH);
+            if (has_moe) axpy(s->down, s->mix, 1.0f);
+        }
+        axpy(s->hidden, has_moe ? s->down : s->mix, GH_RESIDUAL_MULTIPLIER);
         dump_hidden(s);
 #endif
     }
@@ -309,6 +335,20 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
                     BIND({b->conv, 0}, {b->projection, 0}, conv_state, {W, w->conv_weight[layer].offset},
                          {W, w->conv_bias[layer].offset}), &p, GH_MAMBA_CONV_DIM, m);
             gh_run(GH_MAMBA_CONV_STATE, BIND(conv_state, {b->projection, 0}), &p, GH_MAMBA_CONV_DIM);
+#if GH_MAMBA1
+            GhParams values = {.n = m * GH_MAMBA_INNER};
+            gh_run(GH_TO_HALF, BIND({b->conv_half, 0}, {b->conv, 0}), &values, values.n);
+            GEMM(b->x_proj, b->conv_half, &w->mamba_x[layer], m, GH_MAMBA_X_PROJ, GH_MAMBA_INNER);
+            gh_run2(GH_MAMBA1_NORMS,
+                    BIND({b->dt_in, 0}, {b->bc, 0}, {b->x_proj, 0}, {W, w->dt_norm[layer].offset},
+                         {W, w->b_norm[layer].offset}, {W, w->c_norm[layer].offset}), &p, 3, m);
+            GEMM(b->dt_raw, b->dt_in, &w->mamba_dt[layer], m, GH_MAMBA_INNER, GH_MAMBA_DT_RANK);
+            gh_run(GH_MAMBA1_DT, BIND({b->dt, 0}, {b->dt_raw, 0}, {W, w->dt_bias[layer].offset}), &p, values.n);
+            gh_run(GH_MAMBA1_SSM,
+                   BIND({b->gated, 0}, {s->ssm_state, (uint64_t)slot * GH_MAMBA_INNER * GH_MAMBA_STATE * sizeof(float)},
+                        {b->conv, 0}, {b->dt, 0}, {b->bc, 0}, {b->projection, 0},
+                        {W, w->a_log[layer].offset}, {W, w->d[layer].offset}), &p, GH_MAMBA_INNER);
+#else
             gh_run2(GH_MAMBA_DT, BIND({b->steps, 0}, {b->projection, 0}, {W, w->a_log[layer].offset},
                                       {W, w->dt_bias[layer].offset}), &p, GH_MAMBA_HEADS, m);
             gh_run(GH_MAMBA_SSM_BATCHED,
@@ -317,12 +357,15 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
             gh_run(GH_MAMBA_NORM_BATCHED,
                    BIND({b->gated, 0}, {b->y, 0}, {b->projection, 0}, {W, w->mamba_norm[layer].offset}), &p,
                    (uint64_t)m * GH_MAMBA_GROUPS);
+#endif
             GEMM(b->mix, b->gated, &w->mamba_out[layer], m, GH_HIDDEN, GH_MAMBA_INNER);
         }
         axpy_batched(b->hidden, b->mix, GH_RESIDUAL_MULTIPLIER, m);
 #if GH_HAS_FFN
         uint32_t pairs = m * GH_TOPK;
+        int has_moe = GH_LAYER_HAS_MOE(layer), has_mlp = GH_LAYER_HAS_MLP(layer);
         gh_run(GH_RMSNORM_BATCHED, BIND({b->norm, 0}, {b->hidden, 0}, {W, w->ffn_norm[layer].offset}), &p, m);
+        if (has_moe) {
         GEMM(b->router, b->norm, &w->router[layer], m, GH_EXPERTS, GH_HIDDEN);
         gh_run(GH_ROUTE_BATCHED, BIND({b->router, 0}, {b->expert_ids, 0}, {b->expert_weights, 0}), &p, m);
         /* One readback per layer per chunk: group the routed (token, expert)
@@ -357,12 +400,15 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
                      &w->expert_out[layer], (uint64_t)e * GH_HIDDEN, counts[e], GH_HIDDEN, GH_EXPERT_WIDTH);
         gh_run2(GH_MOE_SCATTER,
                 BIND({b->down, 0}, {b->expert_out, 0}, {b->expert_weights, 0}, {b->pair_position, 0}), &p, GH_HIDDEN, m);
-        GEMM(b->shared, b->norm, &w->shared_in[layer], m, 2 * GH_SHARED_WIDTH, GH_HIDDEN);
-        split = (GhParams){.rows = m, .cols = GH_SHARED_WIDTH};
-        gh_run2(GH_SWIGLU_SPLIT_BATCHED, BIND({b->shared_mid, 0}, {b->shared, 0}), &split, GH_SHARED_WIDTH, m);
-        GEMM(b->mix, b->shared_mid, &w->shared_out[layer], m, GH_HIDDEN, GH_SHARED_WIDTH);
-        axpy_batched(b->down, b->mix, 1.0f, m);
-        axpy_batched(b->hidden, b->down, GH_RESIDUAL_MULTIPLIER, m);
+        }
+        if (has_mlp) {
+            GhParams halves = {.rows = m, .cols = GH_SHARED_WIDTH};
+            GEMM(b->shared, b->norm, &w->shared_in[layer], m, 2 * GH_SHARED_WIDTH, GH_HIDDEN);
+            gh_run2(GH_SWIGLU_SPLIT_BATCHED, BIND({b->shared_mid, 0}, {b->shared, 0}), &halves, GH_SHARED_WIDTH, m);
+            GEMM(b->mix, b->shared_mid, &w->shared_out[layer], m, GH_HIDDEN, GH_SHARED_WIDTH);
+            if (has_moe) axpy_batched(b->down, b->mix, 1.0f, m);
+        }
+        axpy_batched(b->hidden, has_moe ? b->down : b->mix, GH_RESIDUAL_MULTIPLIER, m);
 #endif
     }
     /* Later CPU writes to the token and pair buffers must not race this chunk. */
@@ -379,6 +425,11 @@ static int allocate_batch(Batch *b) {
         {&b->steps, m * GH_MAMBA_HEADS * 2 * f}, {&b->y, m * GH_MAMBA_INNER * f}, {&b->gated, m * GH_MAMBA_INNER * h},
         {&b->q, m * GH_ATTENTION_WIDTH * h}, {&b->k, m * GH_KV_WIDTH * h}, {&b->v, m * GH_KV_WIDTH * h},
         {&b->attention, m * GH_ATTENTION_WIDTH * h},
+#if GH_MAMBA1
+        {&b->conv_half, m * GH_MAMBA_INNER * h}, {&b->x_proj, m * GH_MAMBA_X_PROJ * h},
+        {&b->dt_in, m * GH_MAMBA_DT_RANK * h}, {&b->bc, m * 2 * GH_MAMBA_STATE * h},
+        {&b->dt_raw, m * GH_MAMBA_INNER * h}, {&b->dt, m * GH_MAMBA_INNER * f},
+#endif
 #if GH_SHARED_BLOCKS
         {&b->original, m * GH_HIDDEN * h}, {&b->joined, m * GH_ATTENTION_INPUT * h},
         {&b->joined_norm, m * GH_ATTENTION_INPUT * h}, {&b->adapter, m * GH_ADAPTER_RANK * h},
@@ -482,6 +533,10 @@ int main(int argc, char **argv) {
         {&s.gated, GH_MAMBA_INNER * h},
         {&s.q, GH_ATTENTION_WIDTH * h}, {&s.k, GH_KV_WIDTH * h}, {&s.v, GH_KV_WIDTH * h},
         {&s.attention, GH_ATTENTION_WIDTH * h},
+#if GH_MAMBA1
+        {&s.conv_half, GH_MAMBA_INNER * h}, {&s.x_proj, GH_MAMBA_X_PROJ * h}, {&s.dt_in, GH_MAMBA_DT_RANK * h},
+        {&s.bc, 2 * GH_MAMBA_STATE * h}, {&s.dt_raw, GH_MAMBA_INNER * h}, {&s.dt, GH_MAMBA_INNER * f},
+#endif
 #if GH_SHARED_BLOCKS
         {&s.original, GH_HIDDEN * h}, {&s.joined, GH_ATTENTION_INPUT * h}, {&s.joined_norm, GH_ATTENTION_INPUT * h},
         {&s.adapter, GH_ADAPTER_RANK * h}, {&s.adapter_out, 2 * GH_SHARED_WIDTH * h},
@@ -494,7 +549,11 @@ int main(int argc, char **argv) {
     /* New Metal buffers are zero-filled, which is the initial Mamba state. */
     for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
         if (!(*buffers[i].buffer = gh_metal_allocate(buffers[i].bytes))) return 1;
-    if (!s.weights || !s.cache) return 1;
+    if (!s.weights || !s.cache) {
+        fprintf(stderr, TAG " The GPU cannot bind the weights (%.1f GB) or the key/value cache (%.1f GB).\n",
+                weight_size / 1e9, cache_bytes / 1e9);
+        return 1;
+    }
     const char *dump_path = getenv("MOIRAE_GRANITE_H_DUMP");
     if (dump_path && *dump_path && !(s.dump = fopen(dump_path, "wb"))) {
         fprintf(stderr, TAG " Cannot open hidden-state dump: %s\n", dump_path);
@@ -519,7 +578,7 @@ int main(int argc, char **argv) {
     if (server < 0) return 1;
     const char *precision = model.mamba_in[0].kq ? "q4_k_m" : model.mamba_in[0].q8 ? "q8_0" : "fp16";
     qwen_session_record_precision(&session, MOIRAE_MODEL_ID, precision);
-    printf(TAG " Ready: session %016llX, %d Mamba2 + %d attention layers, %s weights, %.0f MB Mamba state.\n",
+    printf(TAG " Ready: session %016llX, %d Mamba + %d attention layers, %s weights, %.0f MB Mamba state.\n",
            (unsigned long long)id, GH_MAMBA_LAYERS, GH_ATTENTION_LAYERS, precision, ssm_bytes / 1e6);
     fflush(stdout);
     uint64_t processed = atomic_load(&session.metadata->start_offset), start = processed;

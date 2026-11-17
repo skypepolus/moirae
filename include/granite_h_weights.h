@@ -33,6 +33,9 @@ typedef struct {
     GhTensor mamba_in[GH_LAYERS], mamba_out[GH_LAYERS], mamba_norm[GH_LAYERS];
     GhTensor conv_weight[GH_LAYERS], conv_bias[GH_LAYERS];
     GhTensor a_log[GH_LAYERS], d[GH_LAYERS], dt_bias[GH_LAYERS];
+    /* Mamba 1 layers only: the second projection, the step-size map and their norms. */
+    GhTensor mamba_x[GH_LAYERS], mamba_dt[GH_LAYERS];
+    GhTensor dt_norm[GH_LAYERS], b_norm[GH_LAYERS], c_norm[GH_LAYERS];
 } GhWeights;
 
 int gh_map_weights(void *map, size_t map_size, GhWeights *weights);

@@ -85,6 +85,13 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
             "\x1E""Assistant: ""\x1A"
             "\x03",
             prompt);
+#elif MOIRAE_JAMBA_CHAT_TEMPLATE
+    /* Jamba v0.1 is a base model with no chat template: the text is continued after BOS. */
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            "\x02"
+            "\x1D""<|startoftext|>""\x1A" "\x1E""%s""\x1A"
+            "\x03",
+            prompt);
 #elif MOIRAE_ZAMBA2_CHAT_TEMPLATE
     /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),

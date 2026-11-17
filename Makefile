@@ -799,6 +799,11 @@ $(eval $(call MAMBA_RULES,zamba2,build/zamba2-7b-instruct,-DGH_MODEL_ZAMBA2,$(SR
 	-DMOIRAE_CONTEXT_LIMIT=4096u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_ZAMBA2_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"zamba2-7b-instruct\"))
 
+$(eval $(call MAMBA_RULES,jamba,build/jamba-v0.1,-DGH_MODEL_JAMBA,$(SRC_GRANITE_H)/frontend/jamba_tokens.c,\
+	-DMOIRAE_MODEL_ID=\"jamba-v0.1\" -DMOIRAE_MODEL_AOT_ROOT=\"jamba-v0.1\" \
+	-DMOIRAE_CONTEXT_LIMIT=262144u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_JAMBA_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"jamba-v0.1\"))
+
 test_granite_h_oracle: granite_h_all
 	python3 tests/test_greedy_oracle.py --engine granite-h
 
@@ -1010,7 +1015,7 @@ clean:
 	rm -rf $(KANANA_BUILD_DIR)
 	rm -rf build/granite-4.2
 	rm -rf build/deepseek-r1-distill-llama-70b build/qwen2.5/72b
-	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct
+	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

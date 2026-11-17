@@ -204,6 +204,21 @@ because 13 of its 81 layers also run a transformer block whose projections
 are 7,168 wide. Decode is 23.7 tok/s at 20 tokens of context, so the 13
 attention layers cost about 9% by 2,351 tokens.
 
+### Jamba v0.1 (Mamba 1 + attention, MoE)
+
+The Granite 4.0 H engine built for Jamba. M5 Max, 1,434 prompt tokens,
+greedy, 128-token cap, two runs each.
+
+| Weights | Size (GB) | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: | ---: |
+| Q8_0 | 54.8 | ~516 | ~23.5-24.1 |
+| Q4_K_M | 31.3 | ~556-576 | ~36 |
+
+A 51.6B-parameter model decodes this fast because most of it is experts:
+each token uses two of sixteen in the odd layers, so about 10 GB of the Q8_0
+file is read per token. Q4_K_M reaches 47 tok/s at six tokens of context.
+FP16 (103 GB) does not run on this machine.
+
 ### BitNet b1.58 2B (ternary weights)
 
 Fresh greedy backends were run one at a time on an M5 Max with the

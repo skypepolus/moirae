@@ -54,11 +54,20 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
         T("adapter.a.weight", adapter_a, MATRIX, GH_ADAPTER_RANK * H),
         T("adapter.b.weight", adapter_b, MATRIX, (uint64_t)2 * GH_SHARED_WIDTH * GH_ADAPTER_RANK),
         T("mamba.in.weight", mamba_in, MATRIX, GH_MAMBA_PROJ * H), T("mamba.out.weight", mamba_out, MATRIX, H * I),
+#if GH_MAMBA1
+        T("mamba.x.weight", mamba_x, MATRIX, GH_MAMBA_X_PROJ * I),
+        T("mamba.dt.weight", mamba_dt, MATRIX, I * GH_MAMBA_DT_RANK),
+        T("mamba.dt.bias", dt_bias, F32, I),
+        T("mamba.dt_norm.weight", dt_norm, F16, GH_MAMBA_DT_RANK),
+        T("mamba.b_norm.weight", b_norm, F16, GH_MAMBA_STATE),
+        T("mamba.c_norm.weight", c_norm, F16, GH_MAMBA_STATE),
+#else
         T("mamba.norm.weight", mamba_norm, F16, I),
+        T("mamba.dt_bias", dt_bias, F32, GH_MAMBA_HEADS),
+#endif
         T("mamba.conv.weight", conv_weight, F32, GH_MAMBA_CONV_DIM * GH_MAMBA_TAPS),
         T("mamba.conv.bias", conv_bias, F32, GH_MAMBA_CONV_DIM),
-        T("mamba.a_log", a_log, F32, GH_MAMBA_HEADS), T("mamba.d", d, F32, GH_MAMBA_HEADS),
-        T("mamba.dt_bias", dt_bias, F32, GH_MAMBA_HEADS),
+        T("mamba.a_log", a_log, F32, GH_MAMBA_A_VALUES), T("mamba.d", d, F32, GH_MAMBA_D_VALUES),
 #undef T
     };
     const size_t layer_tensor_count = sizeof(layer_tensors) / sizeof(layer_tensors[0]);
@@ -82,9 +91,10 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
     if (!w->token_embedding.offset || !w->output_norm.offset || !w->output.offset) return -1;
     for (unsigned l = 0; l < GH_LAYERS; ++l) {
         if (!w->attention_norm[l].offset) return -1;
-        if (GH_HAS_FFN && (!w->ffn_norm[l].offset || !w->router[l].offset ||
-            !w->expert_in[l].offset || !w->expert_out[l].offset || !w->shared_in[l].offset ||
-            !w->shared_out[l].offset)) return -1;
+        if (GH_HAS_FFN && !w->ffn_norm[l].offset) return -1;
+        if (GH_LAYER_HAS_MOE(l) && (!w->router[l].offset || !w->expert_in[l].offset || !w->expert_out[l].offset))
+            return -1;
+        if (GH_LAYER_HAS_MLP(l) && (!w->shared_in[l].offset || !w->shared_out[l].offset)) return -1;
         if (GH_IS_HYBRID(l)) {
             unsigned block = GH_BLOCK_LAYER(GH_HYBRID_SLOT(l));
             if (!w->linear[l].offset || !w->adapter_a[l].offset || !w->adapter_b[l].offset ||
@@ -94,9 +104,12 @@ int gh_map_weights(void *map, size_t size, GhWeights *w) {
         }
         if (GH_IS_ATTENTION(l)) {
             if (!w->q[l].offset || !w->k[l].offset || !w->v[l].offset || !w->o[l].offset) return -1;
-        } else if (!w->mamba_in[l].offset || !w->mamba_out[l].offset || !w->mamba_norm[l].offset ||
+        } else if (!w->mamba_in[l].offset || !w->mamba_out[l].offset ||
                    !w->conv_weight[l].offset || !w->conv_bias[l].offset || !w->a_log[l].offset ||
                    !w->d[l].offset || !w->dt_bias[l].offset) return -1;
+        else if (GH_MAMBA1 ? !w->mamba_x[l].offset || !w->mamba_dt[l].offset || !w->dt_norm[l].offset ||
+                             !w->b_norm[l].offset || !w->c_norm[l].offset
+                           : !w->mamba_norm[l].offset) return -1;
     }
     return 0;
 }

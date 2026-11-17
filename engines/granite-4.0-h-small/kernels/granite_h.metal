@@ -39,13 +39,15 @@ static inline float mlp_activation(float x) {
 #endif
 }
 
-/* The state-space kernels give each of a SIMD group's 32 lanes an equal share of a channel's state. */
+#if !GH_MAMBA1
+/* The Mamba 2 state-space kernels give each of a SIMD group's 32 lanes an equal share of a channel's state. */
 #if GH_MAMBA_STATE_PER_LANE == 4
 typedef float4 StateVec;
 #else
 typedef float2 StateVec;
 #endif
 static_assert(GH_MAMBA_STATE == 32 * GH_MAMBA_STATE_PER_LANE, "state size must be 32 lanes of StateVec");
+#endif
 
 /* Sums one value per thread across a threadgroup of up to 256 threads. */
 #define GROUP_SUM(value, lane, width, partial) \
@@ -219,10 +221,12 @@ kernel void gh_swiglu_split(device half *out [[buffer(0)]], device const half *i
  * The input projection holds [gate (inner), conv input (inner, then B and C
  * for each group), dt (heads)]. A group is GH_MAMBA_HEADS / GH_MAMBA_GROUPS
  * consecutive heads that share B and C; the gated norm is per group too. */
+#if !GH_MAMBA1
 static inline uint mamba_b_offset(uint head) {
     return GH_MAMBA_INNER + head / (GH_MAMBA_HEADS / GH_MAMBA_GROUPS) * GH_MAMBA_STATE;
 }
 constant uint MAMBA_C_FROM_B = GH_MAMBA_GROUPS * GH_MAMBA_STATE;
+#endif
 
 /* Causal depthwise convolution over the last four conv inputs, then SiLU. The
  * state keeps the previous three inputs per channel and starts at zero. */
@@ -230,7 +234,7 @@ kernel void gh_mamba_conv(device float *out [[buffer(0)]], device const half *pr
                           device half *state [[buffer(2)]], device const float *weight [[buffer(3)]],
                           device const float *bias [[buffer(4)]], uint c [[thread_position_in_grid]]) {
     if (c >= GH_MAMBA_CONV_DIM) return;
-    half x = projection[GH_MAMBA_INNER + c];
+    half x = projection[GH_MAMBA_CONV_OFFSET + c];
     device half *s = state + c * 3;
     device const float *w = weight + c * 4;
     float sum = float(s[0]) * w[0] + float(s[1]) * w[1] + float(s[2]) * w[2] + float(x) * w[3] + bias[c];
@@ -238,6 +242,7 @@ kernel void gh_mamba_conv(device float *out [[buffer(0)]], device const half *pr
     out[c] = silu(sum);
 }
 
+#if !GH_MAMBA1
 /* Selective state-space step. One SIMD group per inner channel; each lane
  * owns an equal share (a StateVec) of the channel's state values:
  *   state = state * exp(dt * A) + dt * x * B;  y = state . C + D * x
@@ -262,7 +267,11 @@ kernel void gh_mamba_ssm(device float *y [[buffer(0)]], device float *state [[bu
     float sum = simd_sum(dot(next, c));
     if (lane == 0) y[channel] = sum + d[head] * x;
 }
+#else
+kernel void gh_mamba_ssm(uint i [[thread_position_in_grid]]) {}
+#endif
 
+#if !GH_MAMBA1
 /* Gated RMSNorm: normalizes y * silu(gate) within each group of the inner
  * width. One threadgroup per group. */
 kernel void gh_mamba_norm(device half *out [[buffer(0)]], device const float *y [[buffer(1)]],
@@ -282,6 +291,80 @@ kernel void gh_mamba_norm(device half *out [[buffer(0)]], device const float *y 
     for (uint i = first + lane; i < end; i += width)
         out[i] = half(y[i] * silu(float(projection[i])) * scale * float(weight[i]));
 }
+#else
+kernel void gh_mamba_norm(uint i [[thread_position_in_grid]]) {}
+#endif
+
+/* ---- Mamba 1 ---------------------------------------------------------------
+ * The input projection holds [conv input (inner), gate (inner)]. A second
+ * projection of the convolution's output gives the step size (through a
+ * low-rank map), B and C; each channel has GH_MAMBA_STATE states with their
+ * own A. These kernels take p.n tokens: one when decoding, a chunk in prefill. */
+kernel void gh_to_half(device half *out [[buffer(0)]], device const float *in [[buffer(1)]],
+                       constant Params &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n) out[i] = half(in[i]);
+}
+
+#if GH_MAMBA1
+/* RMSNorm of the three parts of the second projection, per token: the step-size
+ * input goes to `dt`, and B then C to `bc`. One thread per (part, token). */
+kernel void gh_mamba1_norms(device half *dt [[buffer(0)]], device half *bc [[buffer(1)]],
+                            device const half *x [[buffer(2)]], device const half *dt_gain [[buffer(3)]],
+                            device const half *b_gain [[buffer(4)]], device const half *c_gain [[buffer(5)]],
+                            constant Params &p [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
+    uint part = gid.x, t = gid.y;
+    if (part >= 3 || t >= p.n) return;
+    uint width = part == 0 ? (uint)GH_MAMBA_DT_RANK : (uint)GH_MAMBA_STATE;
+    uint first = part == 0 ? 0u : GH_MAMBA_DT_RANK + (part - 1) * GH_MAMBA_STATE;
+    device const half *in = x + (ulong)t * GH_MAMBA_X_PROJ + first;
+    device const half *gain = part == 0 ? dt_gain : part == 1 ? b_gain : c_gain;
+    device half *out = part == 0 ? dt + (ulong)t * GH_MAMBA_DT_RANK
+                                 : bc + (ulong)t * 2 * GH_MAMBA_STATE + (part - 1) * GH_MAMBA_STATE;
+    float sum = 0.0f;
+    for (uint i = 0; i < width; ++i) sum += float(in[i]) * float(in[i]);
+    float scale = rsqrt(sum / float(width) + p.eps);
+    for (uint i = 0; i < width; ++i) out[i] = half(float(in[i]) * scale * float(gain[i]));
+}
+
+/* Step size per (token, channel): softplus(projection + bias). */
+kernel void gh_mamba1_dt(device float *out [[buffer(0)]], device const half *in [[buffer(1)]],
+                         device const float *bias [[buffer(2)]], constant Params &p [[buffer(8)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * GH_MAMBA_INNER) return;
+    float raw = float(in[i]) + bias[i % GH_MAMBA_INNER];
+    out[i] = raw > 20.0f ? raw : log(1.0f + exp(raw));
+}
+
+/* The recurrence over p.n tokens in order, one thread per channel:
+ *   state = state * exp(dt * A) + dt * x * B;  y = state . C + D * x;  out = y * silu(gate). */
+kernel void gh_mamba1_ssm(device half *out [[buffer(0)]], device float *state [[buffer(1)]],
+                          device const float *conv [[buffer(2)]], device const float *dt [[buffer(3)]],
+                          device const half *bc [[buffer(4)]], device const half *projection [[buffer(5)]],
+                          device const float *a_log [[buffer(6)]], device const float *d [[buffer(7)]],
+                          constant Params &p [[buffer(8)]], uint channel [[thread_position_in_grid]]) {
+    if (channel >= GH_MAMBA_INNER) return;
+    float a[GH_MAMBA_STATE], h[GH_MAMBA_STATE];
+    device float *s = state + (ulong)channel * GH_MAMBA_STATE;
+    for (uint n = 0; n < GH_MAMBA_STATE; ++n) { a[n] = -exp(a_log[(ulong)channel * GH_MAMBA_STATE + n]); h[n] = s[n]; }
+    float skip = d[channel];
+    for (uint t = 0; t < p.n; ++t) {
+        float step = dt[(ulong)t * GH_MAMBA_INNER + channel], x = conv[(ulong)t * GH_MAMBA_INNER + channel];
+        device const half *b = bc + (ulong)t * 2 * GH_MAMBA_STATE;
+        float y = skip * x;
+        for (uint n = 0; n < GH_MAMBA_STATE; ++n) {
+            h[n] = h[n] * exp(a[n] * step) + step * float(b[n]) * x;
+            y += h[n] * float(b[GH_MAMBA_STATE + n]);
+        }
+        float gate = float(projection[(ulong)t * GH_MAMBA_PROJ + GH_MAMBA_GATE_OFFSET + channel]);
+        out[(ulong)t * GH_MAMBA_INNER + channel] = half(y * silu(gate));
+    }
+    for (uint n = 0; n < GH_MAMBA_STATE; ++n) s[n] = h[n];
+}
+#else
+kernel void gh_mamba1_norms(uint i [[thread_position_in_grid]]) {}
+kernel void gh_mamba1_dt(uint i [[thread_position_in_grid]]) {}
+kernel void gh_mamba1_ssm(uint i [[thread_position_in_grid]]) {}
+#endif
 
 /* ---- Attention (grouped-query, no positional encoding) ----------------------
  * Cache layout: [slot][token][key (KV width), value (KV width)]. */
@@ -371,7 +454,9 @@ kernel void gh_rope(device half *q [[buffer(0)]], device half *k [[buffer(1)]],
 #endif
 
 /* ---- Mixture of experts ----------------------------------------------------
- * Routing: the ten largest router logits, weighted by a softmax over just those. */
+ * Routing: the GH_TOPK largest router logits, weighted by a softmax over just
+ * those (Granite), or by their share of a softmax over every expert, so that
+ * the weights sum to less than one (Jamba). */
 static inline void route(device const half *logits, device ushort *indices, device half *weights) {
     ushort chosen[GH_TOPK];
     float value[GH_TOPK];
@@ -386,6 +471,10 @@ static inline void route(device const half *logits, device ushort *indices, devi
     }
     float total = 0.0f, maximum = value[0];
     for (uint i = 0; i < GH_TOPK; ++i) { value[i] = exp(value[i] - maximum); total += value[i]; }
+#if GH_ROUTE_OVER_ALL
+    total = 0.0f;
+    for (uint e = 0; e < GH_EXPERTS; ++e) total += exp(float(logits[e]) - maximum);
+#endif
     for (uint i = 0; i < GH_TOPK; ++i) { indices[i] = chosen[i]; weights[i] = half(value[i] / total); }
 }
 
@@ -549,7 +638,7 @@ kernel void gh_mamba_conv_batched(device float *out [[buffer(0)]], device const 
     float sum = bias[c];
     for (uint tap = 0; tap < 4; ++tap) {
         int source = int(t) - 3 + int(tap);
-        half x = source >= 0 ? projection[(ulong)source * GH_MAMBA_PROJ + GH_MAMBA_INNER + c] : state[c * 3 + 3 + source];
+        half x = source >= 0 ? projection[(ulong)source * GH_MAMBA_PROJ + GH_MAMBA_CONV_OFFSET + c] : state[c * 3 + 3 + source];
         sum += float(x) * weight[c * 4 + tap];
     }
     out[(ulong)t * GH_MAMBA_CONV_DIM + c] = silu(sum);
@@ -562,11 +651,12 @@ kernel void gh_mamba_conv_state(device half *state [[buffer(0)]], device const h
     for (int slot = 0; slot < 3; ++slot) {
         int source = int(p.n) - 3 + slot;
         /* Older state entries are read before this loop overwrites them. */
-        state[c * 3 + slot] = source >= 0 ? projection[(ulong)source * GH_MAMBA_PROJ + GH_MAMBA_INNER + c]
+        state[c * 3 + slot] = source >= 0 ? projection[(ulong)source * GH_MAMBA_PROJ + GH_MAMBA_CONV_OFFSET + c]
                                           : state[c * 3 + 3 + source];
     }
 }
 
+#if !GH_MAMBA1
 /* Step size and decay per (token, head): out[t][head] = (dt, exp(dt * A)). */
 kernel void gh_mamba_dt(device float2 *out [[buffer(0)]], device const half *projection [[buffer(1)]],
                         device const float *a_log [[buffer(2)]], device const float *dt_bias [[buffer(3)]],
@@ -577,7 +667,11 @@ kernel void gh_mamba_dt(device float2 *out [[buffer(0)]], device const half *pro
     float dt = max(raw > 20.0f ? raw : log(1.0f + exp(raw)), GH_MAMBA_DT_MIN);
     out[(ulong)t * GH_MAMBA_HEADS + head] = float2(dt, exp(-exp(a_log[head]) * dt));
 }
+#else
+kernel void gh_mamba_dt(uint i [[thread_position_in_grid]]) {}
+#endif
 
+#if !GH_MAMBA1
 /* The state-space recurrence over the chunk, in token order. One SIMD group
  * per inner channel, as in gh_mamba_ssm. */
 kernel void gh_mamba_ssm_batched(device float *y [[buffer(0)]], device float *state [[buffer(1)]],
@@ -602,7 +696,11 @@ kernel void gh_mamba_ssm_batched(device float *y [[buffer(0)]], device float *st
     }
     *s = value;
 }
+#else
+kernel void gh_mamba_ssm_batched(uint i [[thread_position_in_grid]]) {}
+#endif
 
+#if !GH_MAMBA1
 /* One threadgroup per (token, group). */
 kernel void gh_mamba_norm_batched(device half *out [[buffer(0)]], device const float *y [[buffer(1)]],
                                   device const half *projection [[buffer(2)]], device const half *weight [[buffer(3)]],
@@ -624,6 +722,9 @@ kernel void gh_mamba_norm_batched(device half *out [[buffer(0)]], device const f
     for (uint i = first + lane; i < end; i += width)
         out[(ulong)row * GH_MAMBA_INNER + i] = half(v[i] * silu(float(gate[i])) * scale * float(weight[i]));
 }
+#else
+kernel void gh_mamba_norm_batched(uint i [[thread_position_in_grid]]) {}
+#endif
 
 kernel void gh_kv_append_batched(device half *cache [[buffer(0)]], device const half *key [[buffer(1)]],
                                  device const half *value [[buffer(2)]], constant Params &p [[buffer(8)]],

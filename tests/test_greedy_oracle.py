@@ -46,6 +46,8 @@ ENGINES = {
                       backend="build/mamba-codestral-7b/{precision}/codestral_backend", aot="mamba-codestral-7b"),
     "zamba2": dict(build="build/zamba2-7b-instruct", prefix="zamba2",
                    backend="build/zamba2-7b-instruct/{precision}/zamba2_backend", aot="zamba2-7b-instruct"),
+    "jamba": dict(build="build/jamba-v0.1", prefix="jamba",
+                  backend="build/jamba-v0.1/{precision}/jamba_backend", aot="jamba-v0.1"),
     "granite-8b": dict(build="build/granite-4.2/8b", prefix="granite",
                        backend="build/granite-4.2/8b/{precision}/granite_backend",
                        aot="granite-4.2/8b", weights_env="MOIRAE_GRANITE_WEIGHTS"),

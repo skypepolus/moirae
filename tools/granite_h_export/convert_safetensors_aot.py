@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Granite 4.0 H Small, Mamba-Codestral-7B or Zamba2-7B BF16 Safetensors as Moirae AOT weights.
+"""Export Granite 4.0 H Small, Mamba-Codestral-7B, Zamba2-7B or Jamba v0.1 Safetensors as Moirae AOT weights.
 
 Matrices and norm gains are written as FP16. With --precision q8_0 the
 embedding and the projection, attention and MLP matrices are written as GGML
@@ -231,8 +231,87 @@ def zamba2_tensors():
     return tensors
 
 
+# ai21labs/Jamba-v0.1: 32 layers, each a Mamba (version 1) or attention mixer followed by a
+# feed-forward block: sixteen routed experts in odd layers, one MLP in even layers.
+JAMBA_CONTRACT = {
+    "architectures": ["JambaForCausalLM"],
+    "hidden_size": 4096,
+    "num_hidden_layers": 32,
+    "attn_layer_offset": 4,
+    "attn_layer_period": 8,
+    "expert_layer_offset": 1,
+    "expert_layer_period": 2,
+    "num_experts": 16,
+    "num_experts_per_tok": 2,
+    "intermediate_size": 14336,
+    "num_attention_heads": 32,
+    "num_key_value_heads": 8,
+    "mamba_expand": 2,
+    "mamba_d_state": 16,
+    "mamba_d_conv": 4,
+    "mamba_dt_rank": 256,
+    "mamba_conv_bias": True,
+    "mamba_proj_bias": False,
+    "hidden_act": "silu",
+    "rms_norm_eps": 1e-6,
+    "tie_word_embeddings": False,
+    "vocab_size": 65536,
+    "max_position_embeddings": 262144,
+    "eos_token_id": 2,
+}
+
+
+def jamba_tensors():
+    """Experts are stacked into the layout Granite's kernels use: per expert, gate rows then up rows."""
+    tensors = {
+        "model.embed_tokens.weight": ("token_embd.weight", [65536, 4096], F16),
+        "model.final_layernorm.weight": ("output_norm.weight", [4096], F16),
+        "lm_head.weight": ("output.weight", [65536, 4096], F16),
+    }
+    mamba = {
+        "mamba.in_proj.weight": ("mamba.in.weight", [16384, 4096], F16),
+        "mamba.out_proj.weight": ("mamba.out.weight", [4096, 8192], F16),
+        "mamba.x_proj.weight": ("mamba.x.weight", [288, 8192], F16),
+        "mamba.dt_proj.weight": ("mamba.dt.weight", [8192, 256], F16),
+        "mamba.dt_proj.bias": ("mamba.dt.bias", [8192], F32),
+        "mamba.dt_layernorm.weight": ("mamba.dt_norm.weight", [256], F16),
+        "mamba.b_layernorm.weight": ("mamba.b_norm.weight", [16], F16),
+        "mamba.c_layernorm.weight": ("mamba.c_norm.weight", [16], F16),
+        "mamba.conv1d.weight": ("mamba.conv.weight", [8192, 1, 4], F32),
+        "mamba.conv1d.bias": ("mamba.conv.bias", [8192], F32),
+        "mamba.A_log": ("mamba.a_log", [8192, 16], F32),
+        "mamba.D": ("mamba.d", [8192], F32),
+    }
+    attention = {
+        "self_attn.q_proj.weight": ("attn.q.weight", [4096, 4096], F16),
+        "self_attn.k_proj.weight": ("attn.k.weight", [1024, 4096], F16),
+        "self_attn.v_proj.weight": ("attn.v.weight", [1024, 4096], F16),
+        "self_attn.o_proj.weight": ("attn.o.weight", [4096, 4096], F16),
+    }
+    for layer in range(32):
+        prefix, block = f"model.layers.{layer}.", f"blk.{layer}."
+        tensors[prefix + "input_layernorm.weight"] = (block + "attn_norm.weight", [4096], F16)
+        tensors[prefix + "pre_ff_layernorm.weight"] = (block + "ffn_norm.weight", [4096], F16)
+        for suffix, (target, shape, kind) in (attention if layer % 8 == 4 else mamba).items():
+            tensors[prefix + suffix] = (block + target, shape, kind)
+        feed_forward = prefix + "feed_forward."
+        if layer % 2:
+            tensors[feed_forward + "router.weight"] = (block + "moe.router.weight", [16, 4096], F16)
+            for expert in range(16):
+                base = f"{feed_forward}experts.{expert}."
+                tensors[base + "gate_proj.weight"] = (block + "moe.in.weight", [14336, 4096], F16, 2 * expert, 32)
+                tensors[base + "up_proj.weight"] = (block + "moe.in.weight", [14336, 4096], F16, 2 * expert + 1, 32)
+                tensors[base + "down_proj.weight"] = (block + "moe.out.weight", [4096, 14336], F16, expert, 16)
+        else:
+            tensors[feed_forward + "gate_proj.weight"] = (block + "shared.in.weight", [14336, 4096], F16, 0, 2)
+            tensors[feed_forward + "up_proj.weight"] = (block + "shared.in.weight", [14336, 4096], F16, 1, 2)
+            tensors[feed_forward + "down_proj.weight"] = (block + "shared.out.weight", [4096, 14336], F16)
+    return tensors
+
+
 # Model -> (config contract, tensor table); the tables must agree with include/granite_h_config.h.
 MODELS = {
+    "jamba-v0.1": (JAMBA_CONTRACT, jamba_tensors),
     "granite-h-small": (CONTRACT, granite_tensors),
     "codestral-mamba": (CODESTRAL_CONTRACT, codestral_tensors),
     "zamba2-7b": (ZAMBA2_CONTRACT, zamba2_tensors),
@@ -274,7 +353,7 @@ def layout(input_dir, precision="fp16", model="granite-h-small"):
         missing, extra = set(expected) - set(weight_map), set(weight_map) - set(expected)
         raise ValueError(f"checkpoint tensor contract mismatch (missing={sorted(missing)[:3]}, "
                          f"extra={sorted(extra)[:3]})")
-    headers, entries = {}, []
+    headers, targets = {}, {}
     for source_name, shard_name in weight_map.items():
         if shard_name not in headers:
             path = input_dir / shard_name
@@ -283,40 +362,64 @@ def layout(input_dir, precision="fp16", model="granite-h-small"):
             headers[shard_name] = (path, *shard_header(path))
         path, data_start, header = headers[shard_name]
         tensor = header.get(source_name)
-        if not isinstance(tensor, dict) or tensor.get("dtype") != "BF16":
-            raise ValueError(f"{source_name} is not BF16")
-        target, shape, kind = expected[source_name]
+        # A target may be stacked from several checkpoint tensors: (name, position, count).
+        target, shape, kind = expected[source_name][:3]
+        position, count = expected[source_name][3:] or (0, 1)
+        dtype = tensor.get("dtype") if isinstance(tensor, dict) else None
+        if dtype not in ("BF16", "F32"):
+            raise ValueError(f"{source_name} is neither BF16 nor F32")
+        width = 2 if dtype == "BF16" else 4
         offsets = tensor.get("data_offsets")
         if tensor.get("shape") != shape:
             raise ValueError(f"shape contract mismatch for {source_name}: {tensor.get('shape')}")
         elements = int(np.prod(shape))
-        if (not isinstance(offsets, list) or len(offsets) != 2 or offsets[1] - offsets[0] != elements * 2):
-            raise ValueError(f"invalid BF16 payload for {source_name}")
+        if (not isinstance(offsets, list) or len(offsets) != 2 or offsets[1] - offsets[0] != elements * width):
+            raise ValueError(f"invalid payload for {source_name}")
+        entry = targets.setdefault(target, {"target": target, "kind": kind, "parts": [None] * count})
+        if entry["kind"] != kind or len(entry["parts"]) != count or entry["parts"][position] is not None:
+            raise ValueError(f"inconsistent parts for {target}")
+        entry["parts"][position] = {"source": source_name, "path": path, "data_start": data_start,
+                                    "offset": offsets[0], "elements": elements, "dtype": dtype}
+    entries = []
+    for entry in targets.values():
+        if any(part is None for part in entry["parts"]):
+            raise ValueError(f"missing parts for {entry['target']}")
+        kind, target = entry["kind"], entry["target"]
+        elements = sum(part["elements"] for part in entry["parts"])
         quantized = kind == F16 and precision != "fp16" and not target.endswith(KEEP_FP16)
         if quantized and precision == "q8_0":
+            if any(part["elements"] % q8_0.BLOCK_VALUES for part in entry["parts"]):
+                raise ValueError(f"{target} has a part that is not a whole number of Q8_0 blocks")
             kind = Q8_0
         size = q8_0.quantized_bytes(elements) if kind == Q8_0 else elements * (2 if kind == F16 else 4)
-        entries.append({"source": source_name, "target": target, "path": path, "data_start": data_start,
-                        "offset": offsets[0], "elements": elements, "type": kind, "size": size,
+        entries.append({"target": target, "parts": entry["parts"], "type": kind, "size": size,
                         "requantized": quantized and precision == "q8_0-as-fp16"})
     return sorted(entries, key=lambda entry: entry["target"])
 
 
-def write_tensor(source, destination, entry, chunk):
-    source.seek(entry["data_start"] + entry["offset"])
-    remaining = entry["elements"] * 2
-    while remaining:
-        raw = source.read(min(remaining, chunk))
-        if not raw:
-            raise ValueError(f"short payload for {entry['source']}")
-        fp32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
-        if entry["type"] == Q8_0:
-            destination.write(q8_0.quantize(fp32).tobytes())
-        elif entry["requantized"]:
-            destination.write(q8_0.dequantize(q8_0.quantize(fp32)).astype("<f2").tobytes())
-        else:
-            destination.write(fp32.astype("<f2" if entry["type"] == F16 else "<f4").tobytes())
-        remaining -= len(raw)
+def write_tensor(sources, destination, entry, chunk):
+    for part in entry["parts"]:
+        source = sources.get(part["path"])
+        if source is None:
+            source = sources[part["path"]] = part["path"].open("rb")
+        source.seek(part["data_start"] + part["offset"])
+        width = 2 if part["dtype"] == "BF16" else 4
+        remaining = part["elements"] * width
+        while remaining:
+            raw = source.read(min(remaining, chunk))
+            if not raw:
+                raise ValueError(f"short payload for {part['source']}")
+            if part["dtype"] == "BF16":
+                fp32 = (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
+            else:
+                fp32 = np.frombuffer(raw, dtype="<f4")
+            if entry["type"] == Q8_0:
+                destination.write(q8_0.quantize(fp32).tobytes())
+            elif entry["requantized"]:
+                destination.write(q8_0.dequantize(q8_0.quantize(fp32)).astype("<f2").tobytes())
+            else:
+                destination.write(fp32.astype("<f2" if entry["type"] == F16 else "<f4").tobytes())
+            remaining -= len(raw)
 
 
 def convert(input_dir, output, chunk_mib=64, precision="fp16", model="granite-h-small"):
@@ -343,10 +446,7 @@ def convert(input_dir, output, chunk_mib=64, precision="fp16", model="granite-h-
         try:
             for entry in entries:
                 out.write(b"\0" * (entry["aot_offset"] - position))
-                source = opened.get(entry["path"])
-                if source is None:
-                    source = opened[entry["path"]] = entry["path"].open("rb")
-                write_tensor(source, out, entry, chunk_mib * 1024 * 1024)
+                write_tensor(opened, out, entry, chunk_mib * 1024 * 1024)
                 position = out.tell()
             out.write(b"\0" * (offset - position))
         finally:
