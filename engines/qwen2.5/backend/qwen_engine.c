@@ -685,6 +685,12 @@ int main(int argc, char** argv) {
             final_status = QWEN_SESSION_CONTEXT_FULL;
             has_next_token = 0;
         }
+        UDSControlFrame begin_frame = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = active_session_id};
+        if (send_control_frame(out_sock, &begin_frame) != (int)sizeof(begin_frame)) {
+            perror("[Backend] Failed to notify output frontend of the start of the reply");
+            final_status = QWEN_SESSION_ERROR;
+            has_next_token = 0;
+        }
 
         while (has_next_token && next_token != QWEN_TOKEN_ENDOFTEXT &&
                next_token != QWEN_TOKEN_IM_END && generated_tokens < max_gen_tokens) {
@@ -737,17 +743,19 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (final_status != QWEN_SESSION_ERROR && has_next_token &&
-            (next_token == QWEN_TOKEN_ENDOFTEXT || next_token == QWEN_TOKEN_IM_END)) {
-            UDSControlFrame eos_frame = {
-                .cmd = UDS_CMD_ECHO_EOS,
-                .session_id = active_session_id,
-                .token_id = next_token
-            };
-            if (send_control_frame(out_sock, &eos_frame) != (int)sizeof(eos_frame)) {
-                perror("[Backend] Failed to notify output frontend of EOS");
-                final_status = QWEN_SESSION_ERROR;
-            }
+        /* Tell the output frontend how the reply ended. */
+        int ended_with_eos = has_next_token &&
+            (next_token == QWEN_TOKEN_ENDOFTEXT || next_token == QWEN_TOKEN_IM_END);
+        UDSControlFrame end_frame = {
+            .cmd = final_status == QWEN_SESSION_ERROR ? UDS_CMD_ECHO_ERROR :
+                   ended_with_eos ? UDS_CMD_ECHO_EOS : UDS_CMD_ECHO_TRUNCATED,
+            .session_id = active_session_id,
+            .token_id = ended_with_eos ? next_token : 0
+        };
+        if (send_control_frame(out_sock, &end_frame) != (int)sizeof(end_frame) &&
+            final_status != QWEN_SESSION_ERROR) {
+            perror("[Backend] Failed to notify output frontend of the end of the reply");
+            final_status = QWEN_SESSION_ERROR;
         }
 
         double elapsed = get_time_sec() - decode_start;

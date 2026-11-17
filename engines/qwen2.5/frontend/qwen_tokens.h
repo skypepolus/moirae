@@ -6,7 +6,9 @@
 #include "shm_ipc_protocol.h"
 
 uint32_t control_tokenize(const char* text, int text_len);
+/* Writes a token's text to standard output. A control token is written as
+ * GS name SUB, or as coloured text when `color` is set. */
 void print_token(uint32_t token_id, const AOTVocabHeader* header,
-                 const uint32_t* offset_table, const uint8_t* string_pool);
+                 const uint32_t* offset_table, const uint8_t* string_pool, int color);
 
 #endif

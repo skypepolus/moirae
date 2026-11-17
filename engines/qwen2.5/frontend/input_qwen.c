@@ -17,15 +17,42 @@ void* create_shared_memory(const char* name, size_t size, int* fd_out);
 int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 
+/*
+ * Control characters of the prompt transport.
+ *
+ * Inside the frontend a prompt is a message STX ... ETX whose segments start
+ * with GS (a control token by name), RS (plain text) or US (a token ID in
+ * decimal) and end with SUB. The frontend builds that message from the user's
+ * text and the model's chat template, so user text must not contain any of
+ * these bytes: it could otherwise insert control tokens or end the message.
+ *
+ * On standard input the user's text arrives as STX text ETX. A leading SOH
+ * announces several such messages, ended by EOT. Each message is answered on
+ * standard output with ACK (appended and submitted), NAK (the session history
+ * is in use by the backend; try again) or CAN (rejected).
+ *
+ * Standard output carries only those reply bytes; every message for a person,
+ * progress and errors alike, goes to standard error.
+ */
 enum {
 	SOH = 0x01,
 	STX = 0x02,
 	ETX = 0x03,
+	EOT = 0x04,
+	ACK = 0x06,
+	NAK = 0x15,
+	CAN = 0x18,
 	SUB = 0x1A,
 	GS = 0x1D,
 	RS = 0x1E,
 	US = 0x1F
 };
+
+typedef enum { SUBMIT_ACCEPTED, SUBMIT_EMPTY, SUBMIT_BUSY, SUBMIT_REJECTED } SubmitResult;
+
+static int is_framing_byte(int c) {
+	return c == SOH || c == STX || c == ETX || c == EOT || c == SUB || c == GS || c == RS || c == US;
+}
 
 uint32_t decimal_tokenize(const char* text, int text_len) {
 	uint32_t token_id = 0;
@@ -36,27 +63,10 @@ uint32_t decimal_tokenize(const char* text, int text_len) {
 	return token_id;
 }
 
-int main(int argc, char** argv) {
-    uint64_t session_id = QWEN_SESSION_DEFAULT_ID;
-    const char* prompt = NULL;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
-            prompt = argv[++i];
-        } else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
-            if (qwen_session_parse_id(argv[++i], &session_id) != 0) {
-                fprintf(stderr, "[Input Frontend] Session ID must contain 16 hexadecimal digits.\n");
-                return 1;
-            }
-        } else {
-            prompt = NULL;
-            break;
-        }
-    }
-    if (!prompt) {
-        printf("Usage: %s [--session-id <16-hex-digits>] --prompt \"<text>\"\n", argv[0]);
-        return 1;
-    }
-
+/* Applies the chat template to the user's text, tokenizes it, appends it to
+ * the session history and notifies the backend. */
+static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t vocab_size,
+                                  const char* prompt) {
     // Format prompts with control tokens kept out of user-provided text.
     char formatted_prompt[16384];
 #if MOIRAE_FALCON3_CHAT_TEMPLATE
@@ -145,34 +155,11 @@ int main(int argc, char** argv) {
 #endif
     if (formatted_prompt_len < 0 || (size_t)formatted_prompt_len >= sizeof(formatted_prompt)) {
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
-        return 1;
-    }
-
-    // 1. Map AOT Vocabulary File
-    const char* home_dir = getenv("HOME");
-    if (!home_dir) {
-        fprintf(stderr, "[Input Frontend] HOME environment variable not set.\n");
-        return 1;
-    }
-
-    char vocab_path[4096];
-    int vocab_path_length = snprintf(vocab_path, sizeof(vocab_path),
-                                     "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin",
-                                     home_dir);
-    if (vocab_path_length < 0 || (size_t)vocab_path_length >= sizeof(vocab_path)) {
-        fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
-        return 1;
-    }
-
-    size_t vocab_size = 0;
-    void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
-    if (!vocab_map) {
-        fprintf(stderr, "[Input Frontend] Failed to map AOT vocab from %s.\n", vocab_path);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     // 3. Tokenize Formatted Prompt
-    uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
+    static uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
 	char state = SOH;
 	int token_count = 0;
 	int i;
@@ -193,7 +180,7 @@ int main(int argc, char** argv) {
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
 						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
-						if (added < 0) return 1;
+						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;
 					}
 					break;
@@ -226,7 +213,7 @@ int main(int argc, char** argv) {
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
 						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
-						if (added < 0) return 1;
+						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;
 					}
 				break;
@@ -257,21 +244,21 @@ int main(int argc, char** argv) {
 		}
 	}
 
-    printf("[Input Frontend] Tokenized %d tokens.\n", token_count);
+    fprintf(stderr, "[Input Frontend] Tokenized %d tokens.\n", token_count);
 
 	if(0 >= token_count)
-		return 0;
+		return SUBMIT_EMPTY;
 
     if ((uint32_t)token_count > QWEN_SESSION_CONTEXT_LIMIT) {
         fprintf(stderr, "[Input Frontend] Prompt exceeds the context window.\n");
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     QwenSession session;
-    if (qwen_session_open(session_id, 1, &session) != 0) return 1;
+    if (qwen_session_open(session_id, 1, &session) != 0) return SUBMIT_REJECTED;
     if (qwen_session_require_model(&session, QWEN_SESSION_MODEL) != 0) {
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     uint64_t input_owner =
@@ -292,7 +279,9 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[Input Frontend] Session history has an unknown owner; prompt not appended.\n");
         }
         qwen_session_close(&session);
-        return 1;
+        /* Busy: the backend is generating, or an earlier prompt is waiting for it. */
+        return role == QWEN_SESSION_OWNER_BACKEND || role == QWEN_SESSION_OWNER_INPUT
+                   ? SUBMIT_BUSY : SUBMIT_REJECTED;
     }
 
     uint32_t status =
@@ -320,7 +309,7 @@ int main(int argc, char** argv) {
                 expected_status);
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     uint64_t start_offset =
@@ -338,7 +327,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[Input Frontend] Prompt exceeds available session history or context capacity.\n");
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     char backend_path[4096], output_path[4096];
@@ -348,7 +337,7 @@ int main(int argc, char** argv) {
                               memory_order_release);
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     int output_sock = connect_uds(output_path);
@@ -360,7 +349,7 @@ int main(int argc, char** argv) {
                               memory_order_release);
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
 
     memcpy(session.tokens + start_offset, token_ids,
@@ -383,12 +372,109 @@ int main(int argc, char** argv) {
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         close(uds_sock);
         qwen_session_close(&session);
-        return 1;
+        return SUBMIT_REJECTED;
     }
-    printf("[Input Frontend] Appended prompt at token offset %llu for session %016llX.\n",
+    fprintf(stderr, "[Input Frontend] Appended prompt at token offset %llu for session %016llX.\n",
            (unsigned long long)start_offset, (unsigned long long)session_id);
 
     close(uds_sock);
     qwen_session_close(&session);
-    return 0;
+    return SUBMIT_ACCEPTED;
+}
+
+/* Reads STX text ETX messages from standard input and answers each with ACK,
+ * NAK or CAN. Without a leading SOH only the first message is read. Bytes
+ * outside a message are ignored. */
+static int read_standard_input(uint64_t session_id, void* vocab_map, size_t vocab_size) {
+    static char text[16384];
+    int c = getchar();
+    int many = c == SOH;
+    if (many) c = getchar();
+    for (; c != EOF && c != EOT; c = getchar()) {
+        if (c != STX) continue;
+        size_t length = 0;
+        const char* problem = NULL;
+        while ((c = getchar()) != EOF && c != ETX) {
+            if (is_framing_byte(c) || c == 0) problem = "contains a control byte reserved for framing";
+            else if (length + 1 >= sizeof(text)) problem = "is too long";
+            else text[length++] = (char)c;
+        }
+        if (c == EOF) problem = "ended before ETX";
+        text[length] = 0;
+        SubmitResult result = SUBMIT_REJECTED;
+        if (problem) fprintf(stderr, "[Input Frontend] Message rejected: it %s.\n", problem);
+        else result = submit_prompt(session_id, vocab_map, vocab_size, text);
+        putchar(result == SUBMIT_ACCEPTED ? ACK : result == SUBMIT_BUSY ? NAK : CAN);
+        fflush(stdout);
+        if (c == EOF) return 1;
+        if (!many) return result == SUBMIT_ACCEPTED ? 0 : 1;
+    }
+    if (many) return 0;
+    fprintf(stderr, "[Input Frontend] No STX ... ETX message on standard input.\n");
+    putchar(CAN);
+    fflush(stdout);
+    return 1;
+}
+
+int main(int argc, char** argv) {
+    uint64_t session_id = QWEN_SESSION_DEFAULT_ID;
+    const char* prompt = NULL;
+    int usage = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
+            if (qwen_session_parse_id(argv[++i], &session_id) != 0) {
+                fprintf(stderr, "[Input Frontend] Session ID must contain 16 hexadecimal digits.\n");
+                return 1;
+            }
+        } else {
+            usage = 1;
+            break;
+        }
+    }
+    /* Without --prompt, messages come from standard input; a terminal gets the usage text instead. */
+    if (usage || (!prompt && isatty(STDIN_FILENO))) {
+        fprintf(stderr, "Usage: %s [--session-id <16-hex-digits>] [--prompt \"<text>\"]\n"
+               "Without --prompt, reads STX text ETX messages from standard input (SOH first for\n"
+               "several, ended by EOT) and answers each with ACK, NAK or CAN on standard output.\n",
+               argv[0]);
+        return 1;
+    }
+    if (prompt) {
+        for (const char* c = prompt; *c; c++) {
+            if (is_framing_byte((unsigned char)*c)) {
+                fprintf(stderr, "[Input Frontend] Prompt rejected: it contains the control byte 0x%02X, "
+                                "which is reserved for framing.\n", (unsigned char)*c);
+                return 1;
+            }
+        }
+    }
+
+    // 1. Map AOT Vocabulary File
+    const char* home_dir = getenv("HOME");
+    if (!home_dir) {
+        fprintf(stderr, "[Input Frontend] HOME environment variable not set.\n");
+        return 1;
+    }
+
+    char vocab_path[4096];
+    int vocab_path_length = snprintf(vocab_path, sizeof(vocab_path),
+                                     "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin",
+                                     home_dir);
+    if (vocab_path_length < 0 || (size_t)vocab_path_length >= sizeof(vocab_path)) {
+        fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
+        return 1;
+    }
+
+    size_t vocab_size = 0;
+    void* vocab_map = map_readonly_aot_file(vocab_path, &vocab_size);
+    if (!vocab_map) {
+        fprintf(stderr, "[Input Frontend] Failed to map AOT vocab from %s.\n", vocab_path);
+        return 1;
+    }
+
+    if (!prompt) return read_standard_input(session_id, vocab_map, vocab_size);
+    SubmitResult result = submit_prompt(session_id, vocab_map, vocab_size, prompt);
+    return result == SUBMIT_ACCEPTED || result == SUBMIT_EMPTY ? 0 : 1;
 }

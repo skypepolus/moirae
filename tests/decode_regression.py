@@ -62,7 +62,7 @@ def run(engine, precision, prompt, max_tokens):
         frontend = subprocess.run(
             [tools / f"{prefix}_input_frontend", "--session-id", session_id, "--prompt", prompt],
             check=True, capture_output=True, text=True)
-        prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stdout).group(1))
+        prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stderr).group(1))
         log, _ = process.communicate(timeout=1800)
     finally:
         if process and process.poll() is None:

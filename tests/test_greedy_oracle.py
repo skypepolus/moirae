@@ -99,7 +99,7 @@ def run_case(oracle_path, timeout, engine, precision, weights):
         frontend = subprocess.run(
             [build / f"{prefix}_input_frontend", "--session-id", session_id,
              "--prompt", meta["user_prompt"]], check=True, capture_output=True, text=True)
-        prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stdout).group(1))
+        prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stderr).group(1))
         log, _ = backend.communicate(timeout=timeout)
         done = re.search(r"Generation complete: (\d+) tokens( \(EOS\))? in ([\d.]+) s", log)
         if not done:

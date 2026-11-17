@@ -120,11 +120,15 @@ uint32_t control_tokenize(const char* text, int text_len) {
 }
 
 void print_token(uint32_t token_id, const AOTVocabHeader* header,
-                 const uint32_t* offset_table, const uint8_t* string_pool) {
+                 const uint32_t* offset_table, const uint8_t* string_pool, int color) {
     for (const ControlToken* token = control_tokens; token->text; token++) {
         if (token->token_id == token_id) {
-            const char* color = token->text[1] == '|' ? "\033[31m" : "\033[32m";
-            printf("%s%s\033[0m", color, token->text);
+            if (color) {
+                printf("%s%s\033[0m", token->text[1] == '|' ? "\033[31m" : "\033[32m", token->text);
+            } else {
+                /* GS name SUB, the protocol's control-token segment. */
+                printf("\x1D%s\x1A", token->text);
+            }
             fflush(stdout);
             return;
         }

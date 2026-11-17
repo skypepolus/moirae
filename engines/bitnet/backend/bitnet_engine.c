@@ -277,18 +277,24 @@ int main(int argc, char **argv) {
             char *tail; unsigned long parsed = strtoul(limit_env, &tail, 10);
             if (!*tail && parsed && parsed <= 512) limit = (uint32_t)parsed;
         }
-        int out = connect_uds(output_path), eos = 0;
-        while (out >= 0 && generated < limit && token != BN_EOS && token != BN_EOS_ALT && sequence < BN_CONTEXT) {
+        int out = connect_uds(output_path), eos = 0, failed = 0;
+        if (out >= 0) {
+            UDSControlFrame begin = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = id};
+            if (send_control_frame(out, &begin) != sizeof(begin)) { result = failed = 1; }
+        }
+        while (out >= 0 && !failed && generated < limit && token != BN_EOS && token != BN_EOS_ALT && sequence < BN_CONTEXT) {
             uint64_t at = atomic_load(&session.metadata->end_offset);
             session.tokens[at] = token; atomic_store(&session.metadata->end_offset, at + 1);
             UDSControlFrame echo = {.cmd = UDS_CMD_ECHO_TOKEN, .session_id = id, .token_count = 1, .history_offset = at};
-            if (send_control_frame(out, &echo) != sizeof(echo)) { result = 1; break; }
+            if (send_control_frame(out, &echo) != sizeof(echo)) { result = failed = 1; break; }
             embed(&s, &token, 1);
             forward(&s, sequence++); token = next_token(&s); ++generated; processed = at + 1;
         }
         eos = token == BN_EOS || token == BN_EOS_ALT;
-        if (out >= 0 && eos) {
-            UDSControlFrame done = {.cmd = UDS_CMD_ECHO_EOS, .session_id = id, .token_id = token};
+        if (out >= 0) {
+            /* Tell the output frontend how the reply ended. */
+            UDSControlFrame done = {.cmd = failed ? UDS_CMD_ECHO_ERROR : eos ? UDS_CMD_ECHO_EOS : UDS_CMD_ECHO_TRUNCATED,
+                                    .session_id = id, .token_id = eos ? token : 0};
             send_control_frame(out, &done);
         }
         if (out >= 0) close(out);
@@ -307,6 +313,15 @@ int main(int argc, char **argv) {
                generated, decode, decode > 0 ? generated / decode : 0.0);
         fflush(stdout);
         if (shutdown_on_complete || (shutdown_on_eos && eos)) break;
+    }
+    /* Stop the session's output frontend as well; the shutdown tool waits for both. */
+    if (access(output_path, F_OK) == 0) {
+        int output = connect_uds(output_path);
+        if (output >= 0) {
+            UDSControlFrame stop = {.cmd = UDS_CMD_SHUTDOWN, .session_id = id};
+            send_control_frame(output, &stop);
+            close(output);
+        }
     }
     close(server); unlink(backend_path); qwen_session_set_backend_info(&session, 0, ""); qwen_session_close(&session); close(lock);
     if (created) unlink(cache_path);

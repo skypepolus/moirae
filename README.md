@@ -302,6 +302,28 @@ of three terminal instances:
 
 ```
 
+### Transport protocol
+
+The frontends of every model frame prompts and replies with ASCII control
+characters, so a program can drive a session through pipes;
+[PROTOCOL.md](PROTOCOL.md) is the specification. In short:
+
+- **Prompts.** `--prompt "<text>"`, or without it `STX text ETX` on standard
+  input: one message, or several after a leading SOH until EOT. Each
+  standard-input message is answered with ACK (submitted), NAK (the session
+  history is in use, try again) or CAN (rejected) on standard output.
+- **Replies.** The output frontend writes STX, the text, then ETX (the model
+  ended the reply), EOT (it was cut off) or CAN (the backend failed). The
+  end-of-sequence token is not printed. Other control tokens the model
+  generates, such as `<think>`, are written as GS name SUB, or as coloured
+  text when the output frontend is started with `--color`.
+- **Framing bytes** (`\x01`-`\x04`, `\x1A`, `\x1D`-`\x1F`) in user text are
+  rejected, never stripped: they could otherwise insert control tokens.
+
+```bash
+printf '\x01\x02Hello\x03\x04' | ./build/qwen2.5/qwen_input_frontend --session-id "$SESSION_ID"
+```
+
 ## DeepSeek-R1-Distill-Qwen-32B (FP16, Q8_0, Q4_K_M; 131K context)
 
 Moirae supports the Hugging Face BF16 Safetensors release through a dedicated
@@ -1012,6 +1034,7 @@ priorities.
 * [ARCHITECTURE.md](ARCHITECTURE.md) — System design, precision variants, and Metal execution paths.
 * [PHASE.md](PHASE.md) — Development roadmap and current performance follow-up.
 * [PERFORMANCE.md](PERFORMANCE.md) — Benchmark results, lessons, and optimization priorities.
+* [PROTOCOL.md](PROTOCOL.md) — Prompt and reply framing, ACK/NAK/CAN, and the frames between the processes.
 
 
 

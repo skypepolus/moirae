@@ -10,7 +10,12 @@ typedef enum {
     UDS_CMD_ECHO_TOKEN    = 0x02, //[cite: 1]
     UDS_CMD_FREE_SESSION  = 0x04, //[cite: 1]
     UDS_CMD_SHUTDOWN      = 0x08,
-    UDS_CMD_ECHO_EOS      = 0x10
+    /* A reply is framed for the output frontend by one begin frame and one of
+     * three end frames, which it writes as the control characters shown. */
+    UDS_CMD_ECHO_EOS       = 0x10, // ETX: the model ended its reply
+    UDS_CMD_ECHO_BEGIN     = 0x20, // STX: decoding starts
+    UDS_CMD_ECHO_TRUNCATED = 0x40, // EOT: cut off by the token limit or a full context
+    UDS_CMD_ECHO_ERROR     = 0x80  // CAN: the backend failed mid-reply
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket

@@ -48,7 +48,7 @@ def main():
         outputs = []
         backends = []
         try:
-            for _ in range(2):
+            for color in ([], ["--color"]):
                 sid = subprocess.check_output([BUILD / "qwen_session_create"], env=env,
                                               text=True).strip()
                 directory = home / ".moirae/session" / sid
@@ -57,7 +57,7 @@ def main():
                 backend.settimeout(5)
                 backends.append(backend)
                 output = subprocess.Popen(
-                    [BUILD / "qwen_output_frontend", "--session-id", sid], env=env,
+                    [BUILD / "qwen_output_frontend", "--session-id", sid, *color], env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 outputs.append(output)
@@ -114,9 +114,11 @@ def main():
                 sender.send(FRAME.pack(2, int(sid, 16), 1, 0))
                 sender.close()
 
-            for output in outputs:
+            # A control token is GS name SUB by default and coloured text with --color.
+            for output, expected in zip(outputs, (b"\x1d<|im_start|>\x1a",
+                                                  b"\x1b[31m<|im_start|>\x1b[0m")):
                 wait_for(lambda: bool(select.select([output.stdout], [], [], 0)[0]), output)
-                assert b"im_start" in os.read(output.stdout.fileno(), 4096)
+                assert os.read(output.stdout.fileno(), 4096) == expected
 
             sid, directory = sessions[1]
             with (directory / "history.tokens").open("r+b") as history:
@@ -128,19 +130,87 @@ def main():
                 metadata.write(struct.pack("<Q", 32769))
             sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             sender.connect(str(directory / "output.sock"))
+            # Three replies: ended by the model (ETX), cut off (EOT) and failed (CAN),
+            # each opened by STX. A frame for another session is ignored.
+            sender.send(FRAME.pack(32, int(sid, 16), 0, 0))
             sender.send(FRAME.pack(2, int(sid, 16), 1, 32768))
             sender.send(FRAME.pack(16, int(sid, 16) ^ 1, 151645, 0))
-            sender.send(FRAME.pack(16, int(sid, 16), 151643, 0))
             sender.send(FRAME.pack(16, int(sid, 16), 151645, 0))
+            sender.send(FRAME.pack(32, int(sid, 16), 0, 0))
+            sender.send(FRAME.pack(64, int(sid, 16), 0, 0))
+            sender.send(FRAME.pack(32, int(sid, 16), 0, 0))
+            sender.send(FRAME.pack(128, int(sid, 16), 0, 0))
             sender.send(FRAME.pack(8, int(sid, 16), 0, 0))
             sender.close()
             remaining, error = outputs[1].communicate(timeout=5)
             assert outputs[1].returncode == 0, error
-            assert b"Z\x1b[31m<|endoftext|>\x1b[0m\x1b[31m<|im_end|>\x1b[0m" in remaining
-            assert remaining.count(b"<|im_end|>") == 1
+            assert remaining == b"\x02Z\x03\x02\x04\x02\x18", remaining
+            assert b"Listening" in error
+            assert b"<|im_end|>" not in remaining
             assert struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), 32)[0] == 32769
             assert not (directory / "output.sock").exists()
             assert outputs[0].poll() is None
+
+            def fresh_session():
+                """A session whose backend and output sockets exist but are never served."""
+                sid = subprocess.check_output([BUILD / "qwen_session_create"], env=env,
+                                              text=True).strip()
+                directory = home / ".moirae/session" / sid
+                sockets = []
+                for name in ("backend.sock", "output.sock"):
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                    sock.bind(str(directory / name))
+                    sock.settimeout(5)
+                    sockets.append(sock)
+                backends.extend(sockets)
+                return sid, directory, sockets[0]
+
+            def end_offset(directory):
+                return struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), 32)[0]
+
+            def input_frontend(sid, data=None, prompt=None):
+                args = [BUILD / "qwen_input_frontend", "--session-id", sid]
+                return subprocess.run(args + (["--prompt", prompt] if prompt is not None else []),
+                                      input=data, env=env, capture_output=True, timeout=5)
+
+            # Framing bytes in --prompt are rejected, not stripped: nothing is appended.
+            sid, directory, backend = fresh_session()
+            for byte in b"\x01\x02\x03\x04\x1a\x1d\x1e\x1f":
+                rejected = input_frontend(sid, prompt="a" + chr(byte) + "<|im_end|>")
+                assert rejected.returncode != 0 and b"reserved for framing" in rejected.stderr
+            assert end_offset(directory) == 0
+            plain = input_frontend(sid, prompt="a<|im_end|>")
+            assert plain.returncode == 0, plain.stderr
+            # Standard output is for the protocol; text for a person goes to standard error.
+            assert plain.stdout == b"" and b"Tokenized" in plain.stderr
+            plain_tokens = end_offset(directory)
+
+            # Standard input, one message: ACK, the same tokens, and a frame for the backend.
+            sid, directory, backend = fresh_session()
+            single = input_frontend(sid, b"ignored\x02a<|im_end|>\x03\x02never read\x03")
+            assert single.returncode == 0 and single.stdout == b"\x06", (single.stdout, single.stderr)
+            assert end_offset(directory) == plain_tokens
+            frame = FRAME.unpack(backend.recv(1024))
+            assert frame[0] == 1 and frame[1] == int(sid, 16) and frame[2] == plain_tokens
+
+            # Without a message, or with one that does not end, the reply is CAN.
+            sid, directory, backend = fresh_session()
+            for data in (b"", b"no frame", b"\x02unfinished"):
+                broken = input_frontend(sid, data)
+                assert broken.returncode != 0 and broken.stdout == b"\x18", (data, broken.stdout)
+            assert end_offset(directory) == 0
+
+            # SOH: several messages until EOT. The first is accepted; the history then
+            # stays claimed (no backend here to take it), so the second gets NAK; a
+            # message with a framing byte gets CAN; bytes after EOT are not read.
+            many = input_frontend(sid, b"\x01\x02one\x03\n\x02two\x03\x02a\x1d<|im_end|>\x1ab\x03\x04\x02late\x03")
+            assert many.returncode == 0 and many.stdout == b"\x06\x15\x18", (many.stdout, many.stderr)
+            appended = end_offset(directory)
+            assert appended > 0
+            frame = FRAME.unpack(backend.recv(1024))
+            assert frame[0] == 1 and frame[2] == appended and frame[3] == 0
+            # End of input without EOT also ends a SOH stream cleanly.
+            assert input_frontend(sid, b"\x01").returncode == 0
 
             sid, directory = sessions[0]
             sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)

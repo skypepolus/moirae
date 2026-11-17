@@ -15,11 +15,26 @@ void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 int setup_uds_server(const char* socket_path);
 int server_receive_frame(int sock, UDSControlFrame* frame);
 
+/* Writes a reply delimiter: STX at the start, then ETX (the model ended the
+ * reply), EOT (it was cut off) or CAN (the backend failed). */
+static void write_delimiter(int delimiter) {
+    putchar(delimiter);
+    fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     uint64_t session_id;
-    if (argc != 3 || strcmp(argv[1], "--session-id") != 0 ||
-        qwen_session_parse_id(argv[2], &session_id) != 0) {
-        fprintf(stderr, "Usage: %s --session-id <16-hex-digits>\n", argv[0]);
+    /* --color: control tokens the model generates as coloured text, for a
+     * terminal; otherwise as GS name SUB, for a program. */
+    int color = 0, have_id = 0, usage = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--color") == 0) color = 1;
+        else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc && !have_id &&
+                 qwen_session_parse_id(argv[++i], &session_id) == 0) have_id = 1;
+        else usage = 1;
+    }
+    if (usage || !have_id) {
+        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--color]\n", argv[0]);
         return 1;
     }
     const char* home = getenv("HOME");
@@ -57,7 +72,8 @@ int main(int argc, char** argv) {
     AOTVocabHeader* header = vocab_map;
     uint32_t* offsets = (uint32_t*)((uint8_t*)vocab_map + header->off_offset_table);
     uint8_t* strings = (uint8_t*)vocab_map + header->off_string_pool;
-    printf("[Output Frontend] Listening for session %016llX on %s.\n",
+    /* Standard output carries only replies; messages for a person go to standard error. */
+    fprintf(stderr, "[Output Frontend] Listening for session %016llX on %s.\n",
            (unsigned long long)session_id, socket_path);
 
     int status = 0, shutting_down = 0;
@@ -95,7 +111,7 @@ int main(int argc, char** argv) {
                 status = 1;
                 continue;
             }
-            print_token(session.tokens[frame.history_offset], header, offsets, strings);
+            print_token(session.tokens[frame.history_offset], header, offsets, strings, color);
         } else if (frame.cmd == UDS_CMD_ECHO_EOS) {
             if (frame.token_id != QWEN_TOKEN_ENDOFTEXT &&
                 frame.token_id != QWEN_TOKEN_IM_END) {
@@ -103,7 +119,13 @@ int main(int argc, char** argv) {
                 status = 1;
                 continue;
             }
-            print_token(frame.token_id, header, offsets, strings);
+            write_delimiter(0x03);
+        } else if (frame.cmd == UDS_CMD_ECHO_BEGIN) {
+            write_delimiter(0x02);
+        } else if (frame.cmd == UDS_CMD_ECHO_TRUNCATED) {
+            write_delimiter(0x04);
+        } else if (frame.cmd == UDS_CMD_ECHO_ERROR) {
+            write_delimiter(0x18);
         }
     }
     uint64_t end = atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
