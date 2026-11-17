@@ -1,0 +1,37 @@
+# Benchmark Log
+
+Append-only log of benchmark results, one row per run, keyed by the git commit
+that was benchmarked. Analysis and lessons live in [PERFORMANCE.md](PERFORMANCE.md);
+this file only accumulates numbers.
+
+## How to add a result
+
+1. Build and run the benchmark at a clean commit (`git rev-parse --short HEAD`).
+2. Append one row to the table below. Never edit or reorder earlier rows.
+3. Commit the row with the code it measures, or in a follow-up commit that
+   names the benchmarked commit.
+
+Columns:
+
+- **Commit:** short hash of the code that was measured.
+- **Date:** run date (YYYY-MM-DD).
+- **Hardware:** machine used.
+- **Model / Precision:** backend and weight format.
+- **Prompt tok:** prompt length in tokens.
+- **Gen cap:** maximum generated tokens.
+- **Prefill / Decode:** throughput in tok/s (blank if not measured).
+- **Notes:** caveats (trial count, thermal state, serialized or not).
+
+Results are single trials unless noted, and are specific to the stated
+hardware and prompt; see the caveats in PERFORMANCE.md.
+
+## Results
+
+| Commit | Date | Hardware | Model / Precision | Prompt tok | Gen cap | Prefill (tok/s) | Decode (tok/s) | Notes |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| 061f78e | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B FP16 | 1452 | 32 | 156.67 | 6.72 | Baseline from PERFORMANCE.md serialized comparison; commit is HEAD when logged, not re-measured |
+| 061f78e | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B Q8_0 | 1452 | 32 | 220.90 | 8.31 | same |
+| 061f78e | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B Q4_K_M | 1452 | 32 | 224.72 | 9.59 | same |
+| 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B FP16 | 1438 | 32 | 144.83 | 6.64 | same |
+| 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q8_0 | 1438 | 32 | 208.86 | 8.17 | same |
+| 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q4_K_M | 1438 | 32 | 264.64 | 9.43 | same |
