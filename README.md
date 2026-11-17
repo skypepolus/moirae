@@ -350,14 +350,15 @@ characters, so a program can drive a session through pipes;
   is answered with ACK (submitted), NAK (the session history is in use, try
   again) or CAN (rejected) on standard output.
 - **Replies.** The output frontend writes STX, the text, then ETX (the model
-  ended the reply), EOT (it was cut off) or CAN (the backend failed). The
+  ended the reply), ETB (it was cut off) or CAN (the backend failed). The
   end-of-sequence token is not printed. Other control tokens the model
   generates, such as `<think>`, are written as GS name SUB, or as coloured
   text when standard output is a terminal (`--color` and `--no-color`
   override that).
-- **Framing bytes** (`\x01`-`\x04`, `\x1A`, `\x1D`-`\x1F`) in user text are
-  rejected, never stripped: they could otherwise insert control tokens. One
-  that is meant as text is escaped as RS byte SUB, in prompts and replies.
+- **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
+  `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
+  the chat template and allows `GS name SUB` and `US digits SUB`. The output
+  frontend's `--stream` brackets replies with SOH ... EOT.
 
 ```bash
 printf '\x01\x02Hello\x03\x04' | ./build/qwen2.5/qwen_input_frontend --session-id "$SESSION_ID"

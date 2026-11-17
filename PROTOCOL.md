@@ -26,22 +26,32 @@ shared history, and small datagrams say which part of it to read.
 | `0x01` | SOH | several messages follow | | |
 | `0x02` | STX | a message starts | | a reply starts |
 | `0x03` | ETX | the message ends | | the model ended the reply |
-| `0x04` | EOT | no more messages | | the reply was cut off |
+| `0x04` | EOT | no more messages | | the stream ends (`--stream`) |
 | `0x06` | ACK | | prompt accepted | |
 | `0x15` | NAK | | history busy, retry | |
+| `0x17` | ETB | | | the reply was cut off |
 | `0x18` | CAN | | message rejected | the backend failed |
-| `0x1A` | SUB | ends an escape | | a control token or escape ends |
-| `0x1D` | GS | reserved (control token) | | a control token starts |
-| `0x1E` | RS | an escaped byte follows | | an escaped byte follows |
-| `0x1F` | US | reserved (token ID) | | |
+| `0x1A` | SUB | ends a segment | | ends a segment |
+| `0x1D` | GS | control token (`--raw`) | | a control token starts |
+| `0x1E` | RS | text starts | | text starts |
+| `0x1F` | US | token ID (`--raw`) or `\xXX` byte | | `\xXX` byte |
 
-The eight bytes in the first column that have a meaning on the way in (SOH,
-STX, ETX, EOT, SUB, GS, RS, US) are the **framing bytes**. User text must not
-contain them as such.
+**Text** is strict UTF-8 without NUL, `0x01`-`0x06`, `0x0E`-`0x1F` and `0x7F`
+(`0x07`-`0x0D` and printable bytes are fine). Any other byte, or a
+byte that is not UTF-8, is written `US \xXX SUB` (two hex digits; either case
+on input, upper case on output).
 
-**Escape.** In both directions a framing byte that is meant as text is
-written `RS byte SUB`: after RS, the next byte is text whatever its value,
-and SUB must follow. Replies also escape CAN this way.
+Segments, in both directions:
+
+```
+RS text SUB            text
+GS name SUB            a control token by name (input: --raw only)
+US digits SUB          a token ID in decimal, 0 allowed (input: --raw only)
+US \xXX SUB            any byte
+```
+
+On input, bare text outside a segment is also text. The older `RS byte SUB`
+(one byte, any value except NUL) is still accepted on input.
 
 ## Sending prompts
 
@@ -54,9 +64,9 @@ template itself; the client sends only the user's text.
 <model>_input_frontend --session-id <id> --prompt "<text>"
 ```
 
-One prompt, then exit. The frontend writes one reply byte to standard
+One prompt, then exit. `--raw` is described below. The frontend writes one reply byte to standard
 output, ACK, NAK or CAN as described below, and exits with status 0 only
-after ACK. Text containing an unescaped framing byte gets CAN and an error
+after ACK. Text containing a byte that is not text, or not UTF-8, gets CAN and an error
 message; nothing is appended.
 
 ### Standard input
@@ -98,42 +108,28 @@ instead of waiting.
 printf '\x01\x02Hello\x03\x04' | build/qwen2.5/qwen_input_frontend --session-id "$SESSION_ID"
 ```
 
-### Why framing bytes are rejected
+### `--raw`
 
-Inside the frontend, the chat template and the user's text are joined into
-one message that uses the reserved bytes:
-
-```
-message  = STX { segment } ETX
-segment  = GS name SUB        a control token, by name, e.g. <|im_start|>
-         | RS text SUB        plain text, tokenized by BPE
-         | US digits SUB      a token ID in decimal
-```
-
-A framing byte inside user text would be read as part of this structure: it
-could insert a real control token, or end the message before the assistant
-header. An unescaped one is therefore rejected, never stripped. An escaped
-one is placed in the text after the structure has been built and is never
-parsed, so it reaches the tokenizer as an ordinary byte. Text that merely
-looks like a control token, such as the characters `<|im_end|>`, is safe: it
-is tokenized as ordinary text.
-
-This internal form is not accepted from clients. Two of its limits are worth
-knowing if that changes: a control-token name the model does not have is
-dropped silently, and token ID 0 cannot be written.
+By default the frontend adds the chat template and the message is user
+text; `GS` and a token-ID `US` are rejected. With `--raw` the message is the
+whole prompt, with no template: each `RS`/bare text segment is tokenized by
+BPE, `GS name SUB` inserts the named control token (an unknown name is
+rejected) and `US digits SUB` inserts a token ID below the vocabulary size.
+Text that merely looks like a control token, such as `<|im_end|>`, is always
+ordinary text.
 
 ## Reading replies
 
 The output frontend writes each reply to standard output as
 
 ```
-reply = STX { text | GS name SUB | RS byte SUB } ( ETX | EOT | CAN )
+reply = STX { RS text SUB | GS name SUB | US \xXX SUB } ( ETX | ETB | CAN )
 ```
 
 | End byte | Meaning |
 | --- | --- |
 | ETX | The model produced its end-of-sequence token. |
-| EOT | The reply was cut off: the generation limit was reached, or the context or the history is full. |
+| ETB | The reply was cut off: the generation limit was reached, or the context or the history is full. |
 | CAN | The backend failed while generating. |
 
 - The end-of-sequence token is not printed.
@@ -145,11 +141,12 @@ reply = STX { text | GS name SUB | RS byte SUB } ( ETX | EOT | CAN )
   colour escapes (`ESC [ 3x m … ESC [ 0 m`) instead. It does so when standard
   output is a terminal; `--color` and `--no-color` override that. The reply
   delimiters and escapes are the same in both modes.
-- A model can generate a reserved byte as ordinary text. Each such byte is
-  written as `RS byte SUB`: after RS, take the next byte as text whatever its
-  value, then expect SUB. The escaped bytes are the eight framing bytes and
-  CAN, so outside these three-byte escapes none of them ever appears in a
-  reply with any meaning but the one in the table above.
+- Text is written as `RS text SUB` (bare with `--color`). A byte that is not
+  text is written `US \xXX SUB`; an incomplete UTF-8 tail is held until the
+  next token and written as `\xXX` if it never completes.
+- By default the output frontend serves replies until it is shut down. With
+  `--stream` it writes SOH when it is ready and EOT when it shuts down in
+  order; with `--once` it exits after the first reply (ETX, ETB or CAN).
 - CAN is best effort. The usual failure mid-reply is losing the output
   socket, and then no end byte can arrive. Treat a stream that stops without
   an end byte as a failed reply.
@@ -189,7 +186,7 @@ Frames whose session ID is not the receiver's are ignored.
 | `SHUTDOWN` | `0x08` | tool → backend, backend → output | stop |
 | `ECHO_EOS` | `0x10` | backend → output | reply ended by the model; token ID given (ETX) |
 | `ECHO_BEGIN` | `0x20` | backend → output | a reply starts (STX) |
-| `ECHO_TRUNCATED` | `0x40` | backend → output | reply cut off (EOT) |
+| `ECHO_TRUNCATED` | `0x40` | backend → output | reply cut off (ETB) |
 | `ECHO_ERROR` | `0x80` | backend → output | backend failed mid-reply (CAN) |
 
 A reply is `ECHO_BEGIN`, zero or more `ECHO_TOKEN`, then exactly one of

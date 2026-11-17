@@ -16,8 +16,10 @@ int setup_uds_server(const char* socket_path);
 int server_receive_frame(int sock, UDSControlFrame* frame);
 
 /* Writes a reply delimiter: STX at the start, then ETX (the model ended the
- * reply), EOT (it was cut off) or CAN (the backend failed). */
+ * reply), ETB (it was cut off) or CAN (the backend failed). EOT and SOH only
+ * frame a --stream. A held incomplete character is written first. */
 static void write_delimiter(int delimiter) {
+    print_flush();
     putchar(delimiter);
     fflush(stdout);
 }
@@ -27,16 +29,19 @@ int main(int argc, char** argv) {
     /* Control tokens the model generates are written as coloured text for a
      * person and as GS name SUB for a program: coloured when standard output
      * is a terminal, unless --color or --no-color says otherwise. */
-    int color = -1, have_id = 0, usage = 0;
+    int color = -1, have_id = 0, usage = 0, stream = 0, once = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--color") == 0) color = 1;
         else if (strcmp(argv[i], "--no-color") == 0) color = 0;
+        else if (strcmp(argv[i], "--stream") == 0) stream = 1;
+        else if (strcmp(argv[i], "--once") == 0) once = 1;
         else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc && !have_id &&
                  qwen_session_parse_id(argv[++i], &session_id) == 0) have_id = 1;
         else usage = 1;
     }
-    if (usage || !have_id) {
-        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--color | --no-color]\n", argv[0]);
+    if (usage || !have_id || (stream && once)) {
+        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> [--color | --no-color] "
+                        "[--stream | --once]\n", argv[0]);
         return 1;
     }
     if (color < 0) color = isatty(STDOUT_FILENO);
@@ -78,6 +83,11 @@ int main(int argc, char** argv) {
     /* Standard output carries only replies; messages for a person go to standard error. */
     fprintf(stderr, "[Output Frontend] Listening for session %016llX on %s.\n",
            (unsigned long long)session_id, socket_path);
+    /* SOH announces that several replies follow; EOT ends the stream. */
+    if (stream) {
+        putchar(0x01);
+        fflush(stdout);
+    }
 
     int status = 0, shutting_down = 0;
     while (1) {
@@ -123,14 +133,18 @@ int main(int argc, char** argv) {
                 continue;
             }
             write_delimiter(0x03);
+            if (once) break;
         } else if (frame.cmd == UDS_CMD_ECHO_BEGIN) {
             write_delimiter(0x02);
         } else if (frame.cmd == UDS_CMD_ECHO_TRUNCATED) {
-            write_delimiter(0x04);
+            write_delimiter(0x17);
+            if (once) break;
         } else if (frame.cmd == UDS_CMD_ECHO_ERROR) {
             write_delimiter(0x18);
+            if (once) break;
         }
     }
+    if (stream && status == 0) write_delimiter(0x04);
     uint64_t end = atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
     if (end > session.history_size / sizeof(uint32_t)) {
         QwenSession resized;

@@ -212,7 +212,7 @@ UDS frames notify the backend and output frontend that shared history changed;
 they no longer refer to ring-buffer slots. The backend brackets each reply with
 a begin frame and an end frame that says how it ended (the model's EOS token,
 truncation, or a backend error); the output frontend writes these as STX and
-ETX, EOT or CAN. The EOS token is not appended to history and is not printed.
+ETX, ETB or CAN. The EOS token is not appended to history and is not printed.
 Each session has its own `backend.sock` and `output.sock`, owned by its backend
 and output frontend. The input frontend checks both endpoints before appending
 a prompt and notifying the backend.
