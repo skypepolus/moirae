@@ -47,7 +47,9 @@ def main():
     parser.add_argument("--file", type=Path, default=ROOT / "BENCHMARK.md")
     args = parser.parse_args()
 
-    dirty = bool(git("status", "--porcelain", "--untracked-files=no"))
+    log_path = args.file.resolve().relative_to(ROOT).as_posix()
+    dirty = bool(git("status", "--porcelain", "--untracked-files=no",
+                     "--", ".", f":(exclude){log_path}"))
     if dirty and not args.allow_dirty:
         sys.exit("working tree is dirty; commit first or pass --allow-dirty")
 
