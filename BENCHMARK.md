@@ -6,6 +6,18 @@ this file only accumulates numbers.
 
 ## How to add a result
 
+Run, from a clean commit with the backend for that precision built:
+
+```
+python3 tests/benchmark_log.py --engine qwen --precision q8_0
+```
+
+This runs the 1.4K-token prompt, then appends a row keyed by `git rev-parse --short HEAD`
+(`-dirty` suffix with `--allow-dirty`). `--dry-run` prints the row only. Commit the new
+row in a follow-up commit; it names the benchmarked commit, not its own.
+
+To add a row by hand instead:
+
 1. Build and run the benchmark at a clean commit (`git rev-parse --short HEAD`).
 2. Append one row to the table below. Never edit or reorder earlier rows.
 3. Commit the row with the code it measures, or in a follow-up commit that

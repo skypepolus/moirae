@@ -74,7 +74,10 @@ def run(engine, precision, prompt, max_tokens):
         raise RuntimeError("backend did not complete:\n" + log)
     count = int(done.group(1))
     tokens = np.fromfile(session / "history.tokens", dtype=np.uint32, count=prompt_count + count)
-    return tokens[prompt_count:].tolist(), float(done.group(2))
+    pre = re.search(r"Pre-fill complete: \d+ tokens .*?\(([\d.]+) tok/s", log)
+    stats = {"decode_tok_s": float(done.group(2)), "prompt_tokens": prompt_count,
+             "prefill_tok_s": float(pre.group(1)) if pre else None}
+    return tokens[prompt_count:].tolist(), stats
 
 
 def main():
@@ -89,7 +92,8 @@ def main():
 
     results = []
     for index, prompt in enumerate(PROMPTS):
-        ids, speed = run(args.engine, args.precision, prompt, args.max_tokens)
+        ids, stats = run(args.engine, args.precision, prompt, args.max_tokens)
+        speed = stats["decode_tok_s"]
         results.append({"ids": ids, "decode_tok_s": speed})
         print(f"prompt {index}: {len(ids)} tokens, decode {speed:.2f} tok/s", flush=True)
 
