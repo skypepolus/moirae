@@ -142,7 +142,17 @@ void print_token(uint32_t token_id, const AOTVocabHeader* header,
             fprintf(stderr, "[Output Frontend] Invalid AOT string offset for token %u.\n",
                     token_id);
         } else {
-            fwrite(string_pool + start, 1, (size_t)(end - start - 1), stdout);
+            /* A byte of text that the protocol reserves is written as RS byte SUB. */
+            for (uint64_t i = start; i + 1 < end; i++) {
+                uint8_t c = string_pool[i];
+                if ((c >= 0x01 && c <= 0x04) || c == 0x18 || c == 0x1A || (c >= 0x1D && c <= 0x1F)) {
+                    putchar(0x1E);
+                    putchar(c);
+                    putchar(0x1A);
+                } else {
+                    putchar(c);
+                }
+            }
         }
     }
     fflush(stdout);

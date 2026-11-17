@@ -32,16 +32,17 @@ def main():
         env = dict(os.environ, HOME=temp)
         vocab = home / ".moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin"
         vocab.parent.mkdir(parents=True)
-        # Minimal version 2 vocabulary: one token, an empty trie, and a tokenizer
-        # section with no split stages, one empty merge slot and no byte tokens.
+        # Minimal version 2 vocabulary: two tokens ("Z", and one whose text holds
+        # the protocol's ETX and GS bytes), an empty trie, and a tokenizer section
+        # with no split stages, one empty merge slot and no byte tokens.
         tokenizer = (
             struct.pack("<4s15I", b"AOTB", 0, 0, 1, 64, 64, 64, 64, 80,
                         1104, 0, 1104, 1104, 0, 1104, 0)
             + b"\xff" * 16 + b"\xff" * 1024
         )
         vocab.write_bytes(
-            struct.pack("<4sIIQQQQQQ", b"AOTV", 2, 1, 2, 60, 64, 66, 78 + len(tokenizer), 78)
-            + struct.pack("<I", 0) + b"Z\0" + struct.pack("<iHHI", -1, 0, 0, 0)
+            struct.pack("<4sIIQQQQQQ", b"AOTV", 2, 2, 7, 60, 68, 75, 87 + len(tokenizer), 87)
+            + struct.pack("<II", 0, 2) + b"Z\0a\x03\x1db\0" + struct.pack("<iHHI", -1, 0, 0, 0)
             + tokenizer
         )
         sessions = []
@@ -122,18 +123,19 @@ def main():
 
             sid, directory = sessions[1]
             with (directory / "history.tokens").open("r+b") as history:
-                history.truncate((32768 + 1) * 4)
+                history.truncate((32768 + 2) * 4)
                 history.seek(32768 * 4)
-                history.write(struct.pack("<I", 0))
+                history.write(struct.pack("<II", 0, 1))
             with (directory / "context.meta").open("r+b") as metadata:
                 metadata.seek(32)
-                metadata.write(struct.pack("<Q", 32769))
+                metadata.write(struct.pack("<Q", 32770))
             sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             sender.connect(str(directory / "output.sock"))
             # Three replies: ended by the model (ETX), cut off (EOT) and failed (CAN),
             # each opened by STX. A frame for another session is ignored.
             sender.send(FRAME.pack(32, int(sid, 16), 0, 0))
             sender.send(FRAME.pack(2, int(sid, 16), 1, 32768))
+            sender.send(FRAME.pack(2, int(sid, 16), 1, 32769))
             sender.send(FRAME.pack(16, int(sid, 16) ^ 1, 151645, 0))
             sender.send(FRAME.pack(16, int(sid, 16), 151645, 0))
             sender.send(FRAME.pack(32, int(sid, 16), 0, 0))
@@ -144,10 +146,11 @@ def main():
             sender.close()
             remaining, error = outputs[1].communicate(timeout=5)
             assert outputs[1].returncode == 0, error
-            assert remaining == b"\x02Z\x03\x02\x04\x02\x18", remaining
+            # Reserved bytes in generated text are escaped as RS byte SUB, also with --color.
+            assert remaining == b"\x02Za\x1e\x03\x1a\x1e\x1d\x1ab\x03\x02\x04\x02\x18", remaining
             assert b"Listening" in error
             assert b"<|im_end|>" not in remaining
-            assert struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), 32)[0] == 32769
+            assert struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), 32)[0] == 32770
             assert not (directory / "output.sock").exists()
             assert outputs[0].poll() is None
 

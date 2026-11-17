@@ -32,7 +32,7 @@ shared history, and small datagrams say which part of it to read.
 | `0x18` | CAN | | message rejected | the backend failed |
 | `0x1A` | SUB | reserved (ends a segment) | | a control token ends |
 | `0x1D` | GS | reserved (control token) | | a control token starts |
-| `0x1E` | RS | reserved (plain text) | | |
+| `0x1E` | RS | reserved (plain text) | | an escaped byte follows |
 | `0x1F` | US | reserved (token ID) | | |
 
 The eight bytes in the first column that have a meaning on the way in (SOH,
@@ -121,7 +121,7 @@ dropped silently, and token ID 0 cannot be written.
 The output frontend writes each reply to standard output as
 
 ```
-reply = STX { text | GS name SUB } ( ETX | EOT | CAN )
+reply = STX { text | GS name SUB | RS byte SUB } ( ETX | EOT | CAN )
 ```
 
 | End byte | Meaning |
@@ -138,8 +138,11 @@ reply = STX { text | GS name SUB } ( ETX | EOT | CAN )
 - Started with `--color`, the output frontend writes those tokens as text in
   ANSI colour escapes (`ESC [ 3x m … ESC [ 0 m`) instead, for reading in a
   terminal. The reply delimiters are the same in both modes.
-- Text is written as the model produced it. A model can in principle generate
-  a framing byte as text, and it is not escaped.
+- A model can generate a reserved byte as ordinary text. Each such byte is
+  written as `RS byte SUB`: after RS, take the next byte as text whatever its
+  value, then expect SUB. The escaped bytes are the eight framing bytes and
+  CAN, so outside these three-byte escapes none of them ever appears in a
+  reply with any meaning but the one in the table above.
 - CAN is best effort. The usual failure mid-reply is losing the output
   socket, and then no end byte can arrive. Treat a stream that stops without
   an end byte as a failed reply.
@@ -213,7 +216,8 @@ reply.
 
 ## Not specified yet
 
-- Framing bytes inside generated text are not escaped.
+- The escape `RS byte SUB` exists only in replies; prompts cannot carry a
+  framing byte at all.
 - The reason for a CAN is only on standard error.
 - There is no way to cancel a reply that is being generated.
 - A client cannot supply its own system prompt or earlier turns; the template

@@ -316,7 +316,8 @@ characters, so a program can drive a session through pipes;
   ended the reply), EOT (it was cut off) or CAN (the backend failed). The
   end-of-sequence token is not printed. Other control tokens the model
   generates, such as `<think>`, are written as GS name SUB, or as coloured
-  text when the output frontend is started with `--color`.
+  text when the output frontend is started with `--color`. A reserved byte
+  in generated text is escaped as RS byte SUB.
 - **Framing bytes** (`\x01`-`\x04`, `\x1A`, `\x1D`-`\x1F`) in user text are
   rejected, never stripped: they could otherwise insert control tokens.
 
