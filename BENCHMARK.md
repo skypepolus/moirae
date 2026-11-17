@@ -47,3 +47,9 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B FP16 | 1438 | 32 | 144.83 | 6.64 | same |
 | 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q8_0 | 1438 | 32 | 208.86 | 8.17 | same |
 | 061f78e | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q4_K_M | 1438 | 32 | 264.64 | 9.43 | same |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B FP16 | 1452 | 32 | 432.24 | 7.36 | serialized, single trial |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B Q8_0 | 1452 | 32 | 481.33 | 14.47 | serialized, single trial |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | Qwen 2.5 32B Q4_K_M | 1452 | 32 | 217.74 | 18.50 | serialized, single trial |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B FP16 | 1438 | 32 | 146.49 | 7.29 | serialized, single trial |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q8_0 | 1438 | 32 | 208.48 | 14.49 | serialized, single trial |
+| 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q4_K_M | 1438 | 32 | 199.10 | 18.52 | serialized, single trial |
