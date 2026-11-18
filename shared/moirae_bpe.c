@@ -413,7 +413,7 @@ int moirae_bpe_tokenize(const void *vocab_map, size_t vocab_size, const char *te
         return fail("Vocabulary file is not an AOT vocabulary.");
     if (vocab->version < 2 || !vocab->off_tokenizer)
         return fail("Vocabulary file predates the BPE tokenizer; regenerate it with "
-                    "tools/qwen_export/convert_vocab_aot.py.");
+                    "../ananke/tools/qwen_export/convert_vocab_aot.py.");
     if (vocab->off_tokenizer > vocab_size - sizeof(TokenizerHeader) || vocab->off_trie >= vocab_size)
         return fail("Vocabulary file is truncated.");
     const uint8_t *base = (const uint8_t *)vocab_map + vocab->off_tokenizer;

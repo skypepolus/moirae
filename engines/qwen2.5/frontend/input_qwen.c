@@ -19,7 +19,7 @@ int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 
 /*
- * Control characters of the prompt transport (PROTOCOL.md).
+ * Control characters of the prompt transport (ananke/docs/PROTOCOL.md).
  *
  * Inside the frontend a prompt is a message STX ... ETX whose segments start
  * with GS (a control token by name), RS (plain text) or US (a token ID in

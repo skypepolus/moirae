@@ -9,7 +9,7 @@
 
 /*
  * Tokenizes UTF-8 text with the pre-tokenizer rules and BPE merges stored in a
- * version 2 AOT vocabulary (see tools/qwen_export/bpe_tokenizer_aot.py).
+ * version 2 AOT vocabulary (see ../ananke/tools/qwen_export/bpe_tokenizer_aot.py).
  * Returns the number of tokens written, or -1 after printing an error.
  * Uses static working memory: not reentrant.
  */

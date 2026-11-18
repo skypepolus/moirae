@@ -29,7 +29,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 
 * **Multi-Process Isolation**: Input tokenizer, backend engine, and output detokenizer communicate with session metadata and UDS POD notifications.
-* **Framed Transport**: Prompts and replies are framed with ASCII control characters (STX/ETX, ACK/NAK/CAN), so a program can drive a session through pipes; see [PROTOCOL.md](PROTOCOL.md).
+* **Framed Transport**: Prompts and replies are framed with ASCII control characters (STX/ETX, ACK/NAK/CAN), so a program can drive a session through pipes; see [PROTOCOL.md](../ananke/docs/PROTOCOL.md).
 
 
 
@@ -84,7 +84,7 @@ The repository is structured to isolate model-specific execution logic while sha
 
 ```text
  ARCHITECTURE.md          # Architectural specification & session layout
- PROTOCOL.md              # Prompt and reply framing; frames between the processes
+ (PROTOCOL.md and the AOT converters now live in ../ananke)
  PERFORMANCE.md           # Measurements and lessons
  PHASE.md                 # Development roadmap & milestone checklists
  README.md                # Project landing page & per-model instructions
@@ -116,8 +116,7 @@ The repository is structured to isolate model-specific execution logic while sha
      bitnet/                  # Ternary weights: BitNet b1.58, Falcon3 1.58bit
  tools/                   # Converters to AOT files, quantizer, session tools
      moirae_quantize.c    # FP16 AOT -> Q4_K_M
-     qwen_export/         # Vocabulary converter, reference capture, 32B converters
-     *_export/            # Per-engine weight converters
+     (converters: ../ananke/tools/*_export)
  tests/                   # Verification
      test_greedy_oracle.py    # Every engine against reference token IDs
      test_bpe_tokenizer.py    # Tokenizer against the reference library
@@ -343,7 +342,7 @@ of three terminal instances:
 
 The frontends of every model frame prompts and replies with ASCII control
 characters, so a program can drive a session through pipes;
-[PROTOCOL.md](PROTOCOL.md) is the specification. In short:
+[PROTOCOL.md](../ananke/docs/PROTOCOL.md) is the specification. In short:
 
 - **Prompts.** `--prompt "<text>"`, or without it `STX text ETX` on standard
   input: one message, or several after a leading SOH until EOT. Each prompt
@@ -1183,7 +1182,7 @@ priorities.
 * [ARCHITECTURE.md](ARCHITECTURE.md) — System design, precision variants, and Metal execution paths.
 * [PHASE.md](PHASE.md) — Development roadmap and current performance follow-up.
 * [PERFORMANCE.md](PERFORMANCE.md) — Benchmark results, lessons, and optimization priorities.
-* [PROTOCOL.md](PROTOCOL.md) — Prompt and reply framing, ACK/NAK/CAN, and the frames between the processes.
+* [PROTOCOL.md](../ananke/docs/PROTOCOL.md) — Prompt and reply framing, ACK/NAK/CAN, and the frames between the processes.
 
 
 

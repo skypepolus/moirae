@@ -2,7 +2,8 @@
 
 SDKROOT = $(shell xcrun --sdk macosx --show-sdk-path)
 CC = xcrun --sdk macosx clang
-CFLAGS = -Wall -O3 -I./include -isysroot $(SDKROOT) -fobjc-arc
+ANANKE ?= ../ananke
+CFLAGS = -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal
 
 # Sampling is fixed at compile time. Empty uses each model's defaults (see the
@@ -202,7 +203,7 @@ deepseek_v2_all: deepseek_v2_kernels deepseek_v2_contract deepseek_v2_backend de
 test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2_config.h | $(DEEPSEEK_V2_FP16_DIR)
 	$(CC) $(CFLAGS) $< -o $(DEEPSEEK_V2_BUILD_DIR)/test_deepseek_v2_contract
 	$(DEEPSEEK_V2_BUILD_DIR)/test_deepseek_v2_contract
-	python3 tests/test_convert_deepseek_v2_safetensors_aot.py
+	cd $(ANANKE) && python3 tests/test_convert_deepseek_v2_safetensors_aot.py
 
 # Requires the local AOT weights, vocabulary and oracles captured by
 # tools/deepseek_v2_export/capture_hf_oracle.py.
@@ -298,7 +299,7 @@ kanana_all: kanana_kernels kanana_contract kanana_backend kanana_session_create 
 test_kanana_contract: tests/test_kanana_contract.c include/kanana_config.h | $(KANANA_FP16_DIR)
 	$(CC) $(CFLAGS) $< -o $(KANANA_BUILD_DIR)/test_kanana_contract
 	$(KANANA_BUILD_DIR)/test_kanana_contract
-	python3 tests/test_convert_kanana_safetensors_aot.py
+	cd $(ANANKE) && python3 tests/test_convert_kanana_safetensors_aot.py
 
 # Requires the local AOT weights, vocabulary and oracles captured by
 # tools/kanana_export/capture_hf_oracle.py.

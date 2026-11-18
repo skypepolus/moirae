@@ -81,7 +81,7 @@ def random_strings(count, seed):
 def file_chunks(seed):
     rng = random.Random(seed)
     paths = [ROOT / name for name in ("README.md", "PERFORMANCE.md", "Makefile")]
-    for pattern in ("shared/*.c", "tools/qwen_export/*.py", "engines/qwen2.5/frontend/*.c",
+    for pattern in ("shared/*.c", "../ananke/tools/qwen_export/*.py", "engines/qwen2.5/frontend/*.c",
                     "engines/deepseek-v2-lite-chat/kernels/*.metal"):
         paths += sorted(ROOT.glob(pattern))
     paths += [Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/README.md")))]
@@ -108,7 +108,7 @@ def check(tokenizer_path, texts, workdir):
     name = tokenizer_path.parent.name
     vocab = workdir / f"{name}.bin"
     subprocess.run(
-        [sys.executable, ROOT / "tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
+        [sys.executable, ROOT / "../ananke/tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
          "--output", vocab, "--control-tokens-output", workdir / f"{name}_tokens.c"],
         check=True, stdout=subprocess.DEVNULL)
     reference = Tokenizer.from_file(str(tokenizer_path))

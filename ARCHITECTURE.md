@@ -7,7 +7,7 @@ A multi-process, low-latency LLM inference engine written in C and Metal, design
 This document describes the design through its first engine, Qwen 2.5 32B.
 The same three-process layout, session files and AOT formats serve every
 later model; the [README](README.md#supported-models) lists them, and
-[PROTOCOL.md](PROTOCOL.md) specifies how prompts and replies are framed and
+[PROTOCOL.md](../ananke/docs/PROTOCOL.md) specifies how prompts and replies are framed and
 what the processes send each other.
 
 ## 1. System Overview
