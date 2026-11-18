@@ -3,6 +3,7 @@
 SDKROOT = $(shell xcrun --sdk macosx --show-sdk-path)
 CC = xcrun --sdk macosx clang
 ANANKE ?= ../ananke
+PREFIX ?= $(HOME)/.moirae
 CFLAGS = -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal
 
@@ -87,7 +88,7 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache \
 	qwen_session_create qwen_session_status qwen_shutdown \
 	qwen_input_frontend qwen_output_frontend qwen_kernels \
-	qwen_kernels_fp16 qwen_kernels_q8_0 clean
+	qwen_kernels_fp16 qwen_kernels_q8_0 install uninstall clean
 
 all: qwen_all
 
@@ -1021,6 +1022,23 @@ qwen_kernels_fp16: $(FP16_DIR)/qwen_kernels.metallib
 qwen_kernels_q8_0: $(Q8_0_DIR)/qwen_kernels.metallib
 
 qwen_kernels: qwen_kernels_fp16
+
+# Copies what is already built (never builds) from build/<model>/... to
+# $(PREFIX)/bin/<model>/..., next to the AOT weights. Backends load their
+# .metallib from the directory of their own executable.
+install:
+	@test -d build || { echo "nothing to install: run a build target first"; exit 1; }
+	@cd build && find . -mindepth 2 -type f \( -perm -u+x -o -name '*.metallib' \) \
+		! -name 'test_*' | while read -r f; do \
+		mkdir -p "$(PREFIX)/bin/$$(dirname "$$f")"; \
+		if [ -x "$$f" ]; then mode=755; else mode=644; fi; \
+		install -m $$mode "$$f" "$(PREFIX)/bin/$$f" && echo "installed $(PREFIX)/bin/$${f#./}"; \
+	done
+
+# Removes only the files `make install` would write; AOT weights stay.
+uninstall:
+	@cd build && find . -mindepth 2 -type f \( -perm -u+x -o -name '*.metallib' \) \
+		! -name 'test_*' | while read -r f; do rm -f "$(PREFIX)/bin/$$f"; done
 
 clean:
 	rm -f $(BUILD_DIR)/*.air $(BUILD_DIR)/*.metallib

@@ -5,6 +5,7 @@
 #import <dispatch/dispatch.h>
 #include "qwen_cpu_q4_dequant.h"
 #endif
+#include "moirae_paths.h"
 #include <stdlib.h>
 #include <string.h>
 #include "metal_bridge.h"
@@ -153,6 +154,8 @@ int metal_build_pipelines(const char* metallib_path) {
                       qwen_weight_supports_metal4;
     const char* selected_metallib_path = use_metal4 ? qwen_metallib_metal4_path : metallib_path;
     NSError* error = nil;
+    char resolved[PATH_MAX];
+    selected_metallib_path = moirae_resource_path(selected_metallib_path, resolved, sizeof resolved);
     NSString* path = [NSString stringWithUTF8String:selected_metallib_path];
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
     if (!lib) {

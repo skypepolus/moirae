@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "moirae_paths.h"
 #include "bitnet_metal.h"
 
 static id<MTLDevice> device;
@@ -24,7 +25,8 @@ int bn_metal_init(const char *path) {
     if (!device) return -1;
     queue = [device newCommandQueue];
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]]
+    char resolved[PATH_MAX];
+    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:moirae_resource_path(path, resolved, sizeof resolved)]]
                                              error:&error];
     if (!lib) { NSLog(@"[BitNet] Cannot load Metal library: %@", error); return -1; }
     for (int k = 0; k < BN_KERNELS; ++k) {

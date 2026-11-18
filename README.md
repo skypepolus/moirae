@@ -125,6 +125,22 @@ The repository is structured to isolate model-specific execution logic while sha
 
 ```
 
+## Installing under `~/.moirae`
+
+`make install` copies what is already built (it never builds) from
+`build/<model>/...` to `~/.moirae/bin/<model>/...`, next to the AOT weights:
+backends, frontends, session tools and `.metallib` kernels. Backends load their
+kernels from the directory of their own executable, so installed programs run
+from any directory.
+
+```sh
+make qwen_session_create qwen_shutdown qwen_backend_q4_k_m qwen_input_frontend qwen_output_frontend
+make install                # PREFIX defaults to $(HOME)/.moirae
+make uninstall              # removes only those files; weights stay
+```
+
+Use `PREFIX=/some/dir` to install elsewhere (files go under `$(PREFIX)/bin`).
+
 ## Quick Start (Qwen Inference)
 
 The quick start runs the Qwen tokenizer, IPC pipeline, Metal inference backend, and output detokenizer. The backend requires the AOT vocabulary and matching FP16, Q8_0, or Q4_K_M weights.

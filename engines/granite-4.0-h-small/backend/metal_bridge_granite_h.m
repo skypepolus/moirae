@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "moirae_paths.h"
 #include "granite_h_config.h"
 #include "granite_h_metal.h"
 
@@ -57,7 +58,8 @@ int gh_metal_init(const char *path) {
     if (!device) return -1;
     queue = [device newCommandQueue];
     NSError *error = nil;
-    NSString *base = [NSString stringWithUTF8String:path];
+    char resolved[PATH_MAX];
+    NSString *base = [NSString stringWithUTF8String:moirae_resource_path(path, resolved, sizeof resolved)];
     id<MTLLibrary> lib = nil;
     /* The Metal 4 build of the same kernels adds the tensor GEMM used by batched prefill. */
     if ([device supportsFamily:(MTLGPUFamily)5002] && !getenv("MOIRAE_GRANITE_H_DISABLE_METAL4")) {
