@@ -11,6 +11,7 @@
 #include "qwen_model_config.h"
 #include "moirae_bpe.h"
 #include "moirae_wire.h"
+#include "moirae_chat_templates.h"
 
 // External declarations from shared utilities
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
@@ -80,101 +81,50 @@ static SubmitResult submit_prompt(uint64_t session_id, void* vocab_map, size_t v
 #if MOIRAE_FALCON3_CHAT_TEMPLATE
     /* Falcon3's role markers are ordinary text, not control tokens, and it has no BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1E""<|user|>\n%s\n<|assistant|>\n""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_FALCON3, prompt);
 #elif MOIRAE_BITNET_CHAT_TEMPLATE
     /* BitNet's template has no role tokens; BOS is added as in the model card's usage. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|begin_of_text|>""\x1A"
-            "\x1E""User: %s""\x1A" "\x1D""<|eot_id|>""\x1A"
-            "\x1E""Assistant: ""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_BITNET, prompt);
 #elif MOIRAE_JAMBA_CHAT_TEMPLATE
     /* Jamba v0.1 is a base model with no chat template: the text is continued after BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|startoftext|>""\x1A" "\x1E""%s""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_JAMBA, prompt);
 #elif MOIRAE_ZAMBA2_CHAT_TEMPLATE
     /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_ZAMBA2, prompt);
 #elif MOIRAE_MISTRAL_CHAT_TEMPLATE
     /* Mistral v3 instruct layout: <s>[INST] user text [/INST]. The tokenizer puts
      * the space before the text; none follows it. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<s>""\x1A" "\x1D""[INST]""\x1A" "\x1E""%s""\x1A" "\x1D""[/INST]""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_MISTRAL, prompt);
 #elif MOIRAE_GRANITE_H_CHAT_TEMPLATE
     /* Granite 4.0 role markers with the default system message from the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|start_of_role|>""\x1A" "\x1E""system""\x1A" "\x1D""<|end_of_role|>""\x1A"
-            "\x1E""You are a helpful assistant. Please ensure responses are professional, accurate, and safe.""\x1A"
-            "\x1D""<|end_of_text|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|start_of_role|>""\x1A" "\x1E""user""\x1A" "\x1D""<|end_of_role|>""\x1A"
-            "\x1E""%s""\x1A" "\x1D""<|end_of_text|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|start_of_role|>""\x1A" "\x1E""assistant""\x1A" "\x1D""<|end_of_role|>""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_GRANITE_H, prompt);
 #elif MOIRAE_GRANITE_CHAT_TEMPLATE
     /* ChatML with the empty system block the model's chat template always emits. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|im_start|>""\x1A" "\x1E""system\n""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
 #if MOIRAE_GRANITE_THINKING
-            "\x1D""<think>""\x1A" "\x1E""\n""\x1A"
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            MOIRAE_CHAT_TEMPLATE_GRANITE_THINKING, prompt);
 #else
-            "\x1D""<think>""\x1A" "\x1D""</think>""\x1A"
+    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+            MOIRAE_CHAT_TEMPLATE_GRANITE "\x1D""</think>""\x1A" "\x03", prompt);
 #endif
-            "\x03",
-            prompt);
 #elif MOIRAE_KANANA_CHAT_TEMPLATE
     /* ChatML without a default system message, as in the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A"
-            "\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_KANANA, prompt);
 #elif MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<｜begin▁of▁sentence｜>""\x1A"
-            "\x1E""User: %s\n\n""\x1A"
-            "\x1E""Assistant:""\x1A"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_DEEPSEEK_V2, prompt);
 #elif MOIRAE_DEEPSEEK_CHAT_TEMPLATE
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-            "\x02"
-            "\x1D""<｜begin▁of▁sentence｜>""\x1A"
-            "\x1D""<｜User｜>""\x1A" "\x1E""%s""\x1A"
-            "\x1D""<｜Assistant｜>""\x1A"
-            "\x1D""<think>""\x1A" "\x1E""\n"
-            "\x03",
-            prompt);
+            MOIRAE_CHAT_TEMPLATE_DEEPSEEK, prompt);
 #else
     int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
-			"\x02"
-			"\x1D""<|im_start|>""\x1A" "\x1E""system\nYou are a helpful assistant.""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A" 
-			"\x1D""<|im_start|>""\x1A" "\x1E""user\n%s""\x1A" "\x1D""<|im_end|>""\x1A" "\x1E""\n""\x1A" 
-			"\x1D""<|im_start|>""\x1A" "\x1E""assistant\n""\x1A"
-			"\x03",
-			prompt);
+            MOIRAE_CHAT_TEMPLATE_QWEN, prompt);
 #endif
     if (formatted_prompt_len < 0 || (size_t)formatted_prompt_len >= sizeof(formatted_prompt)) {
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
