@@ -1,5 +1,8 @@
 # High-Performance Bare-Metal LLM Engine for Apple Silicon UMA
 
+This document covers Moirae's engine implementation. The
+[umbrella architecture](https://github.com/skypepolus/myth-of-er/blob/main/ARCHITECTURE.md)
+defines the cross-project boundaries.
 
 
 A multi-process, low-latency LLM inference engine written in C and Metal, designed specifically for rapid sequential execution and frontend-multiplexed orchestration on Apple Silicon (M5 Max, 128 GB UMA, 8 TB NVMe SSD).
@@ -7,8 +10,9 @@ A multi-process, low-latency LLM inference engine written in C and Metal, design
 This document describes the design through its first engine, Qwen 2.5 32B.
 The same three-process layout, session files and AOT formats serve every
 later model; the [README](README.md#supported-models) lists them, and
-[PROTOCOL.md](../ananke/docs/PROTOCOL.md) specifies how prompts and replies are framed and
-what the processes send each other.
+[PROTOCOL.md](https://github.com/skypepolus/ananke/blob/main/docs/PROTOCOL.md)
+specifies how prompts and replies are framed and what the processes send each
+other.
 
 ## 1. System Overview
 
