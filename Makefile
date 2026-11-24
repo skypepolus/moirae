@@ -92,6 +92,24 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 
 all: qwen_all
 
+.PHONY: minilm test_minilm
+minilm: build/minilm/minilm build/minilm/minilm.metallib
+
+test_minilm: minilm
+	python3 tests/test_minilm.py
+
+build/minilm:
+	mkdir -p $@
+
+build/minilm/minilm: engines/minilm/minilm.m | build/minilm
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+build/minilm/minilm.air: engines/minilm/minilm.metal | build/minilm
+	xcrun -sdk macosx metal -O3 -c $< -o $@
+
+build/minilm/minilm.metallib: build/minilm/minilm.air
+	xcrun -sdk macosx metallib $< -o $@
+
 qwen_all: prep qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
 	qwen_input_frontend qwen_output_frontend qwen_session_create qwen_session_status qwen_shutdown
 

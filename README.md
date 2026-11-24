@@ -47,6 +47,27 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 ## Supported models
 
+Moirae also provides a separate `all-MiniLM-L6-v2` FP32 Metal embedding
+backend. It is not a text-generation engine and does not use the framed
+generation protocol. Build it with `make minilm`; convert its weights with
+`../ananke/tools/minilm_export/convert_safetensors_aot.py`. The command
+`build/minilm/minilm --weights WEIGHTS --library build/minilm/minilm.metallib`
+reads repeated little-endian frames of a `uint32` token count followed by that
+many `uint32` token IDs (1–256 IDs, each below 30522). Each response is 384
+little-endian FP32 L2-normalized values. EOF ends the process; invalid frames,
+weights, or Metal failures are reported on stderr with a nonzero exit status.
+The AOT header binds the source Safetensors hash and includes a truncated
+SHA-256 checksum of the converted payload.
+Tokenization remains the caller's responsibility. See Moirai's semantic
+search instructions for an integrated example. The backend copies FP32
+weights into a Metal buffer and is not covered by the generation-engine
+zero-copy or quantization claims below.
+
+To run the native parity and protocol tests, set `MOIRAE_MINILM_MODEL` to the
+local model directory and `MOIRAE_MINILM_WEIGHTS` to its converted AOT file,
+then run `tests/test_minilm.py` with the optional Sentence Transformers
+dependencies installed.
+
 | Model | Architecture | Engine (`engines/`) | Build target | Precisions | Context |
 | --- | --- | --- | --- | --- | ---: |
 | Qwen 2.5 32B | dense, grouped-query attention | `qwen2.5` | `qwen_all` | FP16, Q8_0, Q4_K_M | 32K |
