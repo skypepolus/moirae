@@ -43,8 +43,36 @@ class MiniLMTests(unittest.TestCase):
         self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
         self.assertGreater(float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
 
+    def test_native_batch_matches_individual_frames(self):
+        texts = ["The feline sleeps on a couch.", "A cat rests on a sofa.",
+                 "A much longer sentence " * 20, "A short sentence."]
+        sequences = [self.model.tokenizer(text, add_special_tokens=True)["input_ids"]
+                     for text in texts]
+        batch = bytearray(struct.pack("<II", 0, len(sequences)))
+        for ids in sequences:
+            batch.extend(struct.pack("<%dI" % (len(ids) + 1), len(ids), *ids))
+        batched = subprocess.run(
+            self.command, input=bytes(batch), capture_output=True, timeout=120)
+        self.assertEqual(batched.returncode, 0, batched.stderr.decode())
+        expected = self.model.encode(
+            texts, normalize_embeddings=True, show_progress_bar=False)
+        actual = self.np.frombuffer(batched.stdout, dtype="<f4").reshape(len(texts), 384)
+        self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
+        self.assertGreater(float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
+
+        individual = []
+        for ids in sequences:
+            frame = struct.pack("<%dI" % (len(ids) + 1), len(ids), *ids)
+            result = subprocess.run(
+                self.command, input=frame, capture_output=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            individual.append(self.np.frombuffer(result.stdout, dtype="<f4"))
+        self.assertLess(float(self.np.max(self.np.abs(actual - self.np.stack(individual)))),
+                        1e-5)
+
     def test_invalid_frames_and_weights_fail(self):
-        for frame in (struct.pack("<I", 0), struct.pack("<I", 257),
+        for frame in (struct.pack("<II", 0, 0), struct.pack("<II", 0, 17),
+                      struct.pack("<I", 257),
                       struct.pack("<II", 1, 30522), struct.pack("<I", 2) + b"\x01"):
             result = subprocess.run(self.command, input=frame, capture_output=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)

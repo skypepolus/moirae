@@ -9,8 +9,9 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { H = 384, F = 1536, LAYERS = 6, VOCAB = 30522, MAX_TOKENS = 256 };
-typedef struct { uint32_t tokens, input, output, residual; } Shape;
+enum { H = 384, F = 1536, LAYERS = 6, VOCAB = 30522, MAX_TOKENS = 256,
+       MAX_BATCH = 16, MAX_PADDED_TOKENS = MAX_BATCH * MAX_TOKENS };
+typedef struct { uint32_t tokens, input, output, residual, stride, batch; } Shape;
 typedef struct {
     NSUInteger qw, qb, kw, kb, vw, vb, aw, ab, an, anb, iw, ib, ow, ob, on, onb;
 } Layer;
@@ -101,21 +102,21 @@ static void dispatch(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipeline
 
 static void dense(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state,
                   id<MTLBuffer> x, id<MTLBuffer> weights, NSUInteger w, NSUInteger b,
-                  id<MTLBuffer> output, uint32_t n, uint32_t input, uint32_t out) {
-    Shape shape = { n, input, out, 0 };
+                  id<MTLBuffer> output, uint32_t tokens, uint32_t input, uint32_t out) {
+    Shape shape = { tokens, input, out, 0, 0, 1 };
     [encoder setBuffer:x offset:0 atIndex:0];
     [encoder setBuffer:weights offset:w atIndex:1];
     [encoder setBuffer:weights offset:b atIndex:2];
     [encoder setBuffer:output offset:0 atIndex:3];
     [encoder setBytes:&shape length:sizeof(shape) atIndex:4];
-    dispatch(encoder, state, (NSUInteger)n * out);
+    dispatch(encoder, state, (NSUInteger)tokens * out);
 }
 
 static void norm(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> state,
                  id<MTLBuffer> x, id<MTLBuffer> residual, id<MTLBuffer> weights,
                  NSUInteger gain, NSUInteger bias, id<MTLBuffer> output, uint32_t n,
                  uint32_t use_residual) {
-    Shape shape = { n, 0, 0, use_residual };
+    Shape shape = { n, 0, 0, use_residual, 0, 1 };
     [encoder setBuffer:x offset:0 atIndex:0];
     [encoder setBuffer:residual offset:0 atIndex:1];
     [encoder setBuffer:weights offset:gain atIndex:2];
@@ -158,35 +159,79 @@ int main(int argc, char **argv) {
         if (!embed || !dense_state || !norm_state || !attention || !gelu || !pool) return 1;
         id<MTLBuffer> weights = [device newBufferWithBytes:data.bytes length:data.length
                                                   options:MTLResourceStorageModeShared];
-        id<MTLBuffer> ids = [device newBufferWithLength:MAX_TOKENS * sizeof(uint32_t)
+        id<MTLBuffer> ids = [device newBufferWithLength:MAX_PADDED_TOKENS * sizeof(uint32_t)
                                                 options:MTLResourceStorageModeShared];
-        NSUInteger hidden_size = MAX_TOKENS * H * sizeof(float);
+        id<MTLBuffer> lengths = [device newBufferWithLength:MAX_BATCH * sizeof(uint32_t)
+                                                     options:MTLResourceStorageModeShared];
+        NSUInteger hidden_size = MAX_PADDED_TOKENS * H * sizeof(float);
         id<MTLBuffer> x = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
         id<MTLBuffer> tmp = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
         id<MTLBuffer> y = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
         id<MTLBuffer> q = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
         id<MTLBuffer> k = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
         id<MTLBuffer> v = [device newBufferWithLength:hidden_size options:MTLResourceStorageModeShared];
-        id<MTLBuffer> ff = [device newBufferWithLength:MAX_TOKENS * F * sizeof(float)
+        id<MTLBuffer> ff = [device newBufferWithLength:MAX_PADDED_TOKENS * F * sizeof(float)
                                                options:MTLResourceStorageModeShared];
-        id<MTLBuffer> pooled = [device newBufferWithLength:H * sizeof(float)
+        id<MTLBuffer> pooled = [device newBufferWithLength:MAX_BATCH * H * sizeof(float)
                                                    options:MTLResourceStorageModeShared];
-        if (!weights || !ids || !x || !tmp || !y || !q || !k || !v || !ff || !pooled) {
+        if (!weights || !ids || !lengths || !x || !tmp || !y || !q || !k || !v || !ff || !pooled) {
             fprintf(stderr, "minilm: Metal buffer allocation failed\n"); return 1;
         }
         for (;;) {
             @autoreleasepool {
-                uint32_t n;
-                int status = read_exact(STDIN_FILENO, &n, sizeof(n));
+                uint32_t first, batch, stride = 0, n = 0;
+                int status = read_exact(STDIN_FILENO, &first, sizeof(first));
                 if (status == 0) return 0;
-                if (status < 0 || n < 1 || n > MAX_TOKENS ||
-                    read_exact(STDIN_FILENO, ids.contents, n * sizeof(uint32_t)) != 1) {
+                if (status < 0) {
                     fprintf(stderr, "minilm: malformed token frame\n"); return 1;
                 }
-                for (uint32_t i = 0; i < n; ++i)
-                    if (((uint32_t *)ids.contents)[i] >= VOCAB) {
-                        fprintf(stderr, "minilm: token ID outside vocabulary\n"); return 1;
+                if (first == 0) {
+                    if (read_exact(STDIN_FILENO, &batch, sizeof(batch)) != 1 ||
+                        batch < 1 || batch > MAX_BATCH) {
+                        fprintf(stderr, "minilm: invalid batch size\n"); return 1;
                     }
+                } else {
+                    batch = 1;
+                    ((uint32_t *)lengths.contents)[0] = first;
+                }
+                uint32_t *length_values = (uint32_t *)lengths.contents;
+                uint32_t *id_values = (uint32_t *)ids.contents;
+                for (uint32_t b = 0; b < batch; ++b) {
+                    if (first == 0 &&
+                        read_exact(STDIN_FILENO, &length_values[b],
+                                   sizeof(length_values[b])) != 1) {
+                        fprintf(stderr, "minilm: malformed batch lengths\n"); return 1;
+                    }
+                    uint32_t count = length_values[b];
+                    if (count < 1 || count > MAX_TOKENS) {
+                        fprintf(stderr, "minilm: invalid token count in batch\n"); return 1;
+                    }
+                    if (read_exact(STDIN_FILENO, &id_values[b * MAX_TOKENS],
+                                   count * sizeof(uint32_t)) != 1) {
+                        fprintf(stderr, "minilm: malformed token batch\n"); return 1;
+                    }
+                    if (count > stride) stride = count;
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (id_values[b * MAX_TOKENS + i] >= VOCAB) {
+                            fprintf(stderr, "minilm: token ID outside vocabulary\n"); return 1;
+                        }
+                }
+                for (uint32_t b = 1; b < batch; ++b) {
+                    memmove(id_values + b * stride, id_values + b * MAX_TOKENS,
+                            length_values[b] * sizeof(uint32_t));
+                }
+                n = batch * stride;
+                for (uint32_t b = 0; b < batch; ++b) {
+                    for (uint32_t i = length_values[b]; i < stride; ++i)
+                        id_values[b * stride + i] = 0;
+                }
+                uint32_t shape_stride = stride;
+                Shape batch_shape = {n, 0, 0, 0, shape_stride, batch};
+                for (uint32_t b = 0; b < batch; ++b) {
+                    if (length_values[b] > stride) {
+                        fprintf(stderr, "minilm: invalid batch stride\n"); return 1;
+                    }
+                }
                 id<MTLCommandBuffer> command = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
                 if (!command || !encoder) {
@@ -198,6 +243,7 @@ int main(int argc, char **argv) {
                 [encoder setBuffer:weights offset:o.type atIndex:3];
                 [encoder setBuffer:tmp offset:0 atIndex:4];
                 [encoder setBytes:&n length:sizeof(n) atIndex:5];
+                [encoder setBytes:&shape_stride length:sizeof(shape_stride) atIndex:6];
                 dispatch(encoder, embed, (NSUInteger)n * H);
                 norm(encoder, norm_state, tmp, tmp, weights, o.norm, o.norm_bias, x, n, 0);
                 for (int i = 0; i < LAYERS; ++i) {
@@ -209,7 +255,8 @@ int main(int argc, char **argv) {
                     [encoder setBuffer:k offset:0 atIndex:1];
                     [encoder setBuffer:v offset:0 atIndex:2];
                     [encoder setBuffer:tmp offset:0 atIndex:3];
-                    [encoder setBytes:&n length:sizeof(n) atIndex:4];
+                    [encoder setBuffer:lengths offset:0 atIndex:4];
+                    [encoder setBytes:&batch_shape length:sizeof(batch_shape) atIndex:5];
                     dispatch(encoder, attention, (NSUInteger)n * 12);
                     dense(encoder, dense_state, tmp, weights, p.aw, p.ab, y, n, H, H);
                     norm(encoder, norm_state, y, x, weights, p.an, p.anb, tmp, n, 1);
@@ -223,8 +270,9 @@ int main(int argc, char **argv) {
                 }
                 [encoder setBuffer:x offset:0 atIndex:0];
                 [encoder setBuffer:pooled offset:0 atIndex:1];
-                [encoder setBytes:&n length:sizeof(n) atIndex:2];
-                dispatch(encoder, pool, H);
+                [encoder setBuffer:lengths offset:0 atIndex:2];
+                [encoder setBytes:&batch_shape length:sizeof(batch_shape) atIndex:3];
+                dispatch(encoder, pool, (NSUInteger)batch * H);
                 [encoder endEncoding];
                 [command commit];
                 [command waitUntilCompleted];
@@ -234,14 +282,18 @@ int main(int argc, char **argv) {
                     return 1;
                 }
                 float *result = pooled.contents;
-                double length = 0;
-                for (int i = 0; i < H; ++i) length += (double)result[i] * result[i];
-                if (!isfinite(length) || length <= 0) {
-                    fprintf(stderr, "minilm: invalid embedding magnitude\n"); return 1;
+                for (uint32_t b = 0; b < batch; ++b) {
+                    double length = 0;
+                    for (int i = 0; i < H; ++i)
+                        length += (double)result[b * H + i] * result[b * H + i];
+                    if (!isfinite(length) || length <= 0) {
+                        fprintf(stderr, "minilm: invalid embedding magnitude\n"); return 1;
+                    }
+                    length = sqrt(length);
+                    for (int i = 0; i < H; ++i)
+                        result[b * H + i] = (float)(result[b * H + i] / length);
                 }
-                length = sqrt(length);
-                for (int i = 0; i < H; ++i) result[i] = (float)(result[i] / length);
-                if (write_exact(STDOUT_FILENO, result, H * sizeof(float)) < 0) {
+                if (write_exact(STDOUT_FILENO, result, batch * H * sizeof(float)) < 0) {
                     fprintf(stderr, "minilm: cannot write embedding\n"); return 1;
                 }
             }

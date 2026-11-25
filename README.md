@@ -68,6 +68,41 @@ local model directory and `MOIRAE_MINILM_WEIGHTS` to its converted AOT file,
 then run `tests/test_minilm.py` with the optional Sentence Transformers
 dependencies installed.
 
+Moirai additionally uses `deepset/tinyroberta-squad2` as an optional local
+extractive question-answering model to verify semantic history answers. Moirae
+owns the local model asset layout for both auxiliary Python models. Install
+the pinned checkpoints under `~/.moirae/models` with an environment that has
+`huggingface-hub`:
+
+```bash
+make auxiliary_models PYTHON=../moirai/.venv-vector/bin/python
+```
+
+The target installs only required files at pinned revisions. Moirae and Moirai
+do not bundle or commit third-party model weights; review the model cards and
+licenses before using them. Runtime inference loads these directories locally
+without network access. Build both native inference processes and convert the
+models into AOT weights with:
+
+```bash
+make auxiliary_native PYTHON=../moirai/.venv-vector/bin/python
+make install
+```
+
+MiniLM accepts legacy single-sequence frames and batched frames: a zero count,
+then the batch size (1–16), then that many `(count, token IDs)` records. Batch
+requests use padded Metal dispatch while attention and pooling mask padded
+tokens per sequence. Moirai's native embedder submits indexing batches in one
+request instead of one process round trip per chunk. On the M5 Max development
+machine, a 16-item short-sequence benchmark improved from about 136 to 177
+embeddings/second; long-sequence throughput is compute-bound and improves more
+modestly.
+
+`~/.moirae/bin/tinyroberta/tinyroberta` accepts framed token IDs and writes
+start/end QA logits. It uses the same isolated Metal process pattern as MiniLM. Moirai
+uses these processes for managed-memory embedding and extractive verification;
+it performs tokenizer and span-offset handling but no model forward pass.
+
 | Model | Architecture | Engine (`engines/`) | Build target | Precisions | Context |
 | --- | --- | --- | --- | --- | ---: |
 | Qwen 2.5 32B | dense, grouped-query attention | `qwen2.5` | `qwen_all` | FP16, Q8_0, Q4_K_M | 32K |

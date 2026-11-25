@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct Shape { uint tokens; uint input; uint output; uint residual; };
+struct Shape { uint tokens; uint input; uint output; uint residual; uint stride; uint batch; };
 
 kernel void embed(device const uint *ids [[buffer(0)]],
                   device const float *word [[buffer(1)]],
@@ -9,10 +9,11 @@ kernel void embed(device const uint *ids [[buffer(0)]],
                   device const float *type [[buffer(3)]],
                   device float *out [[buffer(4)]],
                   constant uint &tokens [[buffer(5)]],
+                  constant uint &stride [[buffer(6)]],
                   uint i [[thread_position_in_grid]]) {
     if (i >= tokens * 384) return;
-    uint t = i / 384, d = i % 384;
-    out[i] = word[ids[t] * 384 + d] + position[i] + type[d];
+    uint t = i / 384, d = i % 384, position_id = t % stride;
+    out[i] = word[ids[t] * 384 + d] + position[position_id * 384 + d] + type[d];
 }
 
 kernel void dense(device const float *input [[buffer(0)]],
@@ -58,28 +59,33 @@ kernel void attention(device const float *q [[buffer(0)]],
                       device const float *k [[buffer(1)]],
                       device const float *v [[buffer(2)]],
                       device float *out [[buffer(3)]],
-                      constant uint &tokens [[buffer(4)]],
+                      device const uint *lengths [[buffer(4)]],
+                      constant Shape &shape [[buffer(5)]],
                       uint index [[thread_position_in_grid]]) {
-    if (index >= tokens * 12) return;
+    if (index >= shape.tokens * 12) return;
     uint t = index / 12, head = index % 12;
+    uint batch = t / shape.stride, position = t % shape.stride;
+    if (position >= lengths[batch] || batch >= shape.batch) return;
     float scores[256];
     float maximum = -INFINITY;
-    for (uint j = 0; j < tokens; ++j) {
+    for (uint j = 0; j < lengths[batch]; ++j) {
         float value = 0.0f;
         for (uint d = 0; d < 32; ++d)
-            value += q[t * 384 + head * 32 + d] * k[j * 384 + head * 32 + d];
+            value += q[t * 384 + head * 32 + d] *
+                     k[(batch * shape.stride + j) * 384 + head * 32 + d];
         scores[j] = value * 0.1767766952966369f;
         maximum = max(maximum, scores[j]);
     }
     float total = 0.0f;
-    for (uint j = 0; j < tokens; ++j) {
+    for (uint j = 0; j < lengths[batch]; ++j) {
         scores[j] = exp(scores[j] - maximum);
         total += scores[j];
     }
     for (uint d = 0; d < 32; ++d) {
         float value = 0.0f;
-        for (uint j = 0; j < tokens; ++j)
-            value += scores[j] * v[j * 384 + head * 32 + d];
+        for (uint j = 0; j < lengths[batch]; ++j)
+            value += scores[j] *
+                     v[(batch * shape.stride + j) * 384 + head * 32 + d];
         out[t * 384 + head * 32 + d] = value / total;
     }
 }
@@ -99,10 +105,13 @@ kernel void gelu(device float *values [[buffer(0)]],
 
 kernel void mean_pool(device const float *input [[buffer(0)]],
                       device float *out [[buffer(1)]],
-                      constant uint &tokens [[buffer(2)]],
-                      uint d [[thread_position_in_grid]]) {
-    if (d >= 384) return;
+                      device const uint *lengths [[buffer(2)]],
+                      constant Shape &shape [[buffer(3)]],
+                      uint index [[thread_position_in_grid]]) {
+    if (index >= shape.batch * 384) return;
+    uint batch = index / 384, d = index % 384;
     float sum = 0.0f;
-    for (uint t = 0; t < tokens; ++t) sum += input[t * 384 + d];
-    out[d] = sum / float(tokens);
+    for (uint t = 0; t < lengths[batch]; ++t)
+        sum += input[(batch * shape.stride + t) * 384 + d];
+    out[index] = sum / float(lengths[batch]);
 }

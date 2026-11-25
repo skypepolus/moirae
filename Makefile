@@ -4,6 +4,7 @@ SDKROOT = $(shell xcrun --sdk macosx --show-sdk-path)
 CC = xcrun --sdk macosx clang
 ANANKE ?= ../ananke
 PREFIX ?= $(HOME)/.moirae
+PYTHON ?= python3
 CFLAGS = -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal
 
@@ -92,11 +93,30 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 
 all: qwen_all
 
-.PHONY: minilm test_minilm
+.PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_models auxiliary_weights \
+	auxiliary_native
 minilm: build/minilm/minilm build/minilm/minilm.metallib
+tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
+
+auxiliary_models:
+	$(PYTHON) tools/install_hf_model.py all --prefix $(PREFIX)
+
+auxiliary_weights: auxiliary_models
+	mkdir -p $(PREFIX)/weights
+	$(PYTHON) $(ANANKE)/tools/minilm_export/convert_safetensors_aot.py \
+		--model-dir $(PREFIX)/models/all-MiniLM-L6-v2 \
+		--output $(PREFIX)/weights/all-MiniLM-L6-v2.aot
+	$(PYTHON) $(ANANKE)/tools/tinyroberta_export/convert_safetensors_aot.py \
+		--model-dir $(PREFIX)/models/deepset-tinyroberta-squad2 \
+		--output $(PREFIX)/weights/deepset-tinyroberta-squad2.aot
+
+auxiliary_native: minilm tinyroberta auxiliary_weights
 
 test_minilm: minilm
 	python3 tests/test_minilm.py
+
+test_tinyroberta: tinyroberta
+	python3 tests/test_tinyroberta.py
 
 build/minilm:
 	mkdir -p $@
@@ -108,6 +128,18 @@ build/minilm/minilm.air: engines/minilm/minilm.metal | build/minilm
 	xcrun -sdk macosx metal -O3 -c $< -o $@
 
 build/minilm/minilm.metallib: build/minilm/minilm.air
+	xcrun -sdk macosx metallib $< -o $@
+
+build/tinyroberta:
+	mkdir -p $@
+
+build/tinyroberta/tinyroberta: engines/tinyroberta/tinyroberta.m | build/tinyroberta
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+build/tinyroberta/tinyroberta.air: engines/tinyroberta/tinyroberta.metal | build/tinyroberta
+	xcrun -sdk macosx metal -O3 -c $< -o $@
+
+build/tinyroberta/tinyroberta.metallib: build/tinyroberta/tinyroberta.air
 	xcrun -sdk macosx metallib $< -o $@
 
 qwen_all: prep qwen_backend_fp16 qwen_backend_q8_0 qwen_backend_q4_k_m \
