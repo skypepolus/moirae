@@ -102,6 +102,8 @@ reference. The target rebuilds the backends for greedy decoding, so run
 ## Directory Structure
 
 The repository is structured to isolate model-specific execution logic while sharing core system primitives.
+The commands below assume the current directory is the Moirae repository and
+Ananke is checked out beside it as `../ananke`.
 
 ```text
  ARCHITECTURE.md          # Architectural specification & session layout
@@ -200,7 +202,7 @@ Convert the five Q4_K_M GGUF shards (with the `gguf` Python package installed)
 using the existing AOT converter:
 
 ```bash
-python3 tools/qwen_export/convert_weights_aot.py \
+python3 ../ananke/tools/qwen_export/convert_weights_aot.py \
     --inputs "$HOME/Models/downloads/huggingface/Qwen2.5-32B-Instruct/qwen2.5-32b-instruct-q4_k_m-000??-of-00005.gguf" \
     --output ~/.moirae/bin/qwen2.5/32b/q4_k_m/qwen_weights_aot.bin
 ```
@@ -336,7 +338,7 @@ unchanged.
 Convert the Qwen 2.5 tokenizer into the zero-allocation 16 KB page-aligned AOT binary format:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
     --input models/qwen2.5-32b/tokenizer.json \
     --output ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin \
     --control-tokens-output engines/qwen2.5/frontend/qwen_tokens.c
@@ -413,17 +415,17 @@ Install the export dependencies, build the DeepSeek targets, then convert the
 downloaded checkpoint:
 
 ```bash
-python3 -m pip install -r tools/qwen_export/requirements.txt
+python3 -m pip install -r ../ananke/tools/qwen_export/requirements.txt
 make deepseek_all
 make deepseek_backend_q8_0
 make deepseek_backend_q4_k_m
 
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
     --input ~/.moirae/models/deepseek-r1-distill-qwen-32b/tokenizer.json \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/qwen_vocab_aot.bin \
     --control-tokens-output engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c
 
-python3 tools/qwen_export/convert_deepseek_safetensors_aot.py \
+python3 ../ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py \
     --input-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/fp16/qwen_weights_aot.bin
 ```
@@ -444,7 +446,7 @@ For trusted GGUF Q8_0 or Q4_K_M weights, convert the selected file into its
 matching AOT directory and launch the matching backend:
 
 ```bash
-python3 tools/qwen_export/convert_weights_aot.py \
+python3 ../ananke/tools/qwen_export/convert_weights_aot.py \
     --inputs ~/.moirae/models/deepseek-r1-distill-qwen-32b/gguf-q8_0/DeepSeek-R1-Distill-Qwen-32B-Q8_0.gguf \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/q8_0/qwen_weights_aot.bin
 
@@ -457,7 +459,7 @@ Capture Hugging Face greedy oracles, then run the real frontends and backend
 against all of them:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine deepseek-r1 \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine deepseek-r1 \
     --model-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/oracles/hello.npz \
     --prompt 'Hello' --max-new-tokens 24
@@ -469,7 +471,7 @@ oracles under `~/.moirae/bin/qwen2.5/32b/oracles`). The Qwen FP16 weights
 should be converted from the original Safetensors checkpoint, not from GGUF:
 
 ```bash
-python3 tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
+python3 ../ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
     --input-dir ~/.moirae/models/qwen2.5-32b-instruct \
     --output ~/.moirae/bin/qwen2.5/32b/fp16/qwen_weights_aot.bin
 ```
@@ -551,12 +553,12 @@ template (`<BOS>User: …\n\nAssistant:`), and compiles MLA/MoE-specific Metal
 kernels. Convert the selected BF16 checkpoint to FP16 AOT:
 
 ```bash
-python3 -m pip install -r tools/deepseek_v2_export/requirements.txt
-python3 tools/deepseek_v2_export/convert_safetensors_aot.py \
+python3 -m pip install -r ../ananke/tools/deepseek_v2_export/requirements.txt
+python3 ../ananke/tools/deepseek_v2_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/deepseek-v2-lite-chat \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/deepseek_v2_weights_aot.bin
 # Keep V2 controls in its dedicated source instead of overwriting Qwen controls.
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/deepseek-v2-lite-chat/tokenizer.json \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/qwen_vocab_aot.bin \
   --control-tokens-output engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c
@@ -570,7 +572,7 @@ one oracle per prompt, then run the real frontends and backend against all of
 them:
 
 ```bash
-python3 tools/deepseek_v2_export/capture_hf_oracle.py \
+python3 ../ananke/tools/deepseek_v2_export/capture_hf_oracle.py \
   --model-dir ~/.moirae/models/deepseek-v2-lite-chat \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 16
@@ -610,11 +612,11 @@ message. The weights are under Kakao's Kanana License, not an open-source
 licence; read it before redistributing or deploying.
 
 ```bash
-python3 -m pip install -r tools/kanana_export/requirements.txt
-python3 tools/kanana_export/convert_safetensors_aot.py \
+python3 -m pip install -r ../ananke/tools/kanana_export/requirements.txt
+python3 ../ananke/tools/kanana_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/kanana_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/kanana-2-30b-a3b-instruct/tokenizer.json \
   --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/qwen_vocab_aot.bin \
   --control-tokens-output engines/kanana-2-30b-a3b/frontend/kanana_tokens.c
@@ -636,7 +638,7 @@ DeepSeek-V2 counterparts do.
 Correctness is checked against Hugging Face greedy decoding:
 
 ```bash
-python3 tools/kanana_export/capture_hf_oracle.py \
+python3 ../ananke/tools/kanana_export/capture_hf_oracle.py \
   --model-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -670,10 +672,10 @@ with the reference on all five oracle prompts, and with the card's value it
 does not.
 
 ```bash
-python3 tools/granite_export/convert_safetensors_aot.py --size 8b \
+python3 ../ananke/tools/granite_export/convert_safetensors_aot.py --size 8b \
   --input-dir ~/.moirae/models/granite-4.2-8b \
   --output ~/.moirae/bin/granite-4.2/8b/fp16/qwen_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/granite-4.2-8b/tokenizer.json \
   --output ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.2/frontend/granite_tokens.c
@@ -703,7 +705,7 @@ not implemented.
 Correctness is checked against Hugging Face greedy decoding in thinking mode:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine granite \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine granite \
   --model-dir ~/.moirae/models/granite-4.2-8b \
   --output ~/.moirae/bin/granite-4.2/8b/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -729,11 +731,11 @@ Its FP16 weights are 141 GB, more than this machine's memory, so FP16 is only
 an intermediate file for the quantizer:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/deepseek-r1-distill-llama-70b/tokenizer.json \
   --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.2/frontend/r1_llama_tokens.c
-python3 tools/granite_export/convert_large_aot.py --model r1-llama-70b \
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model r1-llama-70b \
   --input-dir ~/.moirae/models/deepseek-r1-distill-llama-70b \
   --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/fp16/qwen_weights_aot.bin
 make moirae_quantize r1_llama_70b_all
@@ -791,7 +793,7 @@ output unchanged, and the engine is built for that width.
 ```bash
 mkdir -p ~/.moirae/bin/qwen2.5/72b
 cp ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin ~/.moirae/bin/qwen2.5/72b/
-python3 tools/granite_export/convert_large_aot.py --model qwen-72b \
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model qwen-72b \
   --input-dir ~/.moirae/models/qwen2.5-72b-instruct \
   --output ~/.moirae/bin/qwen2.5/72b/fp16/qwen_weights_aot.bin
 make moirae_quantize qwen_72b_all
@@ -833,10 +835,10 @@ layers that is 151 MB per session however long the context is. Only the four
 attention layers keep keys and values, 16 KB per token.
 
 ```bash
-python3 tools/granite_h_export/convert_safetensors_aot.py \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/granite-4.0-h-small \
   --output ~/.moirae/bin/granite-4.0-h-small/fp16/granite_h_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/granite-4.0-h-small/tokenizer.json \
   --output ~/.moirae/bin/granite-4.0-h-small/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/granite_h_tokens.c
@@ -866,7 +868,7 @@ for comparison with a reference.
 Correctness is checked against Hugging Face greedy decoding:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine granite-h \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine granite-h \
   --model-dir ~/.moirae/models/granite-4.0-h-small \
   --output ~/.moirae/bin/granite-4.0-h-small/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -891,11 +893,11 @@ projection. Its Mamba2 layers have Granite's shape except that the B and C
 projections, and the gated norm, are split into 8 groups.
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/mamba-codestral-7b/tokenizer.json \
   --output ~/.moirae/bin/mamba-codestral-7b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/codestral_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model codestral-mamba \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model codestral-mamba \
   --input-dir ~/.moirae/models/mamba-codestral-7b \
   --output ~/.moirae/bin/mamba-codestral-7b/fp16/granite_h_weights_aot.bin
 make codestral_all
@@ -950,11 +952,11 @@ Mamba2 layers differ from the others only in size (hidden 3584, 112 heads,
 state 64, 2 groups) and in clamping the step size from below.
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/zamba2-7b-instruct/tokenizer.json \
   --output ~/.moirae/bin/zamba2-7b-instruct/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/zamba2_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model zamba2-7b \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model zamba2-7b \
   --input-dir ~/.moirae/models/zamba2-7b-instruct \
   --output ~/.moirae/bin/zamba2-7b-instruct/fp16/granite_h_weights_aot.bin
 make zamba2_all
@@ -1008,11 +1010,11 @@ Its FP16 weights are 103 GB, which this machine cannot run, so FP16 is an
 intermediate for the quantized files:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/jamba-v0.1/tokenizer.json \
   --output ~/.moirae/bin/jamba-v0.1/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/jamba_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model jamba-v0.1 \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model jamba-v0.1 \
   --input-dir ~/.moirae/models/jamba-v0.1 \
   --output ~/.moirae/bin/jamba-v0.1/fp16/granite_h_weights_aot.bin
 make moirae_quantize jamba_all
@@ -1069,10 +1071,10 @@ exact integer arithmetic. A matrix is stored as two bit masks per 32 columns
 product is a sum of popcounts.
 
 ```bash
-python3 tools/bitnet_export/convert_safetensors_aot.py --model bitnet-2b \
+python3 ../ananke/tools/bitnet_export/convert_safetensors_aot.py --model bitnet-2b \
   --input-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/fp16/bitnet_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/bitnet-b1.58-2b-4t/tokenizer.json \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/qwen_vocab_aot.bin \
   --control-tokens-output engines/bitnet/frontend/bitnet_tokens.c
@@ -1118,7 +1120,7 @@ disabled:
 
 ```bash
 python3 -m pip install accelerate
-python3 tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
   --model-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -1133,16 +1135,16 @@ checkpoint (blocks of 32 values: an FP16 scale and 32 signed bytes):
 
 | Engine | Convert with | Backend | Kept in FP16 |
 | --- | --- | --- | --- |
-| Granite 4.2 8B, 30B | `tools/granite_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.2/<size>/q8_0/granite_backend` | nothing (norm gains are FP32) |
-| Granite 4.0 H Small | `tools/granite_h_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.0-h-small/q8_0/granite_h_backend` | norm gains, expert router (Mamba vectors stay FP32) |
-| Kanana-2 30B | `tools/kanana_export/convert_safetensors_aot.py --precision q8_0` | `build/kanana-2-30b-a3b/q8_0/kanana_backend` | norm gains, KV-B, expert router |
-| DeepSeek-V2-Lite | `tools/deepseek_v2_export/convert_safetensors_aot.py --precision q8_0` | `build/deepseek-v2-lite-chat/q8_0/deepseek_v2_backend` | norm gains, KV-B, expert router |
+| Granite 4.2 8B, 30B | `../ananke/tools/granite_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.2/<size>/q8_0/granite_backend` | nothing (norm gains are FP32) |
+| Granite 4.0 H Small | `../ananke/tools/granite_h_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.0-h-small/q8_0/granite_h_backend` | norm gains, expert router (Mamba vectors stay FP32) |
+| Kanana-2 30B | `../ananke/tools/kanana_export/convert_safetensors_aot.py --precision q8_0` | `build/kanana-2-30b-a3b/q8_0/kanana_backend` | norm gains, KV-B, expert router |
+| DeepSeek-V2-Lite | `../ananke/tools/deepseek_v2_export/convert_safetensors_aot.py --precision q8_0` | `build/deepseek-v2-lite-chat/q8_0/deepseek_v2_backend` | norm gains, KV-B, expert router |
 
 Write the output to the model's `q8_0` directory, next to `fp16`, with the same
 file name, for example:
 
 ```bash
-python3 tools/kanana_export/convert_safetensors_aot.py --precision q8_0 \
+python3 ../ananke/tools/kanana_export/convert_safetensors_aot.py --precision q8_0 \
   --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/q8_0/kanana_weights_aot.bin
 make kanana_all
