@@ -70,22 +70,15 @@ dependencies installed.
 
 Moirai additionally uses `deepset/tinyroberta-squad2` as an optional local
 extractive question-answering model to verify semantic history answers. Moirae
-owns the local model asset layout for both auxiliary Python models. Install
-the pinned checkpoints under `~/.moirae/models` with an environment that has
-`huggingface-hub`:
+owns the local asset layout for both auxiliary models. Moirae and Moirai do
+not bundle or commit third-party model weights; review the model cards and
+licenses before using them. Runtime inference loads local tokenizer metadata
+and AOT weights without network access. Build both native inference processes
+and install the converted assets with:
 
 ```bash
-make auxiliary_models PYTHON=../moirai/.venv-vector/bin/python
-```
-
-The target installs only required files at pinned revisions. Moirae and Moirai
-do not bundle or commit third-party model weights; review the model cards and
-licenses before using them. Runtime inference loads these directories locally
-without network access. Build both native inference processes and convert the
-models into AOT weights with:
-
-```bash
-make auxiliary_native PYTHON=../moirai/.venv-vector/bin/python
+make auxiliary_native PYTHON=../.venv/bin/python \
+  AOT_ACCEPT_FLAGS='--accept-license apache-2.0 --accept-license cc-by-4.0'
 make install
 ```
 
@@ -102,6 +95,20 @@ modestly.
 start/end QA logits. It uses the same isolated Metal process pattern as MiniLM. Moirai
 uses these processes for managed-memory embedding and extractive verification;
 it performs tokenizer and span-offset handling but no model forward pass.
+
+For the small auxiliary checkpoints, `aot_install.py` resumes interrupted downloads with HTTP range requests,
+shows byte and tensor progress, verifies every pinned file SHA-256, converts in
+a private `.aot-downloads` cache, atomically installs the AOT and runtime
+tokenizer metadata, and then deletes the downloaded model sources. A failed
+run retains only the cache needed to resume. Review and accept the
+Apache-2.0 and CC-BY-4.0 licenses explicitly as shown above. Without
+`AOT_ACCEPT_FLAGS`, an interactive terminal prompts for each required license;
+non-interactive automation fails without acceptance. Peak temporary disk usage
+still includes the source Safetensors plus the AOT output.
+For the supported sharded Granite-H models, source shards are read tensor by
+tensor over verified ranges and never stored locally. A full Codestral FP16
+stream produced 579 tensors byte-identical to the local conversion and passed
+all five native greedy oracle cases.
 
 | Model | Architecture | Engine (`engines/`) | Build target | Precisions | Context |
 | --- | --- | --- | --- | --- | ---: |

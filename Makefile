@@ -93,22 +93,13 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 
 all: qwen_all
 
-.PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_models auxiliary_weights \
+.PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_weights \
 	auxiliary_native
 minilm: build/minilm/minilm build/minilm/minilm.metallib
 tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
 
-auxiliary_models:
-	$(PYTHON) tools/install_hf_model.py all --prefix $(PREFIX)
-
-auxiliary_weights: auxiliary_models
-	mkdir -p $(PREFIX)/weights
-	$(PYTHON) $(ANANKE)/tools/minilm_export/convert_safetensors_aot.py \
-		--model-dir $(PREFIX)/models/all-MiniLM-L6-v2 \
-		--output $(PREFIX)/weights/all-MiniLM-L6-v2.aot
-	$(PYTHON) $(ANANKE)/tools/tinyroberta_export/convert_safetensors_aot.py \
-		--model-dir $(PREFIX)/models/deepset-tinyroberta-squad2 \
-		--output $(PREFIX)/weights/deepset-tinyroberta-squad2.aot
+auxiliary_weights:
+	$(PYTHON) $(ANANKE)/tools/aot_install.py all --prefix $(PREFIX) $(AOT_ACCEPT_FLAGS)
 
 auxiliary_native: minilm tinyroberta auxiliary_weights
 

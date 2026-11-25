@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = os.environ.get("MOIRAE_MINILM_MODEL")
 WEIGHTS = os.environ.get("MOIRAE_MINILM_WEIGHTS")
+REFERENCE_MODEL = os.environ.get("MOIRAE_MINILM_REFERENCE_MODEL", MODEL)
 BINARY = ROOT / "build" / "minilm" / "minilm"
 LIBRARY = ROOT / "build" / "minilm" / "minilm.metallib"
 
@@ -19,10 +20,16 @@ class MiniLMTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import numpy as np
-        from sentence_transformers import SentenceTransformer
+        from transformers import AutoTokenizer
         cls.np = np
-        cls.model = SentenceTransformer(MODEL, local_files_only=True,
-                                        trust_remote_code=False, device="cpu")
+        cls.tokenizer = AutoTokenizer.from_pretrained(
+            MODEL, local_files_only=True, trust_remote_code=False, use_fast=True)
+        cls.reference = None
+        if REFERENCE_MODEL and Path(REFERENCE_MODEL, "model.safetensors").is_file():
+            from sentence_transformers import SentenceTransformer
+            cls.reference = SentenceTransformer(
+                REFERENCE_MODEL, local_files_only=True,
+                trust_remote_code=False, device="cpu")
         cls.command = [str(BINARY), "--weights", WEIGHTS, "--library", str(LIBRARY)]
 
     def test_native_matches_reference_for_multiple_inputs(self):
@@ -31,22 +38,27 @@ class MiniLMTests(unittest.TestCase):
                  "the " * 254]
         frames = bytearray()
         for text in texts:
-            ids = self.model.tokenizer(text, add_special_tokens=True)["input_ids"]
+            ids = self.tokenizer(text, add_special_tokens=True)["input_ids"]
             self.assertLessEqual(len(ids), 256)
             frames.extend(struct.pack("<%dI" % (len(ids) + 1), len(ids), *ids))
         result = subprocess.run(self.command, input=bytes(frames), capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(len(result.stdout), len(texts) * 384 * 4)
         actual = self.np.frombuffer(result.stdout, dtype="<f4").reshape(len(texts), 384)
-        expected = self.model.encode(texts, normalize_embeddings=True, show_progress_bar=False)
         self.assertTrue(self.np.isfinite(actual).all())
-        self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
-        self.assertGreater(float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
+        self.assertLess(float(self.np.max(self.np.abs(self.np.linalg.norm(actual, axis=1)
+                                                    - 1.0))), 1e-5)
+        if self.reference is not None:
+            expected = self.reference.encode(
+                texts, normalize_embeddings=True, show_progress_bar=False)
+            self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
+            self.assertGreater(
+                float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
 
     def test_native_batch_matches_individual_frames(self):
         texts = ["The feline sleeps on a couch.", "A cat rests on a sofa.",
                  "A much longer sentence " * 20, "A short sentence."]
-        sequences = [self.model.tokenizer(text, add_special_tokens=True)["input_ids"]
+        sequences = [self.tokenizer(text, add_special_tokens=True)["input_ids"]
                      for text in texts]
         batch = bytearray(struct.pack("<II", 0, len(sequences)))
         for ids in sequences:
@@ -54,11 +66,13 @@ class MiniLMTests(unittest.TestCase):
         batched = subprocess.run(
             self.command, input=bytes(batch), capture_output=True, timeout=120)
         self.assertEqual(batched.returncode, 0, batched.stderr.decode())
-        expected = self.model.encode(
-            texts, normalize_embeddings=True, show_progress_bar=False)
         actual = self.np.frombuffer(batched.stdout, dtype="<f4").reshape(len(texts), 384)
-        self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
-        self.assertGreater(float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
+        if self.reference is not None:
+            expected = self.reference.encode(
+                texts, normalize_embeddings=True, show_progress_bar=False)
+            self.assertLess(float(self.np.max(self.np.abs(actual - expected))), 1e-4)
+            self.assertGreater(
+                float(self.np.min(self.np.sum(actual * expected, axis=1))), 0.99999)
 
         individual = []
         for ids in sequences:

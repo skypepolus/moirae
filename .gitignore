@@ -67,6 +67,8 @@ vcpkg_installed/
 Testing/
 .cache/
 build/
-.venv/
+.venv
+.venv-*
+.venv_*
 __pycache__/
 *.py[cod]
