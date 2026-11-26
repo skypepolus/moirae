@@ -28,6 +28,29 @@ Phase 1 is complete: its converter, metadata ABI, tokenizer, pinned installer,
 full checkpoint conversion, and reproducibility checks all pass independently
 of Moirae. Phase 2 reference inference is now unblocked.
 
+## Phase 2 implementation status
+
+An mmap-backed NumPy reference decoder now reads `RWKVAOT7` directly and
+implements token-shift mixing, low-rank decay/value/A/G controls, FP32
+generalized WKV state updates, GroupNorm, SQReLU channel mixing, output
+projection, greedy sampling, reset, and exact continuation state. Synthetic
+tests cover one-block WKV arithmetic, reset, multi-token recurrence,
+continuation, and generation.
+
+The installed release runtime is retained only as the independent PyTorch eager
+oracle. For a full one-token 1.5B pass, NumPy and the official runtime produced
+the same greedy token (`45`); maximum selected-logit difference was `6.49e-5`,
+and selected state differences were below `4.2e-5`. A two-token prompt plus one
+greedy token also matched exact token IDs. The documented FP16/reference policy
+is exact greedy IDs with `rtol=2e-3` and `atol=2e-3` for state, hidden, and
+selected-logit tolerance.
+
+The Phase 2 capture/compare tools now validate full event streams, including
+prefill IDs, selected layer hidden values, selected recurrent-state values,
+selected logits, generated IDs, and text. A three-event 1.5B oracle comparison
+passed with exact greedy IDs. Phase 2 is complete; the next work is the
+dedicated Metal FP32 state-update kernel and matrix-vector projections.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the
