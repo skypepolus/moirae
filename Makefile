@@ -96,8 +96,55 @@ all: qwen_all
 
 .PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_weights \
 	auxiliary_native
+.PHONY: rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode
 minilm: build/minilm/minilm build/minilm/minilm.metallib
 tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
+
+RWKV7_BUILD_DIR = build/rwkv7
+
+rwkv7_kernels: $(RWKV7_BUILD_DIR)/rwkv7_state.metallib
+
+$(RWKV7_BUILD_DIR):
+	mkdir -p $@
+
+$(RWKV7_BUILD_DIR)/rwkv7_state.metallib: \
+		engines/rwkv7/kernels/rwkv7_state.metal | $(RWKV7_BUILD_DIR)
+	xcrun -sdk macosx metal -O3 -c $< -o $(RWKV7_BUILD_DIR)/rwkv7_state.air
+	xcrun -sdk macosx metallib $(RWKV7_BUILD_DIR)/rwkv7_state.air -o $@
+
+$(RWKV7_BUILD_DIR)/test_rwkv7_state: tests/test_rwkv7_state.c \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m include/rwkv7_metal.h \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib
+	$(CC) $(CFLAGS) tests/test_rwkv7_state.c \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m $(LDFLAGS) -o $@
+
+test_rwkv7_state: $(RWKV7_BUILD_DIR)/test_rwkv7_state
+	$(RWKV7_BUILD_DIR)/test_rwkv7_state \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib
+
+test_rwkv7_time_mix: $(RWKV7_BUILD_DIR)/test_rwkv7_state
+	@test -n "$(RWKV7_FIXTURE)" || \
+		(echo "RWKV7_FIXTURE must name an exported time-mix fixture" >&2; exit 1)
+	$(RWKV7_BUILD_DIR)/test_rwkv7_state \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_FIXTURE)
+
+$(RWKV7_BUILD_DIR)/test_rwkv7_decode: tests/test_rwkv7_decode.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m include/rwkv7_metal.h \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib
+	$(CC) $(CFLAGS) tests/test_rwkv7_decode.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m $(LDFLAGS) -o $@
+
+test_rwkv7_decode: $(RWKV7_BUILD_DIR)/test_rwkv7_decode
+	@test -n "$(RWKV7_AOT)" || \
+		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
+	$(RWKV7_BUILD_DIR)/test_rwkv7_decode \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) $(RWKV7_TOKEN)
+	$(RWKV7_BUILD_DIR)/test_rwkv7_decode \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) 33155 40213
+	$(RWKV7_BUILD_DIR)/test_rwkv7_decode \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) 33155 40213 45
 
 auxiliary_weights:
 	$(PYTHON) $(ANANKE)/tools/aot_install.py all --prefix $(PREFIX) $(AOT_ACCEPT_FLAGS)

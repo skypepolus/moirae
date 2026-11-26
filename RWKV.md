@@ -51,6 +51,71 @@ selected logits, generated IDs, and text. A three-event 1.5B oracle comparison
 passed with exact greedy IDs. Phase 2 is complete; the next work is the
 dedicated Metal FP32 state-update kernel and matrix-vector projections.
 
+## Phase 3 implementation status
+
+The first correctness slice is complete on Apple Metal:
+
+- `rwkv7_wkv_update` computes the generalized delta-rule recurrence directly
+  in FP32, including the anti-update matrix and value/key outer product.
+- `rwkv7_fp16_gemv` reads FP16 row-major weights and FP16 inputs, accumulates
+  each projection in FP32, and emits FP32 vectors.
+- The native test validates repeated recurrence, reset, serialized-state
+  continuation, and GEMV against independent C reference calculations.
+- `make test_rwkv7_state` builds the Metal library and runs 100 measured state
+  dispatches after correctness checks.
+
+This slice intentionally does not yet claim a complete RWKV block, quantized
+weights, batched prefill, or product performance. The next checkpoint is to
+compose the verified state/GEMV primitives into one time-mix block and compare
+its intermediate hidden/state values with the Phase 2 oracle.
+
+That composition is now validated against a real layer-6, one-token 1.5B AOT
+fixture. The time-mix bridge preserves FP32 activations, projects FP16 weights
+through Metal with FP32 accumulation, performs the Metal FP32 WKV update, and
+validates attention output, next first-value propagation, and recurrent state
+within `2e-3`. `export_time_mix_fixture.py` records the exact Phase 2 inputs and
+expected values; `make test_rwkv7_time_mix RWKV7_FIXTURE=<directory>` replays
+them natively. The next checkpoint is one full RWKV block including channel
+mixing and residual updates.
+
+The full-block checkpoint is complete for the real 1.5B layer-6 fixture.
+Moirae now performs attention LayerNorm, time mixing, the residual addition,
+FFN LayerNorm/token shifting, SQReLU channel mixing, the FFN output projection,
+and the final residual addition. It validates attention output, first-value
+propagation, FP32 WKV state, channel state, and final block output within
+`2e-3`. Both input and output recurrent buffers are explicit in the native API,
+so they remain serializable and do not grow with context length. The next
+checkpoint is a complete single-token forward pass across all 24 blocks and
+the output head.
+
+That end-to-end checkpoint is complete. The new mmap-backed
+`RWKVAOT7` reader runs all 24 blocks directly from the converted file, including
+pre-normalization, embedding lookup, persistent channel/time/FP32-WKV state,
+output LayerNorm, and the 65,536-token head. For token `33155` the Metal decoder
+matches the Phase 2 oracle:
+
+- greedy token: `45`
+- logit 0: `-4.75268269` versus `-4.75265884`
+- logit 45: `2.04606009` versus `2.04608393`
+
+The test also executes a fresh two-token continuation (`33155`, `40213`) and
+reports constant recurrent state bytes (`12,976,128`). Feeding the exact
+next greedy token (`45`) produces the next oracle token (`40213`) with selected
+logits inside the same tolerance. The next Phase 3 work
+is multi-step generation parity and performance profiling; Q8/Q4 paths remain
+out of scope until FP16 full-model correctness is complete.
+
+The first measured eight-token generation passed exact greedy parity:
+`45, 40213, 363, 11, 6884, 261, 24242, 57260`. On the current development
+Metal path it measured approximately `3.55` decode tokens/second, `359`
+dispatches per generated token, and constant `12,976,128` recurrent state
+bytes. The counters deliberately include the current temporary Metal buffers:
+`1,173` ephemeral buffer objects per token. That count is now bounded and
+asserted, while future optimization must reuse buffers/dispatch groups rather
+than change model semantics. Prefill duration and token rate are reported
+separately from recurrent decode. Phase 3 correctness is established; the next
+checkpoint is reducing dispatch/allocation overhead before quantized paths.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the

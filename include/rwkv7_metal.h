@@ -1,0 +1,166 @@
+#ifndef RWKV7_METAL_H
+#define RWKV7_METAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct Rwkv7Metal Rwkv7Metal;
+typedef struct Rwkv7Model Rwkv7Model;
+
+typedef struct Rwkv7MetalMetrics {
+    uint64_t dispatches;
+    uint64_t command_buffers;
+    uint64_t allocated_buffers;
+} Rwkv7MetalMetrics;
+
+typedef struct Rwkv7ModelConfig {
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_heads;
+    uint32_t head_dim;
+    uint32_t num_layers;
+    uint32_t decay_rank;
+    uint32_t a_rank;
+    uint32_t gate_rank;
+    uint32_t value_rank;
+    uint32_t vocab_size;
+    float norm_epsilon;
+} Rwkv7ModelConfig;
+
+typedef struct Rwkv7ModelState {
+    float *channel;
+    float *time;
+    float *wkv;
+    float *first_value;
+    uint64_t seen_tokens;
+} Rwkv7ModelState;
+
+typedef struct Rwkv7TimeMixWeights {
+    const uint16_t *x_r;
+    const uint16_t *x_w;
+    const uint16_t *x_k;
+    const uint16_t *x_v;
+    const uint16_t *x_a;
+    const uint16_t *x_g;
+    const uint16_t *w0;
+    const uint16_t *w1;
+    const uint16_t *w2;
+    const uint16_t *a0;
+    const uint16_t *a1;
+    const uint16_t *a2;
+    const uint16_t *g1;
+    const uint16_t *g2;
+    const uint16_t *v0;
+    const uint16_t *v1;
+    const uint16_t *v2;
+    const uint16_t *k_k;
+    const uint16_t *k_a;
+    const uint16_t *r_k;
+    const uint16_t *receptance;
+    const uint16_t *key;
+    const uint16_t *value;
+    const uint16_t *group_norm_weight;
+    const uint16_t *group_norm_bias;
+    const uint16_t *output;
+} Rwkv7TimeMixWeights;
+
+typedef struct Rwkv7BlockWeights {
+    Rwkv7TimeMixWeights time_mix;
+    const uint16_t *attention_norm_weight;
+    const uint16_t *attention_norm_bias;
+    const uint16_t *ffn_norm_weight;
+    const uint16_t *ffn_norm_bias;
+    const uint16_t *ffn_x_k;
+    const uint16_t *ffn_key;
+    const uint16_t *ffn_value;
+} Rwkv7BlockWeights;
+
+Rwkv7Metal *rwkv7_metal_init(const char *metallib_path);
+int rwkv7_metal_wkv_update(
+    Rwkv7Metal *context,
+    const float *state,
+    const float *decay,
+    const float *normalized_key,
+    const float *gate_a,
+    const float *value,
+    const float *key,
+    float *next_state,
+    uint32_t heads,
+    uint32_t head_size
+);
+int rwkv7_metal_fp16_gemv(
+    Rwkv7Metal *context,
+    const uint16_t *weights,
+    const uint16_t *input,
+    float *output,
+    uint32_t rows,
+    uint32_t columns
+);
+int rwkv7_metal_time_mix(
+    Rwkv7Metal *context,
+    const Rwkv7TimeMixWeights *weights,
+    const float *x,
+    const float *first_value,
+    const float *previous,
+    const float *state,
+    float *attention_output,
+    float *next_first_value,
+    float *next_state,
+    uint32_t hidden_size,
+    uint32_t heads,
+    uint32_t head_size,
+    uint32_t decay_rank,
+    uint32_t a_rank,
+    uint32_t gate_rank,
+    uint32_t value_rank,
+    float norm_epsilon,
+    int use_value_mix
+);
+int rwkv7_metal_block(
+    Rwkv7Metal *context,
+    const Rwkv7BlockWeights *weights,
+    const float *residual,
+    const float *first_value,
+    const float *previous_time,
+    const float *previous_channel,
+    const float *state,
+    float *next_residual,
+    float *next_first_value,
+    float *next_time,
+    float *next_channel,
+    float *next_state,
+    uint32_t hidden_size,
+    uint32_t heads,
+    uint32_t head_size,
+    uint32_t intermediate_size,
+    uint32_t decay_rank,
+    uint32_t a_rank,
+    uint32_t gate_rank,
+    uint32_t value_rank,
+    float norm_epsilon,
+    int use_value_mix
+);
+Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path);
+void rwkv7_model_close(Rwkv7Model *model);
+const Rwkv7ModelConfig *rwkv7_model_config(const Rwkv7Model *model);
+Rwkv7ModelState *rwkv7_model_state_create(const Rwkv7Model *model);
+void rwkv7_model_state_release(Rwkv7ModelState *state);
+int rwkv7_model_step(
+    Rwkv7Model *model,
+    Rwkv7ModelState *state,
+    uint32_t token_id,
+    float *logits
+);
+void rwkv7_metal_reset_metrics(Rwkv7Metal *context);
+Rwkv7MetalMetrics rwkv7_metal_metrics(const Rwkv7Metal *context);
+void rwkv7_metal_release(Rwkv7Metal *context);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
