@@ -265,6 +265,17 @@ reliability across prompts is unmeasured; the client was a script using the
 same request shape as Continue, not the Continue application itself; and the
 model keeps generating after its answer until the token limit.
 
+Follow-up evidence with the real client: the Continue CLI 1.5.47 (headless,
+read-only, `Read` allowed) ran against the FP16 1.5B model through the Python
+gateway with `tests/e2e_continue.py`. Two file-reading prompts, three runs each,
+passed 6 of 6: the model emitted a `Read` call with the right `filepath`, the
+client executed it, and the answer contained the file's value. A control prompt
+that needs no tool ("What is 2 plus 2? Answer with just the number.") made no
+tool call, as intended, but the model answered "2" in 3 of 3 runs, so arithmetic
+is wrong on this 1.5B checkpoint. Raw results are in
+`moirai/benchmarks/results/e2e-continue-rwkv.jsonl`. Still unmeasured: Q8_0
+through the Continue CLI, multi-step tool use, and the Continue IDE extension.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the

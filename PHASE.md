@@ -248,3 +248,29 @@ Goal: Enable massive agent concurrency and unbounded state retention by moving c
 
 
 * **Milestone Target**: Support unlimited persistent dormant agent contexts managed by the host filesystem, with backend re-prefill functioning as the sole gating latency.
+
+## Follow-up: reliability and verification (proposed)
+
+These items come from live runs of the Moirai C gateway against real models and
+are not yet scheduled. They keep inference in Moirae and leave orchestration in Moirai.
+
+* [ ] **End-token leakage**: Granite 4.2 and Mamba-Codestral keep generating
+  past `<|im_end|>` / `</s>` into invented turns, including on single-turn
+  prompts. Decide whether the engine stops on the template's end token or the
+  output frontend must truncate, and add a fixture that fails when text follows
+  the end token.
+* [ ] **Unterminated tool calls (watch)**: Granite ended a reply inside
+  `<tool_call>` without `</tool_call>` (valid JSON followed by `[]}`), but only
+  while the Moirai gateway was feeding a "new" session another conversation's
+  transcript (fixed in Moirai). It has not recurred in 28 clean runs. Keep the
+  evaluation in `moirai/tests/e2e_granite.py` running and only investigate the
+  engine or output frontend if it returns with a clean prompt.
+* [ ] **ThreadSanitizer and fuzzing**: run the frontends and backends' shared
+  state paths under TSan, and fuzz the wire parser and AOT header readers.
+* [ ] **Warm embedding process**: the MiniLM process is started for every
+  history search. Evaluate a long-lived embedding session with the same
+  weight-identity checks.
+* [ ] **Test hygiene**: stale `fake_moirae.py` backend and output-frontend
+  processes from interrupted test runs were found still running after many
+  hours. Make the fixture reap its children on abnormal exit.
+
