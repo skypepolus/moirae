@@ -99,7 +99,8 @@ all: qwen_all
 .PHONY: rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode \
 	test_rwkv7_session test_rwkv7_session_e2e rwkv7_session_tools \
 	rwkv7_backend rwkv7_frontends \
-	rwkv7_shutdown
+	rwkv7_shutdown rwkv7_all rwkv7_fp16 rwkv7_q8_0 rwkv7_q4_k_m \
+	test_rwkv7_oracle
 minilm: build/minilm/minilm build/minilm/minilm.metallib
 tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
 
@@ -221,6 +222,21 @@ rwkv7_shutdown: tools/qwen_shutdown.c shared/qwen_session.c shared/uds_client.c
 		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_shutdown.c \
 		shared/qwen_session.c shared/uds_client.c -o \
 		$(RWKV7_BUILD_DIR)/rwkv7_shutdown
+
+rwkv7_all: rwkv7_fp16 rwkv7_backend rwkv7_frontends rwkv7_session_tools \
+	rwkv7_shutdown
+
+rwkv7_fp16 rwkv7_q8_0: rwkv7_backend rwkv7_frontends rwkv7_session_tools \
+	rwkv7_shutdown rwkv7_kernels
+
+rwkv7_q4_k_m:
+	@echo "RWKV-7 Q4_K_M is blocked pending a pinned converter and oracle." >&2
+	@exit 1
+
+test_rwkv7_oracle: test_rwkv7_state test_rwkv7_session
+	@test -n "$(RWKV7_AOT)" || \
+		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
+	$(MAKE) test_rwkv7_decode RWKV7_AOT=$(RWKV7_AOT) RWKV7_TOKEN=33155
 
 auxiliary_weights:
 	$(PYTHON) $(ANANKE)/tools/aot_install.py all --prefix $(PREFIX) $(AOT_ACCEPT_FLAGS)
@@ -1071,7 +1087,15 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 # and precision. Needs each model's weights and oracles; whatever is missing is
 # reported as skipped.
 models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
-	granite_all r1_llama_70b_all qwen_72b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all
+	granite_all r1_llama_70b_all qwen_72b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
+	rwkv7_all
+
+.PHONY: rwkv7_weights
+rwkv7_weights:
+	$(PYTHON) $(ANANKE)/tools/aot_install.py rwkv7-1.5b-20260805 \
+		--prefix $(PREFIX) $(AOT_ACCEPT_FLAGS) --precision $(RWKV7_PRECISION)
+
+RWKV7_PRECISION ?= fp16
 
 test_all_oracles: models_all
 	python3 tests/test_greedy_oracle.py --all
@@ -1212,6 +1236,7 @@ clean:
 	rm -rf build/deepseek-r1-distill-llama-70b build/qwen2.5/72b
 	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
+	rm -rf $(RWKV7_BUILD_DIR)
 	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \

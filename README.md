@@ -2,7 +2,7 @@
 
 A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon using file-backed shared token histories and Unix Domain Socket (UDS) notifications.
 
-See [RWKV.md](RWKV.md) for the planned RWKV-7 recurrent-state engine.
+See [RWKV.md](RWKV.md) for the implemented RWKV-7 recurrent-state engine.
 
 ## Architectural Philosophy: Simplicity and Raw Throughput
 
@@ -128,6 +128,7 @@ all five native greedy oracle cases.
 | Jamba v0.1 | Mamba 1 + attention, experts | `granite-4.0-h-small` | `jamba_all` | Q8_0, Q4_K_M | 256K |
 | BitNet b1.58 2B | dense GQA, ternary weights | `bitnet` | `bitnet_all` | ternary | 4K |
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
+| RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and

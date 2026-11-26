@@ -174,6 +174,37 @@ model (`144`-byte header plus `12,984,320` bytes of recurrent state). This
 completes the Phase 4 session/lifecycle exit. Tool calls and workspace action
 policy remain outside the engine in Moirai, as required.
 
+## Phase 5 implementation status
+
+Product integration has started:
+
+- `rwkv7_all`, `rwkv7_fp16`, `rwkv7_q8_0`, `rwkv7_q4_k_m`,
+  `test_rwkv7_oracle`, and `rwkv7_weights` targets are available.
+  `rwkv7_q4_k_m` exits explicitly until a pinned RWKV-specific converter and
+  oracle exist.
+- `rwkv7_all` is part of `models_all`, and `make install` picks up the
+  RWKV backend, frontends, kernels, and session tools through the existing
+  build-tree installer.
+- `ananke/chat_templates.json` includes the native RWKV catalog entry, and
+  Moirai renders system/user/assistant/tool history in the official
+  role-labelled form.
+- `moirai.rwkv7.json` configures the managed `rwkv7-1.5b-fp16` model without
+  moving tokenizer, tool, or workspace ownership into Moirae.
+- The compatibility matrix identifies RWKV/Continue Chat as an integration
+  target; live client evidence is still pending rather than claimed.
+
+Phase 5 remains in progress until installed-path configuration, live Moirai
+chat, and a read-only tool round trip are validated.
+
+The consolidated build and the actual Python Moirai Coordinator now pass
+against the native RWKV executables. A live coordinator session emits ready,
+streams the real generated text (`>Hello` for the bounded smoke prompt), and
+shuts down cleanly through the RWKV-specific lifecycle. The canonical
+configuration passes strict Moirai validation when installed-path commands are
+resolved to local build artifacts. Client-owned tool prompt support is enabled
+for the RWKV template in Moirai while execution remains in the existing
+orchestrator; a live read-only model-emitted call has not yet been claimed.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the

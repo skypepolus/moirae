@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
 
 int setup_uds_server(const char *socket_path);
 int server_receive_frame(int sock, UDSControlFrame *frame);
@@ -50,14 +51,31 @@ int main(int argc, char **argv) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) return 1;
     const char *metallib = getenv("MOIRAE_RWKV7_METALLIB");
-    if (!metallib || !metallib[0])
-        metallib = "build/rwkv7/rwkv7_state.metallib";
+    char default_metallib[4096];
+    if (!metallib || !metallib[0]) {
+        uint32_t size = sizeof(default_metallib);
+        if (_NSGetExecutablePath(default_metallib, &size) != 0) return 1;
+        char *slash = strrchr(default_metallib, '/');
+        if (!slash) return 1;
+        int length = snprintf(
+            slash + 1, sizeof(default_metallib) -
+                (size_t)(slash + 1 - default_metallib),
+            "rwkv7_state.metallib"
+        );
+        if (length < 0 ||
+            (size_t)length >= sizeof(default_metallib) -
+                (size_t)(slash + 1 - default_metallib)) return 1;
+        metallib = default_metallib;
+    }
     const char *aot = getenv("MOIRAE_RWKV7_WEIGHTS");
-    if (!aot || !aot[0])
-        aot = "~/.moirae/weights/rwkv7-1.5b-20260805-fp16.aot";
-    if (aot[0] == '~') {
-        fprintf(stderr, "[RWKV7] MOIRAE_RWKV7_WEIGHTS must be an absolute path.\n");
-        return 1;
+    char default_aot[4096];
+    if (!aot || !aot[0]) {
+        int length = snprintf(
+            default_aot, sizeof(default_aot),
+            "%s/.moirae/weights/rwkv7-1.5b-20260805-fp16.aot", home
+        );
+        if (length < 0 || (size_t)length >= sizeof(default_aot)) return 1;
+        aot = default_aot;
     }
 
     QwenSession session;
