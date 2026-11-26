@@ -22,7 +22,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 
 * **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules (NFC normalization, pre-tokenizer splits and ranked merges, or SentencePiece-style whole-text merging, compiled into the AOT vocabulary) and appends tokens to the session history.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules through Ananke's shared tokenizer runtime and appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
 * **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
@@ -163,7 +163,7 @@ Ananke is checked out beside it as `../ananke`.
      shm_utils.c          # mmap and VM alignment helpers
      uds_client.c, uds_server.c  # Datagram control frames
      qwen_session.c       # Session files
-     moirae_bpe.c         # Tokenizer driven by the AOT vocabulary
+     # Tokenizer runtime is linked from ../ananke/src/ananke_bpe.c
      moirae_sampler.c     # Temperature, top-k, top-p, repetition penalty
      kernels/             # Metal code shared by engines (K-quant decoding)
  engines/                 # Dedicated per-model implementations

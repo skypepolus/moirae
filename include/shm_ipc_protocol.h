@@ -2,6 +2,7 @@
 #define SHM_IPC_PROTOCOL_H
 
 #include <stdint.h> //[cite: 1]
+#include <ananke_vocab.h>
 
 #define PAGE_SIZE_BYTES 16384 // 16 KB VM Alignment Boundary[cite: 1]
 
@@ -30,18 +31,6 @@ typedef struct __attribute__((packed)) {
 } UDSControlFrame; //[cite: 1]
 
 // AOT Binary Header Layout
-typedef struct __attribute__((packed)) {
-    char magic[4];
-    uint32_t version;
-    uint32_t vocab_size;
-    uint64_t string_pool_size;
-    uint64_t off_offset_table;
-    uint64_t off_string_pool;
-    uint64_t off_trie;
-    uint64_t total_size;
-    uint64_t off_tokenizer; // Version 2: pre-tokenizer rules and BPE merges
-} AOTVocabHeader;
-
 // AOT Weight Header (32 bytes)
 typedef struct __attribute__((packed)) {
     char magic[4];          // "AOTW"

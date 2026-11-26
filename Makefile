@@ -34,6 +34,7 @@ KANANA_FP16_DIR = $(KANANA_BUILD_DIR)/fp16
 SRC_QWEN = engines/qwen2.5
 SRC_DEEPSEEK = engines/deepseek-r1-distill-qwen-32b
 SRC_SHARED = shared
+ANANKE_BPE = $(ANANKE)/src/ananke_bpe.c
 QWEN_KERNEL_DIR = $(SRC_QWEN)/kernels
 DEEPSEEK_KERNEL_DIR = $(SRC_DEEPSEEK)/kernels
 Q4_CPU_PIPELINE_SOURCE_DIR = $(SRC_QWEN)/experiments/q4_cpu_weight_pipeline
@@ -197,7 +198,7 @@ deepseek_v2_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_sess
 		shared/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_shutdown
 
 deepseek_v2_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
-	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_input_frontend
+	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(DEEPSEEK_V2_BUILD_DIR)/deepseek_v2_input_frontend
 
 deepseek_v2_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c | $(DEEPSEEK_V2_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_V2_CFLAGS) -I$(SRC_QWEN)/frontend $^ \
@@ -293,7 +294,7 @@ kanana_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c
 		shared/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_shutdown
 
 kanana_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c engines/kanana-2-30b-a3b/frontend/kanana_tokens.c | $(KANANA_FP16_DIR)
-	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_input_frontend
+	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -I$(SRC_QWEN)/frontend $^ $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c -o $(KANANA_BUILD_DIR)/kanana_input_frontend
 
 kanana_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/kanana-2-30b-a3b/frontend/kanana_tokens.c | $(KANANA_FP16_DIR)
 	$(CC) $(CFLAGS) $(KANANA_CFLAGS) -I$(SRC_QWEN)/frontend $^ \
@@ -606,9 +607,9 @@ test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
 
 # Compares the C BPE tokenizer with the reference `tokenizers` library for every
 # ~/.moirae/models/*/tokenizer.json (pass others with --tokenizer).
-test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c include/moirae_bpe.h | prep
+test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h | prep
 	mkdir -p build
-	$(CC) $(CFLAGS) tests/bpe_tokenize_cli.c $(SRC_SHARED)/moirae_bpe.c $(SRC_SHARED)/shm_utils.c \
+	$(CC) $(CFLAGS) tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c \
 		-o build/bpe_tokenize_cli
 	python3 tests/test_bpe_tokenizer.py
 
@@ -705,7 +706,7 @@ $(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $
 
 $(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $(5) include/qwen_model_config.h | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $(5) \
-		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(ANANKE_BPE) $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
 		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_DIR)/$(4)_input_frontend
 
 $(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $(5) include/qwen_model_config.h | $$($(1)_FP16)
@@ -813,7 +814,7 @@ $(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c i
 
 $(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $(4) include/qwen_model_config.h | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $(4) \
-		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(ANANKE_BPE) $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
 		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_DIR)/$(1)_input_frontend
 
 $(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $(4) include/qwen_model_config.h | $$($(1)_FP16)
@@ -905,7 +906,7 @@ $(1)_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $
 
 $(1)_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c include/qwen_model_config.h | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/input_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c \
-		$$(SRC_SHARED)/moirae_bpe.c $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(ANANKE_BPE) $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
 		$$(SRC_SHARED)/qwen_session.c -o $$($(1)_BUILD)/$(1)_input_frontend
 
 $(1)_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(SRC_BITNET)/frontend/$(1)_tokens.c include/qwen_model_config.h | $$($(1)_FP16)
@@ -1006,7 +1007,7 @@ qwen_input_frontend:
 	$(CC) $(CFLAGS) \
 		$(SRC_QWEN)/frontend/input_qwen.c \
 		$(SRC_QWEN)/frontend/qwen_tokens.c \
-		$(SRC_SHARED)/moirae_bpe.c \
+		$(ANANKE_BPE) \
 		$(SRC_SHARED)/shm_utils.c \
 		$(SRC_SHARED)/uds_client.c \
 		$(SRC_SHARED)/qwen_session.c \
@@ -1044,7 +1045,7 @@ deepseek_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c \
 		-I$(SRC_QWEN)/frontend \
 		$(SRC_QWEN)/frontend/input_qwen.c \
 		engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c \
-		$(SRC_SHARED)/moirae_bpe.c \
+		$(ANANKE_BPE) \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		-o $(DEEPSEEK_BUILD_DIR)/deepseek_input_frontend
 
