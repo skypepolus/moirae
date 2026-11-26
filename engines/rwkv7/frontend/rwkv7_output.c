@@ -14,6 +14,89 @@ void *map_readonly_aot_file(const char *filepath, size_t *out_size);
 int setup_uds_server(const char *socket_path);
 int server_receive_frame(int sock, UDSControlFrame *frame);
 
+static unsigned char pending[4096];
+static size_t pending_length;
+
+static int write_text(const unsigned char *bytes, size_t length) {
+    return length == 0 ||
+        (putchar(0x1e) != EOF &&
+         fwrite(bytes, 1, length, stdout) == length &&
+         putchar(0x1a) != EOF);
+}
+
+static int write_control(const unsigned char *bytes, size_t length) {
+    return putchar(0x1d) != EOF &&
+        fwrite(bytes, 1, length, stdout) == length &&
+        putchar(0x1a) != EOF;
+}
+
+static size_t longest_marker_prefix(void) {
+    static const char *markers[] = {"<tool_call>", "</tool_call>"};
+    size_t longest = 0;
+    for (size_t marker_index = 0; marker_index < 2; ++marker_index) {
+        size_t marker_length = strlen(markers[marker_index]);
+        for (size_t length = 1;
+             length < marker_length && length <= pending_length; ++length) {
+            if (memcmp(pending + pending_length - length,
+                       markers[marker_index], length) == 0 &&
+                length > longest) longest = length;
+        }
+    }
+    return longest;
+}
+
+static const unsigned char *find_bytes(
+    const unsigned char *data, size_t data_length,
+    const char *needle, size_t needle_length
+) {
+    if (needle_length == 0 || needle_length > data_length) return NULL;
+    for (size_t offset = 0; offset <= data_length - needle_length; ++offset) {
+        if (memcmp(data + offset, needle, needle_length) == 0)
+            return data + offset;
+    }
+    return NULL;
+}
+
+static int flush_pending(int all) {
+    static const char *markers[] = {"<tool_call>", "</tool_call>"};
+    while (pending_length) {
+        size_t marker_index = 0;
+        size_t marker_length = 0;
+        size_t marker_offset = SIZE_MAX;
+        for (size_t index = 0; index < 2; ++index) {
+            const unsigned char *match = find_bytes(
+                pending, pending_length, markers[index],
+                strlen(markers[index])
+            );
+            if (match && (size_t)(match - pending) < marker_offset) {
+                marker_index = index;
+                marker_length = strlen(markers[index]);
+                marker_offset = (size_t)(match - pending);
+            }
+        }
+        if (marker_offset != SIZE_MAX) {
+            if (!write_text(pending, marker_offset) ||
+                !write_control(
+                    (const unsigned char *)markers[marker_index],
+                    marker_length
+                )) return -1;
+            pending_length -= marker_offset + marker_length;
+            memmove(
+                pending, pending + marker_offset + marker_length,
+                pending_length
+            );
+            continue;
+        }
+        size_t keep = all ? 0 : longest_marker_prefix();
+        size_t emit = pending_length - keep;
+        if (!write_text(pending, emit)) return -1;
+        memmove(pending, pending + emit, keep);
+        pending_length = keep;
+        return 0;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *session_text = NULL;
     const char *tokenizer_path = NULL;
@@ -65,10 +148,13 @@ int main(int argc, char **argv) {
                     tokenizer, tokenizer_size,
                     session.tokens[frame.history_offset],
                     &bytes, &length
-                ) != 0 ||
-                putchar(0x1e) == EOF ||
-                fwrite(bytes, 1, length, stdout) != length ||
-                putchar(0x1a) == EOF) {
+                ) != 0) {
+                result = 1;
+                break;
+            }
+            if (length > sizeof(pending) - pending_length ||
+                (memcpy(pending + pending_length, bytes, length),
+                 pending_length += length, flush_pending(0) != 0)) {
                 result = 1;
                 break;
             }
@@ -80,6 +166,7 @@ int main(int argc, char **argv) {
                    frame.cmd == UDS_CMD_ECHO_TRUNCATED ||
                    frame.cmd == UDS_CMD_ECHO_ERROR) {
             if (frame.cmd == UDS_CMD_ECHO_ERROR) result = 1;
+            if (flush_pending(1) != 0) result = 1;
             putchar(frame.cmd == UDS_CMD_ECHO_EOS ? 0x03 :
                     frame.cmd == UDS_CMD_ECHO_TRUNCATED ? 0x17 : 0x18);
             fflush(stdout);

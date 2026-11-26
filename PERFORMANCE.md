@@ -18,6 +18,24 @@ to the hardware and prompts stated below; they are not general model rankings.
 
 ## Results
 
+### RWKV-7 1.5B recurrent Metal decoder
+
+The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with
+the committed two-token oracle prompt (`33155, 40213`) and eight generated
+tokens. Runs were serialized and assert exact Phase 2 token IDs; these figures
+measure the native Metal decoder before Phase 5 session/frontend overhead.
+
+| Model | Precision | Prefill (tok/s) | Decode (tok/s) | State | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| RWKV-7 1.5B | FP16 | 4.8 | 9.1 | 12.98 MB | 359 dispatches/generated token, zero-copy AOT |
+| RWKV-7 1.5B | Q8_0 | 5.9 | 9.6 | 12.98 MB | 144 dense projection tensors quantized; 1.92 GB file |
+
+Both paths generated exactly
+`45, 40213, 363, 11, 6884, 261, 24242, 57260`. FP16 selected logits remain
+within `2e-3` of the official eager oracle. Q8_0 preserves greedy IDs rather
+than exact logit parity. RWKV uses constant recurrent state and no attention KV
+cache, so decode work and state size do not grow with token history.
+
 ### Serialized Qwen and DeepSeek comparison
 
 Fresh backends were run one at a time on an M5 Max, each with a 32-token

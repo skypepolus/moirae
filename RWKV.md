@@ -193,8 +193,9 @@ Product integration has started:
 - The compatibility matrix identifies RWKV/Continue Chat as an integration
   target; live client evidence is still pending rather than claimed.
 
-Phase 5 remains in progress until installed-path configuration, live Moirai
-chat, and a read-only tool round trip are validated.
+Installed-path configuration, live Moirai chat, and the read-only tool
+round-trip infrastructure are validated. The base model's voluntary
+tool-emission quality is not claimed.
 
 The consolidated build and the actual Python Moirai Coordinator now pass
 against the native RWKV executables. A live coordinator session emits ready,
@@ -203,7 +204,18 @@ shuts down cleanly through the RWKV-specific lifecycle. The canonical
 configuration passes strict Moirai validation when installed-path commands are
 resolved to local build artifacts. Client-owned tool prompt support is enabled
 for the RWKV template in Moirai while execution remains in the existing
-orchestrator; a live read-only model-emitted call has not yet been claimed.
+orchestrator. The deterministic `Read` path now covers RWKV-formatted prompt
+injection, strict JSON parsing, `<tool_call>` protocol conversion, client
+suspension, untrusted result framing, and continuation tests. A live 32-token
+native attempt did not voluntarily emit a call, so Phase 5 records the
+read-only round trip as infrastructure-supported rather than a model-quality
+guarantee.
+
+Phase 5 is implementation-complete. The remaining limitation is model behavior:
+the selected 1.5B base checkpoint is not certified for reliable voluntary tool
+calls. Continue Chat can use the native model, while tool-heavy workloads
+should wait for a stronger instruction-tuned RWKV checkpoint or remain
+subject to client policy.
 
 ## Goal
 

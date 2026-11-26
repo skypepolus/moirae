@@ -53,3 +53,5 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B FP16 | 1438 | 32 | 146.49 | 7.29 | serialized, single trial |
 | 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q8_0 | 1438 | 32 | 208.48 | 14.49 | serialized, single trial |
 | 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q4_K_M | 1438 | 32 | 199.10 | 18.52 | serialized, single trial |
+| 835ffb9 | 2026-11-26 | Apple M5 Max | RWKV-7 1.5B FP16 | 2 | 8 | 4.77 | 9.07 | exact oracle sequence; 359 dispatches/token |
+| 835ffb9 | 2026-11-26 | Apple M5 Max | RWKV-7 1.5B Q8_0 | 2 | 8 | 5.85 | 9.61 | exact oracle sequence; 144 selective Q8 tensors |

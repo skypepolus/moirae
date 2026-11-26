@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
         uint8_t state = 0;
         int input;
         while ((input = fgetc(stdin)) != EOF && input != 0x03) {
-            if (input == 0x1e || input == 0x1f) {
+            if (input == 0x1d || input == 0x1e || input == 0x1f) {
                 state = (uint8_t)input;
                 continue;
             }
@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
                 state = 0;
                 continue;
             }
-            if (state == 0x1e &&
+            if ((state == 0x1e || state == 0x1d) &&
                 length + 1 < (int)sizeof(prompt)) {
                 prompt[length++] = (char)input;
             } else if (state == 0x1f && input == '\\' ) {
