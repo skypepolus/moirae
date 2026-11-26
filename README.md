@@ -2,6 +2,8 @@
 
 A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon using file-backed shared token histories and Unix Domain Socket (UDS) notifications.
 
+See [RWKV.md](RWKV.md) for the planned RWKV-7 recurrent-state engine.
+
 ## Architectural Philosophy: Simplicity and Raw Throughput
 
 To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture** with a linear KV cache. The backend keeps one active KV context at a time; each session's token history and context offsets persist for coordinator-managed restart and replay.
