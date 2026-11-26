@@ -122,8 +122,15 @@ greedy generation remains exact while decode throughput increased from
 approximately `3.49` to `9.33` tokens/second on the same machine. Ephemeral
 allocations dropped from `9,384` to `2,864` for the eight tokens; dispatches
 remain `2,872`, so command scheduling—not weight copying—is now the dominant
-overhead. The remaining buffer allocation count is asserted to prevent
-regression.
+overhead.
+
+A subsequent optimization removes per-layer low-rank weight transposition and
+reuses the recurrent-update buffers and CPU workspaces. After prefill, the
+eight-token decode test now records zero new Metal buffers (previously 2,864)
+while retaining 2,872 dispatches. FP16 and Q8_0 retain the same eight greedy
+IDs and the FP16 selected-logit tolerances. The per-token autorelease pool
+also bounds temporary Objective-C objects. See `PERFORMANCE.md` for the
+short-run measurements; no broader memory or throughput claim is implied.
 
 Phase 3 is complete for the supported FP16 and Q8_0 paths:
 
@@ -159,10 +166,21 @@ Moirae session/history ownership and UDS prompt/reply protocol:
 - A native Ananke `RWKT` trie tokenizer runtime with C parity fixtures.
 - A catalogued `rwkv` prompt style using the official 1.5B template shape and
   automatic BOS insertion for the first turn.
-- A versioned `RWKVST01` snapshot containing seen-token count, fixed channel,
+- A versioned `RWKVST02` snapshot containing seen-token count, fixed channel,
   time-shift, FP32 WKV, and first-value state.
-- Snapshot saves are atomic; loads verify dimensions, FP32 dtype, AOT source
-  SHA-256, and trailing length before mutating state.
+- Snapshot saves are atomic; loads verify dimensions, FP32 dtype, the SHA-256
+  of the complete converted AOT, and trailing length before mutating state.
+  FP16 and Q8 snapshots cannot be interchanged, even when their source is the
+  same. The snapshot payload itself has no checksum to detect same-length
+  corruption.
+- Legacy `RWKVST01` snapshots are rejected because they do not identify the
+  converted AOT. They cannot be safely upgraded automatically; retain them for
+  use with the previous backend and start a new session with this backend.
+- AOT hashing reads the entire file once per backend process on first snapshot
+  save or load, adding disk I/O and startup or first-turn latency. The digest is
+  cached for that process; AOT files must remain unchanged while it is running.
+  Hashing uses a temporary 256 KiB read buffer; see `PERFORMANCE.md` for the
+  warm-cache measurements and memory trade-off.
 - A managed two-turn test stops the backend between turns and proves restored
   recurrent state, unchanged snapshot size, model ownership, and output
   delivery.
@@ -211,11 +229,41 @@ native attempt did not voluntarily emit a call, so Phase 5 records the
 read-only round trip as infrastructure-supported rather than a model-quality
 guarantee.
 
-Phase 5 is implementation-complete. The remaining limitation is model behavior:
-the selected 1.5B base checkpoint is not certified for reliable voluntary tool
-calls. Continue Chat can use the native model, while tool-heavy workloads
-should wait for a stronger instruction-tuned RWKV checkpoint or remain
-subject to client policy.
+Live Moirai Coordinator testing exposed and fixed several defects that the
+mocked and restart-based tests could not see:
+
+- The input frontend rejected (rather than NAK'd) a prompt arriving while the
+  backend saved state.
+- The output frontend exited after one reply instead of serving the stream
+  until shutdown, and the backend did not forward shutdown to it.
+- Follow-up turns reached the model as bare text without `User:`/`Assistant:`
+  framing or a separator after the previous reply.
+- Replies began with the `>` the model emits to close the official
+  `<think></think` prompt suffix (and usually a newline), which also broke
+  tool-call framing. The prompt itself is the official form and is unchanged;
+  the output frontend now drops that leading `>` and whitespace.
+- Tool results were framed with Granite role tokens. RWKV now receives
+  `User: The tool returned this output:` plus an instruction to answer in plain
+  text; without it the base model repeats the call indefinitely.
+- The Q8_0 model emitted a correct call and then invented a tool response and
+  further turns. The output frontend now asks the backend to stop the reply
+  once `</tool_call>` closes a call (`RWKV7_CMD_STOP_REPLY`, outside the shared
+  wire protocol and ignored when idle) and discards trailing tokens, so the
+  engine learns only a generic "end this reply" command and no tool semantics.
+
+Back-to-back turns and the stop request are covered by
+`test_rwkv7_session_e2e`.
+
+Phase 5 evidence for the read-only round trip: a real Moirai HTTP gateway
+(`python -m moirai`) running the FP16 and Q8_0 1.5B models received an
+OpenAI-style request with a `Read` function tool; the model emitted
+`{"name": "Read", "arguments": {"filepath": "README.md"}}`, the gateway
+returned `finish_reason: tool_calls`, the client read the file and posted the
+result, and the model answered with the correct first line (`# myth-of-er`).
+Limits of that evidence: it is one prompt and one tool on a base checkpoint, so
+reliability across prompts is unmeasured; the client was a script using the
+same request shape as Continue, not the Continue application itself; and the
+model keeps generating after its answer until the token limit.
 
 ## Goal
 

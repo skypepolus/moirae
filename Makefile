@@ -96,7 +96,7 @@ all: qwen_all
 
 .PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_weights \
 	auxiliary_native
-.PHONY: rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode \
+.PHONY: rwkv7_send_stop rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode \
 	test_rwkv7_session test_rwkv7_session_e2e rwkv7_session_tools \
 	rwkv7_backend rwkv7_frontends \
 	rwkv7_shutdown rwkv7_all rwkv7_fp16 rwkv7_q8_0 rwkv7_q4_k_m \
@@ -167,9 +167,10 @@ test_rwkv7_session: $(RWKV7_BUILD_DIR)/test_rwkv7_session
 	@test -n "$(RWKV7_AOT)" || \
 		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
 	$(RWKV7_BUILD_DIR)/test_rwkv7_session \
-		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT)
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) $(RWKV7_OTHER_AOT)
 
-test_rwkv7_session_e2e: rwkv7_session_tools rwkv7_backend rwkv7_frontends
+test_rwkv7_session_e2e: rwkv7_session_tools rwkv7_backend rwkv7_frontends \
+		rwkv7_shutdown rwkv7_send_stop
 	@test -n "$(RWKV7_AOT)" || \
 		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
 	@test -n "$(RWKV7_TOKENIZER)" || \
@@ -214,8 +215,15 @@ rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c \
 		-DMOIRAE_CONTEXT_LIMIT=16384u \
 		engines/rwkv7/frontend/rwkv7_output.c \
 		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
-		shared/shm_utils.c shared/uds_server.c -o \
+		shared/shm_utils.c shared/uds_server.c shared/uds_client.c -o \
 		$(RWKV7_BUILD_DIR)/rwkv7_output
+
+rwkv7_send_stop: tests/rwkv7_send_stop.c shared/qwen_session.c \
+		shared/uds_client.c include/rwkv7_protocol.h | $(RWKV7_BUILD_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u tests/rwkv7_send_stop.c \
+		shared/qwen_session.c shared/uds_client.c -o \
+		$(RWKV7_BUILD_DIR)/rwkv7_send_stop
 
 rwkv7_shutdown: tools/qwen_shutdown.c shared/qwen_session.c shared/uds_client.c
 	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \

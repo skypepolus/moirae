@@ -1,5 +1,6 @@
 #include "qwen_session.h"
 #include "rwkv7_metal.h"
+#include "rwkv7_protocol.h"
 #include "rwkv7_session.h"
 #include "shm_ipc_protocol.h"
 
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
 
@@ -24,6 +26,21 @@ static void release_owner(QwenSession *session, uint64_t owner) {
         &session->metadata->owner, &expected, none,
         memory_order_release, memory_order_relaxed
     );
+}
+
+/* Drains queued control frames between tokens; returns 1 to end the reply. */
+static int reply_stop_requested(
+    int server, uint64_t session_id, int *shutdown_requested
+) {
+    UDSControlFrame frame;
+    int stop = 0;
+    while (recv(server, &frame, sizeof(frame), MSG_DONTWAIT) ==
+           (ssize_t)sizeof(frame)) {
+        if (frame.session_id != session_id) continue;
+        if (frame.cmd == RWKV7_CMD_STOP_REPLY) stop = 1;
+        else if (frame.cmd == UDS_CMD_SHUTDOWN) *shutdown_requested = 1;
+    }
+    return stop;
 }
 
 static uint32_t greedy(const float *logits, uint32_t count) {
@@ -126,6 +143,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     int result = 0;
+    int shutdown_requested = 0;
     while (1) {
         UDSControlFrame frame;
         if (server_receive_frame(server, &frame) !=
@@ -191,6 +209,7 @@ int main(int argc, char **argv) {
             const char *configured = getenv("MOIRAE_RWKV7_MAX_GEN_TOKENS");
             if (configured) maximum = (uint32_t)strtoul(configured, NULL, 10);
             uint32_t generated = 0;
+            int stopped = 0;
             while (!result && have_next && next != 0 && generated < maximum) {
                 uint64_t output_offset = atomic_load(
                     &session.metadata->end_offset
@@ -225,11 +244,17 @@ int main(int argc, char **argv) {
                 processed = output_offset + 1;
                 next = greedy(logits, config->vocab_size);
                 ++generated;
+                if (reply_stop_requested(
+                        server, session_id, &shutdown_requested
+                    )) {
+                    stopped = 1;
+                    break;
+                }
             }
             UDSControlFrame finish = {
                 .cmd = final_status == QWEN_SESSION_ERROR
                     ? UDS_CMD_ECHO_ERROR
-                    : generated >= maximum
+                    : !stopped && generated >= maximum
                         ? UDS_CMD_ECHO_TRUNCATED
                         : UDS_CMD_ECHO_EOS,
                 .session_id = session_id,
@@ -238,7 +263,7 @@ int main(int argc, char **argv) {
             send_control_frame(output, &finish);
             close(output);
         }
-        if (rwkv7_session_state_save(session_id, model, state) != 0) {
+        if (!result && rwkv7_session_state_save(session_id, model, state) != 0) {
             final_status = QWEN_SESSION_ERROR;
             result = 1;
         }
@@ -246,10 +271,19 @@ int main(int argc, char **argv) {
             QWEN_SESSION_ERROR;
         atomic_store(&session.metadata->status, final_status);
         release_owner(&session, backend_owner);
-        if (result || shutdown_complete) break;
+        if (result || shutdown_complete || shutdown_requested) break;
+    }
+    if (access(output_path, F_OK) == 0) {
+        int output = connect_uds(output_path);
+        if (output >= 0) {
+            UDSControlFrame shutdown_frame = {
+                .cmd = UDS_CMD_SHUTDOWN, .session_id = session_id
+            };
+            send_control_frame(output, &shutdown_frame);
+            close(output);
+        }
     }
     free(logits);
-    rwkv7_session_state_save(session_id, model, state);
     rwkv7_model_state_release(state);
     rwkv7_model_close(model);
     rwkv7_metal_release(metal);

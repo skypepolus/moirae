@@ -47,11 +47,10 @@ int main(int argc, char **argv) {
     uint32_t tokens[QWEN_SESSION_CONTEXT_LIMIT];
     char prompt[ANANKE_RWKV_MAX_TEXT];
     int length = 0;
+    /* Bare user text needs the chat framing; raw prompts are already framed. */
+    const int needs_framing = !raw;
     if (direct_prompt && !raw) {
-        length = snprintf(
-            prompt, sizeof(prompt), "User: %s\n\nAssistant: <think></think",
-            direct_prompt
-        );
+        length = snprintf(prompt, sizeof(prompt), "%s", direct_prompt);
     } else {
         unsigned char frame;
         if (fread(&frame, 1, 1, stdin) != 1 || frame != 0x02) return 1;
@@ -89,11 +88,6 @@ int main(int argc, char **argv) {
         if (input != 0x03) return 1;
     }
     if (length < 0 || (size_t)length >= sizeof(prompt)) return 1;
-    int count = ananke_rwkv_tokenize(
-        tokenizer, tokenizer_size, prompt, length,
-        tokens, QWEN_SESSION_CONTEXT_LIMIT
-    );
-    if (count <= 0) return 1;
     QwenSession session;
     if (qwen_session_open(session_id, 1, &session) != 0) return 1;
     if (qwen_session_require_model(&session, QWEN_SESSION_MODEL) != 0)
@@ -104,12 +98,37 @@ int main(int argc, char **argv) {
     uint64_t expected = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
     if (!atomic_compare_exchange_strong(
             &session.metadata->owner, &expected, owner
-        )) return 1;
+        )) {
+        /* The backend still owns the session; let the caller retry. */
+        putchar(0x15);
+        fflush(stdout);
+        qwen_session_close(&session);
+        munmap(tokenizer, tokenizer_size);
+        return 0;
+    }
     uint64_t end = atomic_load(&session.metadata->end_offset);
     uint64_t start = end;
     uint64_t capacity = atomic_load(&session.metadata->history_capacity);
     uint64_t prefix = end == 0 ? 1 : 0;
-    if (prefix + (uint64_t)count > capacity - end) return 1;
+    char framed[ANANKE_RWKV_MAX_TEXT];
+    const char *text = prompt;
+    if (needs_framing) {
+        /* The previous reply's end-of-text token is not kept in history. */
+        int framed_length = snprintf(
+            framed, sizeof(framed),
+            "%sUser: %.*s\n\nAssistant: <think></think",
+            end == 0 ? "" : "\n\n", length, prompt
+        );
+        if (framed_length < 0 || (size_t)framed_length >= sizeof(framed))
+            goto reject;
+        text = framed;
+        length = framed_length;
+    }
+    int count = ananke_rwkv_tokenize(
+        tokenizer, tokenizer_size, text, length,
+        tokens, QWEN_SESSION_CONTEXT_LIMIT
+    );
+    if (count <= 0 || prefix + (uint64_t)count > capacity - end) goto reject;
     if (prefix) session.tokens[end++] = 0;
     for (int index = 0; index < count; ++index)
         session.tokens[end++] = tokens[index];
@@ -140,4 +159,14 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     return result;
+
+reject:
+    /* Nothing was appended; hand the session back before failing. */
+    atomic_store(&session.metadata->owner,
+                 qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0));
+    qwen_session_close(&session);
+    munmap(tokenizer, tokenizer_size);
+    putchar(0x18);
+    fflush(stdout);
+    return 1;
 }
