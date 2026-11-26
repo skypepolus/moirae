@@ -60,12 +60,16 @@ typedef struct Rwkv7TimeMixWeights {
     const uint16_t *k_k;
     const uint16_t *k_a;
     const uint16_t *r_k;
-    const uint16_t *receptance;
-    const uint16_t *key;
-    const uint16_t *value;
+    const void *receptance;
+    const void *key;
+    const void *value;
     const uint16_t *group_norm_weight;
     const uint16_t *group_norm_bias;
-    const uint16_t *output;
+    const void *output;
+    uint32_t receptance_type;
+    uint32_t key_type;
+    uint32_t value_type;
+    uint32_t output_type;
 } Rwkv7TimeMixWeights;
 
 typedef struct Rwkv7BlockWeights {
@@ -75,8 +79,10 @@ typedef struct Rwkv7BlockWeights {
     const uint16_t *ffn_norm_weight;
     const uint16_t *ffn_norm_bias;
     const uint16_t *ffn_x_k;
-    const uint16_t *ffn_key;
-    const uint16_t *ffn_value;
+    const void *ffn_key;
+    const void *ffn_value;
+    uint32_t ffn_key_type;
+    uint32_t ffn_value_type;
 } Rwkv7BlockWeights;
 
 Rwkv7Metal *rwkv7_metal_init(const char *metallib_path);

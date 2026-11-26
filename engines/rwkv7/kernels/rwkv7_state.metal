@@ -70,6 +70,44 @@ kernel void rwkv7_fp16_weights_float_gemv(
     }
 }
 
+kernel void rwkv7_q8_gemv(
+    device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant Rwkv7StateParams &params [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint width [[threads_per_threadgroup]]
+) {
+    if (row >= params.heads) {
+        return;
+    }
+    const uint groups = params.head_size / 32;
+    float sum = 0.0f;
+    for (uint group = lane; group < groups; group += width) {
+        device const uchar *block =
+            weights + ((ulong)row * groups + group) * 34;
+        float scale = float(*(device const half *)block);
+        device const char *quantized = (device const char *)(block + 2);
+        uint offset = group * 32;
+        for (uint index = 0; index < 32; ++index) {
+            sum += scale * float(quantized[index]) * input[offset + index];
+        }
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) {
+        partial[lane >> 5] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        float total = 0.0f;
+        for (uint group = 0; group < (width + 31) / 32; ++group)
+            total += partial[group];
+        output[row] = total;
+    }
+}
+
 kernel void rwkv7_wkv_update(
     device const float *state [[buffer(0)]],
     device const float *decay [[buffer(1)]],

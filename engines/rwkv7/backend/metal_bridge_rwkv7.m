@@ -15,6 +15,7 @@ typedef struct Rwkv7Metal {
     id<MTLComputePipelineState> update;
     id<MTLComputePipelineState> gemv;
     id<MTLComputePipelineState> float_gemv;
+    id<MTLComputePipelineState> q8_gemv;
     id<MTLBuffer> file_buffer;
     id<MTLBuffer> projection_input;
     id<MTLBuffer> projection_output;
@@ -125,6 +126,20 @@ Rwkv7Metal *rwkv7_metal_init(const char *metallib_path) {
         newComputePipelineStateWithFunction:function error:&error];
     if (!context->float_gemv) {
         failed("Cannot create RWKV-7 float-input GEMV pipeline", error);
+        rwkv7_metal_release(context);
+        return NULL;
+    }
+    function = [library newFunctionWithName:@"rwkv7_q8_gemv"];
+    if (!function) {
+        failed("Missing rwkv7_q8_gemv kernel", nil);
+        rwkv7_metal_release(context);
+        return NULL;
+    }
+    error = nil;
+    context->q8_gemv = [context->device
+        newComputePipelineStateWithFunction:function error:&error];
+    if (!context->q8_gemv) {
+        failed("Cannot create RWKV-7 Q8 GEMV pipeline", error);
         rwkv7_metal_release(context);
         return NULL;
     }
@@ -326,15 +341,17 @@ static float sigmoid(float value) {
 }
 
 int projection_float(
-    Rwkv7Metal *context, const uint16_t *weights, const float *input,
-    float *output, uint32_t rows, uint32_t columns
+    Rwkv7Metal *context, const void *weights, uint32_t type,
+    const float *input, float *output, uint32_t rows, uint32_t columns
 ) {
     size_t weight_bytes = 0;
     size_t input_bytes = 0;
     size_t output_bytes = 0;
     size_t weight_count = 0;
     if (multiply_size(rows, columns, &weight_count) < 0 ||
-        multiply_size(weight_count, sizeof(uint16_t), &weight_bytes) < 0 ||
+        (type == 1
+            ? multiply_size(weight_count, sizeof(uint16_t), &weight_bytes)
+            : multiply_size(weight_count / 32, 34, &weight_bytes)) < 0 ||
         multiply_size(columns, sizeof(float), &input_bytes) < 0 ||
         multiply_size(rows, sizeof(float), &output_bytes) < 0) {
         return failed("RWKV-7 float projection dimensions overflow", nil);
@@ -389,9 +406,11 @@ int projection_float(
         uint32_t columns;
     } params = {rows, columns};
     [encoder setBytes:&params length:sizeof(params) atIndex:7];
-    [encoder setComputePipelineState:context->float_gemv];
+    id<MTLComputePipelineState> pipeline =
+        type == 8 ? context->q8_gemv : context->float_gemv;
+    [encoder setComputePipelineState:pipeline];
     NSUInteger width = MIN((NSUInteger)256,
-        context->float_gemv.maxTotalThreadsPerThreadgroup);
+        pipeline.maxTotalThreadsPerThreadgroup);
     [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
     [encoder endEncoding];
@@ -425,7 +444,7 @@ static int transposed_projection(
         }
     }
     int result = projection_float(
-        context, transposed, input, output, columns, rows
+        context, transposed, 1, input, output, columns, rows
     );
     free(transposed);
     return result;
@@ -537,14 +556,17 @@ int rwkv7_metal_time_mix(
         for (uint32_t index = 0; index < hidden_size; ++index)
             decay[index] = expf(-0.606531f *
                 sigmoid(decay[index] + half_to_float(weights->w0[index])));
-        result = projection_float(context, weights->receptance, xr, receptance,
+        result = projection_float(context, weights->receptance,
+                            weights->receptance_type, xr, receptance,
                             hidden_size, hidden_size);
     }
     if (result == 0)
-        result = projection_float(context, weights->key, xk, key,
+        result = projection_float(context, weights->key, weights->key_type,
+                            xk, key,
                             hidden_size, hidden_size);
     if (result == 0)
-        result = projection_float(context, weights->value, xv, value,
+        result = projection_float(context, weights->value,
+                            weights->value_type, xv, value,
                             hidden_size, hidden_size);
     if (result == 0) {
         if (!use_value_mix) {
@@ -650,7 +672,8 @@ int rwkv7_metal_time_mix(
                     gate_g[index];
             }
         }
-        result = projection_float(context, weights->output, decay,
+        result = projection_float(context, weights->output,
+                            weights->output_type, decay,
                             attention_output, hidden_size, hidden_size);
     }
     free(storage);
@@ -745,7 +768,8 @@ int rwkv7_metal_block(
             channel_mixed, hidden_size
         );
         result = projection_float(
-            context, weights->ffn_key, channel_mixed, intermediate,
+            context, weights->ffn_key, weights->ffn_key_type,
+            channel_mixed, intermediate,
             intermediate_size, hidden_size
         );
     }
@@ -755,7 +779,8 @@ int rwkv7_metal_block(
             intermediate[index] = value * value;
         }
         result = projection_float(
-            context, weights->ffn_value, intermediate, next_residual,
+            context, weights->ffn_value, weights->ffn_value_type,
+            intermediate, next_residual,
             hidden_size, intermediate_size
         );
     }

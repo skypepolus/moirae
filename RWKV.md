@@ -125,6 +125,30 @@ remain `2,872`, so command scheduling—not weight copying—is now the dominant
 overhead. The remaining buffer allocation count is asserted to prevent
 regression.
 
+Phase 3 is complete for the supported FP16 and Q8_0 paths:
+
+- FP16 remains within the Phase 2 numeric tolerance and retains exact greedy
+  IDs across all captured cases.
+- Q8_0 is available only for the six large dense projection families
+  (`receptance`, `key`, `value`, attention output, FFN key, FFN value). The
+  embedding, output head, normalization parameters, token-shift parameters,
+  low-rank controls, decay/gate vectors, and recurrent state remain FP16/FP32.
+- The full Q8_0 1.5B conversion completed and matched the exact eight-token
+  sequence `45, 40213, 363, 11, 6884, 261, 24242, 57260`.
+- Q8_0 measured approximately `9.29` decode tokens/second and faster prefill;
+  dispatches and state/allocation bounds remained unchanged.
+- TTFT, prefill rate, decode rate, state bytes, and dispatch/allocation counts
+  are recorded by `test_rwkv7_decode`.
+- Thread count remains bounded: the implementation has no worker threads,
+  background allocators, or growing per-token structures.
+
+Q4_K_M is deliberately not enabled. The repository has no pinned RWKV-specific
+Q4_K_M converter/precision contract or independent oracle, and the quantization
+policy forbids silently reusing a transformer layout. Q4_K_M therefore remains
+a separate future checkpoint after a verified RWKV converter exists. Batched
+prefill is likewise deferred until deterministic recurrence semantics are
+implemented and tested.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the

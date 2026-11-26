@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <mach/mach_time.h>
 
 static uint32_t argmax_finite(const float *logits, uint32_t count) {
@@ -44,16 +45,21 @@ int main(int argc, char **argv) {
         (double)(prefill_stop - prefill_start) *
         (double)timebase.numer / (double)timebase.denom / 1.0e9;
     uint32_t argmax = argmax_finite(logits, config->vocab_size);
-    if (argc == 4 && strtoul(argv[3], NULL, 10) == 33155) {
+    int expected_fp16 =
+        strstr(argv[2], "q8_0") == NULL && strstr(argv[2], "-q8") == NULL;
+    if (expected_fp16 && argc == 4 &&
+        strtoul(argv[3], NULL, 10) == 33155) {
         assert(argmax == 45);
         assert(fabsf(logits[0] + 4.752658843f) <= 2.0e-3f);
         assert(fabsf(logits[45] - 2.046083927f) <= 2.0e-3f);
     }
-    if (argc == 5 && strtoul(argv[3], NULL, 10) == 33155 &&
+    if (expected_fp16 && argc == 5 &&
+        strtoul(argv[3], NULL, 10) == 33155 &&
         strtoul(argv[4], NULL, 10) == 40213) {
         assert(argmax == 45);
     }
-    if (argc == 6 && strtoul(argv[3], NULL, 10) == 33155 &&
+    if (expected_fp16 && argc == 6 &&
+        strtoul(argv[3], NULL, 10) == 33155 &&
         strtoul(argv[4], NULL, 10) == 40213 &&
         strtoul(argv[5], NULL, 10) == 45) {
         assert(argmax == 40213);
@@ -78,7 +84,7 @@ int main(int argc, char **argv) {
     }
     const uint64_t stop = mach_absolute_time();
     for (size_t index = 0; index < generation_count; ++index)
-        assert(generated[index] == expected[index]);
+        assert(        generated[index] == expected[index]);
     Rwkv7MetalMetrics metrics = rwkv7_metal_metrics(metal);
     double seconds = (double)(stop - start) * (double)timebase.numer /
                      (double)timebase.denom / 1.0e9;

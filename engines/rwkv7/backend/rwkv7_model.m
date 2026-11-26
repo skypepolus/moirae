@@ -15,6 +15,7 @@
 typedef struct {
     char name[96];
     uint64_t offset;
+    uint32_t type;
 } Rwkv7Tensor;
 
 struct Rwkv7Model {
@@ -45,23 +46,32 @@ static float json_float(const char *json, const char *key) {
 
 float half_to_float(uint16_t value);
 int projection_float(
-    Rwkv7Metal *context, const uint16_t *weights, const float *input,
-    float *output, uint32_t rows, uint32_t columns
+    Rwkv7Metal *context, const void *weights, uint32_t type,
+    const float *input, float *output, uint32_t rows, uint32_t columns
 );
 void layer_norm_public(
     const float *input, const uint16_t *weight, const uint16_t *bias,
     float *output, uint32_t size, float epsilon
 );
 
-static const uint16_t *tensor(const Rwkv7Model *model, const char *name) {
+static const Rwkv7Tensor *tensor_entry(
+    const Rwkv7Model *model, const char *name
+) {
     for (size_t index = 0; index < model->tensor_count; ++index) {
         if (strcmp(model->tensors[index].name, name) == 0) {
-            return (const uint16_t *)(model->mapping +
-                                      model->tensors[index].offset);
+            return &model->tensors[index];
         }
     }
     fprintf(stderr, "[RWKV7] Missing tensor %s\n", name);
     return NULL;
+}
+
+static const uint16_t *tensor(
+    const Rwkv7Model *model, const char *name
+) {
+    const Rwkv7Tensor *entry = tensor_entry(model, name);
+    return entry
+        ? (const uint16_t *)(model->mapping + entry->offset) : NULL;
 }
 
 static int fill_block_weights(
@@ -71,8 +81,17 @@ static int fill_block_weights(
     do { \
         char name[128]; \
         snprintf(name, sizeof(name), "blk.%u.%s", layer, suffix); \
-        weights->field = tensor(model, name); \
+        const Rwkv7Tensor *entry = tensor_entry(model, name); \
+        weights->field = entry ? \
+            (void *)(model->mapping + entry->offset) : NULL; \
         if (!weights->field) return -1; \
+    } while (0)
+#define FETCH_TYPED(field, type_field, suffix) \
+    do { \
+        FETCH(field, suffix); \
+        char name[128]; \
+        snprintf(name, sizeof(name), "blk.%u.%s", layer, suffix); \
+        weights->type_field = tensor_entry(model, name)->type; \
     } while (0)
     FETCH(time_mix.x_r, "attn.x_r");
     FETCH(time_mix.x_w, "attn.x_w");
@@ -94,20 +113,22 @@ static int fill_block_weights(
     FETCH(time_mix.k_k, "attn.k_k");
     FETCH(time_mix.k_a, "attn.k_a");
     FETCH(time_mix.r_k, "attn.r_k");
-    FETCH(time_mix.receptance, "attn.receptance.weight");
-    FETCH(time_mix.key, "attn.key.weight");
-    FETCH(time_mix.value, "attn.value.weight");
+    FETCH_TYPED(time_mix.receptance, time_mix.receptance_type,
+                "attn.receptance.weight");
+    FETCH_TYPED(time_mix.key, time_mix.key_type, "attn.key.weight");
+    FETCH_TYPED(time_mix.value, time_mix.value_type, "attn.value.weight");
     FETCH(time_mix.group_norm_weight, "attn.ln_x.weight");
     FETCH(time_mix.group_norm_bias, "attn.ln_x.bias");
-    FETCH(time_mix.output, "attn.output.weight");
+    FETCH_TYPED(time_mix.output, time_mix.output_type, "attn.output.weight");
     FETCH(attention_norm_weight, "attn_norm.weight");
     FETCH(attention_norm_bias, "attn_norm.bias");
     FETCH(ffn_norm_weight, "ffn_norm.weight");
     FETCH(ffn_norm_bias, "ffn_norm.bias");
     FETCH(ffn_x_k, "ffn.x_k");
-    FETCH(ffn_key, "ffn.key.weight");
-    FETCH(ffn_value, "ffn.value.weight");
+    FETCH_TYPED(ffn_key, ffn_key_type, "ffn.key.weight");
+    FETCH_TYPED(ffn_value, ffn_value_type, "ffn.value.weight");
 #undef FETCH
+#undef FETCH_TYPED
     return 0;
 }
 
@@ -210,8 +231,9 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         const char *name = cursor + strlen("{\"name\":\"");
         const char *name_end = strchr(name, '"');
         const char *offset = strstr(name_end, "\"offset\":");
+        const char *type = strstr(name_end, "\"type\":\"");
         const char *end = strchr(offset, '}');
-        if (!name_end || !offset || !end ||
+        if (!name_end || !offset || !type || !end || type > end ||
             (size_t)(name_end - name) >=
                 sizeof(model->tensors[0].name)) {
             goto invalid;
@@ -220,6 +242,8 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         memcpy(entry->name, name, (size_t)(name_end - name));
         entry->name[name_end - name] = 0;
         entry->offset = strtoull(offset + strlen("\"offset\":"), NULL, 10);
+        entry->type = strncmp(type + strlen("\"type\":\""), "q8_0", 4) == 0
+            ? 8 : 1;
         if (entry->offset >= model->size) goto invalid;
         cursor = end + 1;
     }
@@ -340,7 +364,7 @@ int rwkv7_model_step(
         hidden, config->norm_epsilon
     );
     if (projection_float(
-        model->metal, output_weight, pre_normalized, logits,
+        model->metal, output_weight, 1, pre_normalized, logits,
         config->vocab_size, hidden
     ) != 0) {
         free(residual);
