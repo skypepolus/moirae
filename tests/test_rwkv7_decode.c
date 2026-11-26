@@ -95,8 +95,8 @@ int main(int argc, char **argv) {
             config->head_dim * config->head_dim * sizeof(float);
     if (benchmark_generation) {
         assert(metrics.dispatches == 2872);
-        assert(metrics.command_buffers == 2872);
-        assert(metrics.allocated_buffers == 2864);
+        assert(metrics.command_buffers == 968);
+        assert(metrics.allocated_buffers == 0);
     }
     printf(
         "{\"argmax\":%u,\"logit0\":%.9g,\"logit45\":%.9g,"

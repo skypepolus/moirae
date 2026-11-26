@@ -4,7 +4,7 @@
 #include "rwkv7_metal.h"
 #include <stdint.h>
 
-#define RWKV7_SESSION_STATE_VERSION 1u
+#define RWKV7_SESSION_STATE_VERSION 2u
 #define RWKV7_FINGERPRINT_SIZE 64
 
 typedef struct __attribute__((packed)) {
@@ -18,7 +18,7 @@ typedef struct __attribute__((packed)) {
     uint32_t num_layers;
     uint32_t float_bytes;
     uint32_t reserved;
-    char source_fingerprint[RWKV7_FINGERPRINT_SIZE];
+    char aot_fingerprint[RWKV7_FINGERPRINT_SIZE];
     uint64_t channel_bytes;
     uint64_t time_bytes;
     uint64_t wkv_bytes;

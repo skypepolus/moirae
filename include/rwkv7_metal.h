@@ -89,6 +89,7 @@ Rwkv7Metal *rwkv7_metal_init(const char *metallib_path);
 int rwkv7_metal_bind_file(
     Rwkv7Metal *context, void *mapping, size_t length
 );
+void rwkv7_metal_unbind_file(Rwkv7Metal *context, const void *mapping);
 int rwkv7_metal_wkv_update(
     Rwkv7Metal *context,
     const float *state,
@@ -156,6 +157,7 @@ int rwkv7_metal_block(
 Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path);
 void rwkv7_model_close(Rwkv7Model *model);
 const Rwkv7ModelConfig *rwkv7_model_config(const Rwkv7Model *model);
+const char *rwkv7_model_fingerprint(const Rwkv7Model *model);
 Rwkv7ModelState *rwkv7_model_state_create(const Rwkv7Model *model);
 void rwkv7_model_state_release(Rwkv7ModelState *state);
 int rwkv7_model_step(

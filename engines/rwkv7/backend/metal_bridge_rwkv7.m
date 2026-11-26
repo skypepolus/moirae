@@ -15,10 +15,17 @@ typedef struct Rwkv7Metal {
     id<MTLComputePipelineState> update;
     id<MTLComputePipelineState> gemv;
     id<MTLComputePipelineState> float_gemv;
+    id<MTLComputePipelineState> transposed_gemv;
     id<MTLComputePipelineState> q8_gemv;
     id<MTLBuffer> file_buffer;
     id<MTLBuffer> projection_input;
     id<MTLBuffer> projection_output;
+    id<MTLBuffer> state_buffers[7];
+    size_t state_buffer_lengths[7];
+    float *time_workspace;
+    size_t time_workspace_size;
+    float *block_workspace;
+    size_t block_workspace_size;
     void *file_mapping;
     size_t file_length;
     size_t projection_input_length;
@@ -49,6 +56,14 @@ int rwkv7_metal_bind_file(
     context->file_mapping = mapping;
     context->file_length = length;
     return 0;
+}
+
+void rwkv7_metal_unbind_file(Rwkv7Metal *context, const void *mapping) {
+    if (context && context->file_mapping == mapping) {
+        context->file_buffer = nil;
+        context->file_mapping = NULL;
+        context->file_length = 0;
+    }
 }
 
 static int multiply_size(size_t count, size_t item_size, size_t *result) {
@@ -129,6 +144,20 @@ Rwkv7Metal *rwkv7_metal_init(const char *metallib_path) {
         rwkv7_metal_release(context);
         return NULL;
     }
+    function = [library newFunctionWithName:@"rwkv7_fp16_transposed_float_gemv"];
+    if (!function) {
+        failed("Missing rwkv7_fp16_transposed_float_gemv kernel", nil);
+        rwkv7_metal_release(context);
+        return NULL;
+    }
+    error = nil;
+    context->transposed_gemv = [context->device
+        newComputePipelineStateWithFunction:function error:&error];
+    if (!context->transposed_gemv) {
+        failed("Cannot create RWKV-7 transposed GEMV pipeline", error);
+        rwkv7_metal_release(context);
+        return NULL;
+    }
     function = [library newFunctionWithName:@"rwkv7_q8_gemv"];
     if (!function) {
         failed("Missing rwkv7_q8_gemv kernel", nil);
@@ -184,21 +213,23 @@ int rwkv7_metal_wkv_update(
     };
     const size_t sizes[] = {
         matrix_bytes, vector_bytes, vector_bytes,
-        vector_bytes, vector_bytes, vector_bytes
+        vector_bytes, vector_bytes, vector_bytes, matrix_bytes
     };
     id<MTLBuffer> buffers[7] = {nil};
-    for (NSUInteger index = 0; index < 6; ++index) {
-        buffers[index] = [context->device
-            newBufferWithBytes:inputs[index] length:sizes[index]
-            options:MTLResourceStorageModeShared];
-        if (!buffers[index]) {
-            return failed("Cannot allocate RWKV-7 state input", nil);
+    for (NSUInteger index = 0; index < 7; ++index) {
+        if (!context->state_buffers[index] ||
+            context->state_buffer_lengths[index] < sizes[index]) {
+            id<MTLBuffer> buffer = [context->device
+                newBufferWithLength:sizes[index]
+                options:MTLResourceStorageModeShared];
+            if (!buffer)
+                return failed("Cannot allocate RWKV-7 state buffer", nil);
+            context->state_buffers[index] = buffer;
+            context->state_buffer_lengths[index] = sizes[index];
+            context->metrics.allocated_buffers++;
         }
-    }
-    buffers[6] = [context->device newBufferWithLength:matrix_bytes
-        options:MTLResourceStorageModeShared];
-    if (!buffers[6]) {
-        return failed("Cannot allocate RWKV-7 state output", nil);
+        buffers[index] = context->state_buffers[index];
+        if (index < 6) memcpy([buffers[index] contents], inputs[index], sizes[index]);
     }
 
     id<MTLCommandBuffer> command = [context->queue commandBuffer];
@@ -211,7 +242,6 @@ int rwkv7_metal_wkv_update(
         return failed("Cannot create RWKV-7 compute encoder", nil);
     }
     context->metrics.command_buffers++;
-    context->metrics.allocated_buffers += 7;
     for (NSUInteger index = 0; index < 7; ++index) {
         [encoder setBuffer:buffers[index] offset:0 atIndex:index];
     }
@@ -340,114 +370,195 @@ static float sigmoid(float value) {
     return exponential / (1.0f + exponential);
 }
 
-int projection_float(
-    Rwkv7Metal *context, const void *weights, uint32_t type,
-    const float *input, float *output, uint32_t rows, uint32_t columns
+typedef struct {
+    const void *weights;
+    uint32_t type;
+    int transpose;
+    const float *input;
+    float *output;
+    uint32_t rows;
+    uint32_t columns;
+    /* Reads the previous job's output on the GPU, squaring its ReLU. */
+    int chained_relu_square;
+} ProjectionJob;
+
+#define PROJECTION_BATCH_LIMIT 8
+#define ARENA_ALIGNMENT 16u
+
+static size_t align_up(size_t value) {
+    return (value + ARENA_ALIGNMENT - 1) & ~(size_t)(ARENA_ALIGNMENT - 1);
+}
+
+static int reserve_arena(
+    Rwkv7Metal *context, id<MTLBuffer> __strong *buffer, size_t *length,
+    size_t required
 ) {
-    size_t weight_bytes = 0;
-    size_t input_bytes = 0;
-    size_t output_bytes = 0;
-    size_t weight_count = 0;
-    if (multiply_size(rows, columns, &weight_count) < 0 ||
-        (type == 1
-            ? multiply_size(weight_count, sizeof(uint16_t), &weight_bytes)
-            : multiply_size(weight_count / 32, 34, &weight_bytes)) < 0 ||
-        multiply_size(columns, sizeof(float), &input_bytes) < 0 ||
-        multiply_size(rows, sizeof(float), &output_bytes) < 0) {
-        return failed("RWKV-7 float projection dimensions overflow", nil);
+    if (*buffer && *length >= required) return 0;
+    id<MTLBuffer> created = [context->device
+        newBufferWithLength:required options:MTLResourceStorageModeShared];
+    if (!created) return -1;
+    *buffer = created;
+    *length = required;
+    context->metrics.allocated_buffers++;
+    return 0;
+}
+
+/*
+ * Runs independent projections in one command buffer: every job reads its own
+ * input slice and writes its own output slice of shared scratch buffers, so
+ * the GPU executes them concurrently with a single CPU wait.
+ */
+static int projection_batch(
+    Rwkv7Metal *context, const ProjectionJob *jobs, size_t count
+) {
+    if (!context || !jobs || count == 0 || count > PROJECTION_BATCH_LIMIT) {
+        return failed("Invalid RWKV-7 projection batch", nil);
     }
-    id<MTLBuffer> matrix = nil;
-    NSUInteger matrix_offset = 0;
-    uintptr_t mapping = (uintptr_t)context->file_mapping;
-    uintptr_t weight_address = (uintptr_t)weights;
-    if (context->file_buffer && weight_address >= mapping &&
-        weight_address - mapping <= context->file_length &&
-        weight_bytes <= context->file_length - (weight_address - mapping)) {
-        matrix = context->file_buffer;
-        matrix_offset = (NSUInteger)(weight_address - mapping);
-    } else {
-        matrix = [context->device
-            newBufferWithBytes:weights length:weight_bytes
-            options:MTLResourceStorageModeShared];
-        context->metrics.allocated_buffers++;
+    size_t input_offsets[PROJECTION_BATCH_LIMIT];
+    size_t output_offsets[PROJECTION_BATCH_LIMIT];
+    size_t input_total = 0;
+    size_t output_total = 0;
+    for (size_t index = 0; index < count; ++index) {
+        const ProjectionJob *job = &jobs[index];
+        size_t input_bytes = 0, output_bytes = 0;
+        if (!job->weights || !job->output ||
+            (!job->input && !job->chained_relu_square) ||
+            job->rows == 0 || job->columns == 0 ||
+            multiply_size(job->columns, sizeof(float), &input_bytes) < 0 ||
+            multiply_size(job->rows, sizeof(float), &output_bytes) < 0) {
+            return failed("RWKV-7 float projection dimensions overflow", nil);
+        }
+        output_offsets[index] = output_total;
+        if (job->chained_relu_square) {
+            if (index == 0 || jobs[index - 1].rows != job->columns) {
+                return failed("Invalid chained RWKV-7 projection", nil);
+            }
+            input_offsets[index] = output_offsets[index - 1];
+        } else {
+            input_offsets[index] = input_total;
+            input_total += align_up(input_bytes);
+        }
+        output_total += align_up(output_bytes);
     }
-    if (!context->projection_input ||
-        context->projection_input_length < input_bytes) {
-        context->projection_input = [context->device
-            newBufferWithLength:input_bytes
-            options:MTLResourceStorageModeShared];
-        context->projection_input_length = input_bytes;
-        context->metrics.allocated_buffers++;
-    }
-    if (!context->projection_output ||
-        context->projection_output_length < output_bytes) {
-        context->projection_output = [context->device
-            newBufferWithLength:output_bytes
-            options:MTLResourceStorageModeShared];
-        context->projection_output_length = output_bytes;
-        context->metrics.allocated_buffers++;
-    }
-    id<MTLBuffer> vector = context->projection_input;
-    id<MTLBuffer> result_buffer = context->projection_output;
-    if (!matrix || !vector || !result_buffer) {
+    if (reserve_arena(context, &context->projection_input,
+                      &context->projection_input_length, input_total) != 0 ||
+        reserve_arena(context, &context->projection_output,
+                      &context->projection_output_length, output_total) != 0) {
         return failed("Cannot allocate RWKV-7 float projection buffers", nil);
     }
-    memcpy([vector contents], input, input_bytes);
+
     id<MTLCommandBuffer> command = [context->queue commandBuffer];
-    id<MTLComputeCommandEncoder> encoder =
-        command ? [command computeCommandEncoder] : nil;
+    id<MTLComputeCommandEncoder> encoder = command
+        ? [command computeCommandEncoderWithDispatchType:
+              MTLDispatchTypeConcurrent]
+        : nil;
     if (!encoder) return failed("Cannot encode RWKV-7 float projection", nil);
     context->metrics.command_buffers++;
-    [encoder setBuffer:matrix offset:matrix_offset atIndex:0];
-    [encoder setBuffer:vector offset:0 atIndex:1];
-    [encoder setBuffer:result_buffer offset:0 atIndex:2];
-    struct {
-        uint32_t rows;
-        uint32_t columns;
-    } params = {rows, columns};
-    [encoder setBytes:&params length:sizeof(params) atIndex:7];
-    id<MTLComputePipelineState> pipeline =
-        type == 8 ? context->q8_gemv : context->float_gemv;
-    [encoder setComputePipelineState:pipeline];
-    NSUInteger width = MIN((NSUInteger)256,
-        pipeline.maxTotalThreadsPerThreadgroup);
-    [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    for (size_t index = 0; index < count; ++index) {
+        const ProjectionJob *job = &jobs[index];
+        size_t weight_count = 0, weight_bytes = 0;
+        if (multiply_size(job->rows, job->columns, &weight_count) < 0 ||
+            (job->type == 8
+                ? multiply_size(weight_count / 32, 34, &weight_bytes)
+                : multiply_size(weight_count, sizeof(uint16_t),
+                                &weight_bytes)) < 0) {
+            [encoder endEncoding];
+            return failed("RWKV-7 float projection dimensions overflow", nil);
+        }
+        id<MTLBuffer> matrix = nil;
+        NSUInteger matrix_offset = 0;
+        uintptr_t mapping = (uintptr_t)context->file_mapping;
+        uintptr_t address = (uintptr_t)job->weights;
+        if (context->file_buffer && address >= mapping &&
+            address - mapping <= context->file_length &&
+            weight_bytes <= context->file_length - (address - mapping)) {
+            matrix = context->file_buffer;
+            matrix_offset = (NSUInteger)(address - mapping);
+        } else {
+            matrix = [context->device
+                newBufferWithBytes:job->weights length:weight_bytes
+                options:MTLResourceStorageModeShared];
+            context->metrics.allocated_buffers++;
+        }
+        if (!matrix) {
+            [encoder endEncoding];
+            return failed("Cannot allocate RWKV-7 weight buffer", nil);
+        }
+        [encoder setBuffer:matrix offset:matrix_offset atIndex:0];
+        if (job->chained_relu_square) {
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [encoder setBuffer:context->projection_output
+                        offset:input_offsets[index] atIndex:1];
+        } else {
+            memcpy((uint8_t *)[context->projection_input contents] +
+                       input_offsets[index],
+                   job->input, (size_t)job->columns * sizeof(float));
+            [encoder setBuffer:context->projection_input
+                        offset:input_offsets[index] atIndex:1];
+        }
+        [encoder setBuffer:context->projection_output
+                    offset:output_offsets[index] atIndex:2];
+        struct {
+            uint32_t rows;
+            uint32_t columns;
+            uint32_t square_relu_input;
+        } params = {job->rows, job->columns,
+                    (uint32_t)(job->chained_relu_square != 0)};
+        [encoder setBytes:&params length:sizeof(params) atIndex:7];
+        id<MTLComputePipelineState> pipeline =
+            job->transpose ? context->transposed_gemv :
+            job->type == 8 ? context->q8_gemv : context->float_gemv;
+        [encoder setComputePipelineState:pipeline];
+        NSUInteger width = MIN((NSUInteger)256,
+            pipeline.maxTotalThreadsPerThreadgroup);
+        [encoder dispatchThreadgroups:MTLSizeMake(job->rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        context->metrics.dispatches++;
+    }
     [encoder endEncoding];
-    context->metrics.dispatches++;
     [command commit];
     [command waitUntilCompleted];
     if (command.status == MTLCommandBufferStatusError) {
         return failed("RWKV-7 float projection command failed",
                       command.error);
     }
-    memcpy(output, [result_buffer contents], output_bytes);
+    for (size_t index = 0; index < count; ++index) {
+        memcpy(jobs[index].output,
+               (const uint8_t *)[context->projection_output contents] +
+                   output_offsets[index],
+               (size_t)jobs[index].rows * sizeof(float));
+    }
     return 0;
 }
 
-static int transposed_projection(
-    Rwkv7Metal *context, const uint16_t *weights, const float *input,
-    float *output, uint32_t rows, uint32_t columns
+int projection_float(
+    Rwkv7Metal *context, const void *weights, uint32_t type,
+    const float *input, float *output, uint32_t rows, uint32_t columns
 ) {
-    size_t count = 0;
-    if (multiply_size(rows, columns, &count) < 0) {
-        return failed("RWKV-7 transposed projection dimensions overflow", nil);
+    ProjectionJob job = {weights, type, 0, input, output, rows, columns, 0};
+    return projection_batch(context, &job, 1);
+}
+
+/* A low-rank projection stores its matrix as [input][output]. */
+static ProjectionJob low_rank_job(
+    const uint16_t *weights, const float *input, float *output,
+    uint32_t input_size, uint32_t output_size
+) {
+    ProjectionJob job = {weights, 1, 1, input, output, output_size,
+                         input_size, 0};
+    return job;
+}
+
+static float *reserve_workspace(float **storage, size_t *capacity,
+                                size_t count) {
+    if (count > SIZE_MAX / sizeof(float)) return NULL;
+    if (*capacity < count) {
+        float *expanded = realloc(*storage, count * sizeof(float));
+        if (!expanded) return NULL;
+        *storage = expanded;
+        *capacity = count;
     }
-    uint16_t *transposed = malloc(count * sizeof(*transposed));
-    if (!transposed) {
-        return failed("Cannot allocate RWKV-7 transposed weights", nil);
-    }
-    for (uint32_t row = 0; row < columns; ++row) {
-        for (uint32_t column = 0; column < rows; ++column) {
-            transposed[(size_t)row * rows + column] =
-                weights[(size_t)column * columns + row];
-        }
-    }
-    int result = projection_float(
-        context, transposed, 1, input, output, columns, rows
-    );
-    free(transposed);
-    return result;
+    return *storage;
 }
 
 static void combine_mix(
@@ -513,11 +624,11 @@ int rwkv7_metal_time_mix(
         hidden_size != heads * head_size) {
         return failed("Invalid RWKV-7 time-mix arguments", nil);
     }
-    float *storage = calloc(
-        (size_t)hidden_size * 13 +
+    float *storage = reserve_workspace(
+        &context->time_workspace, &context->time_workspace_size,
+        (size_t)hidden_size * 14 +
         (size_t)decay_rank + (size_t)a_rank +
-        (size_t)gate_rank + (size_t)value_rank,
-        sizeof(float)
+        (size_t)gate_rank + (size_t)value_rank
     );
     if (!storage) return failed("Cannot allocate RWKV-7 time-mix workspace",
                                 nil);
@@ -534,7 +645,11 @@ int rwkv7_metal_time_mix(
     float *gate_a = value + hidden_size;
     float *gate_g = gate_a + hidden_size;
     float *normalized_key = gate_g + hidden_size;
-    float *rank = normalized_key + hidden_size;
+    float *value_gate = normalized_key + hidden_size;
+    float *rank_w = value_gate + hidden_size;
+    float *rank_a = rank_w + decay_rank;
+    float *rank_g = rank_a + a_rank;
+    float *rank_v = rank_g + gate_rank;
 
     combine_mix(x, previous, weights->x_r, xr, hidden_size);
     combine_mix(x, previous, weights->x_w, xw, hidden_size);
@@ -542,76 +657,65 @@ int rwkv7_metal_time_mix(
     combine_mix(x, previous, weights->x_v, xv, hidden_size);
     combine_mix(x, previous, weights->x_a, xa, hidden_size);
     combine_mix(x, previous, weights->x_g, xg, hidden_size);
-    int result = transposed_projection(
-        context, weights->w1, xw, rank, hidden_size, decay_rank
-    );
+
+    /* Independent first-stage projections share one GPU submission. */
+    ProjectionJob first[PROJECTION_BATCH_LIMIT];
+    size_t first_count = 0;
+    first[first_count++] = low_rank_job(
+        weights->w1, xw, rank_w, hidden_size, decay_rank);
+    first[first_count++] = low_rank_job(
+        weights->a1, xa, rank_a, hidden_size, a_rank);
+    first[first_count++] = low_rank_job(
+        weights->g1, xg, rank_g, hidden_size, gate_rank);
+    if (use_value_mix)
+        first[first_count++] = low_rank_job(
+            weights->v1, xv, rank_v, hidden_size, value_rank);
+    first[first_count++] = (ProjectionJob){
+        weights->receptance, weights->receptance_type, 0, xr, receptance,
+        hidden_size, hidden_size, 0};
+    first[first_count++] = (ProjectionJob){
+        weights->key, weights->key_type, 0, xk, key,
+        hidden_size, hidden_size, 0};
+    first[first_count++] = (ProjectionJob){
+        weights->value, weights->value_type, 0, xv, value,
+        hidden_size, hidden_size, 0};
+    int result = projection_batch(context, first, first_count);
     if (result == 0) {
         for (uint32_t index = 0; index < decay_rank; ++index)
-            rank[index] = tanhf(rank[index]);
-        result = transposed_projection(
-            context, weights->w2, rank, decay, decay_rank, hidden_size
-        );
+            rank_w[index] = tanhf(rank_w[index]);
+        for (uint32_t index = 0; index < gate_rank; ++index)
+            rank_g[index] = sigmoid(rank_g[index]);
+        ProjectionJob second[4];
+        size_t second_count = 0;
+        second[second_count++] = low_rank_job(
+            weights->w2, rank_w, decay, decay_rank, hidden_size);
+        second[second_count++] = low_rank_job(
+            weights->a2, rank_a, gate_a, a_rank, hidden_size);
+        second[second_count++] = low_rank_job(
+            weights->g2, rank_g, gate_g, gate_rank, hidden_size);
+        if (use_value_mix)
+            second[second_count++] = low_rank_job(
+                weights->v2, rank_v, value_gate, value_rank, hidden_size);
+        result = projection_batch(context, second, second_count);
     }
     if (result == 0) {
         for (uint32_t index = 0; index < hidden_size; ++index)
             decay[index] = expf(-0.606531f *
                 sigmoid(decay[index] + half_to_float(weights->w0[index])));
-        result = projection_float(context, weights->receptance,
-                            weights->receptance_type, xr, receptance,
-                            hidden_size, hidden_size);
-    }
-    if (result == 0)
-        result = projection_float(context, weights->key, weights->key_type,
-                            xk, key,
-                            hidden_size, hidden_size);
-    if (result == 0)
-        result = projection_float(context, weights->value,
-                            weights->value_type, xv, value,
-                            hidden_size, hidden_size);
-    if (result == 0) {
         if (!use_value_mix) {
             memcpy(next_first_value, value,
                    (size_t)hidden_size * sizeof(float));
         } else {
             memcpy(next_first_value, first_value,
                    (size_t)hidden_size * sizeof(float));
-            result = transposed_projection(
-                context, weights->v1, xv, rank, hidden_size, value_rank
-            );
-            if (result == 0)
-                result = transposed_projection(
-                    context, weights->v2, rank, gate_g,
-                    value_rank, hidden_size
-                );
-            for (uint32_t index = 0; result == 0 && index < hidden_size;
-                 ++index) {
+            for (uint32_t index = 0; index < hidden_size; ++index) {
                 float mix = sigmoid(
-                    half_to_float(weights->v0[index]) + gate_g[index]
+                    half_to_float(weights->v0[index]) + value_gate[index]
                 );
                 value[index] += (first_value[index] - value[index]) * mix;
             }
         }
     }
-    if (result == 0)
-        result = transposed_projection(
-            context, weights->a1, xa, rank, hidden_size, a_rank
-        );
-    if (result == 0)
-        result = transposed_projection(
-            context, weights->a2, rank, gate_a, a_rank, hidden_size
-        );
-    if (result == 0)
-        result = transposed_projection(
-            context, weights->g1, xg, rank, hidden_size, gate_rank
-        );
-    if (result == 0) {
-        for (uint32_t index = 0; index < gate_rank; ++index)
-            rank[index] = sigmoid(rank[index]);
-    }
-    if (result == 0)
-        result = transposed_projection(
-            context, weights->g2, rank, gate_g, gate_rank, hidden_size
-        );
     if (result == 0) {
         for (uint32_t index = 0; index < hidden_size; ++index) {
             gate_a[index] = sigmoid(
@@ -661,13 +765,13 @@ int rwkv7_metal_time_mix(
         );
         for (uint32_t head = 0; head < heads; ++head) {
             uint32_t offset = head * head_size;
+            float sum = 0.0f;
+            for (uint32_t k = 0; k < head_size; ++k)
+                sum += receptance[offset + k] *
+                    key[offset + k] *
+                    half_to_float(weights->r_k[offset + k]);
             for (uint32_t column = 0; column < head_size; ++column) {
                 uint32_t index = offset + column;
-                float sum = 0.0f;
-                for (uint32_t k = 0; k < head_size; ++k)
-                    sum += receptance[offset + k] *
-                        key[offset + k] *
-                        half_to_float(weights->r_k[offset + k]);
                 decay[index] = (decay[index] + sum * value[index]) *
                     gate_g[index];
             }
@@ -676,7 +780,6 @@ int rwkv7_metal_time_mix(
                             weights->output_type, decay,
                             attention_output, hidden_size, hidden_size);
     }
-    free(storage);
     return result;
 }
 
@@ -733,8 +836,9 @@ int rwkv7_metal_block(
         hidden_size == 0 || intermediate_size == 0) {
         return failed("Invalid RWKV-7 block arguments", nil);
     }
-    float *workspace = calloc(
-        (size_t)hidden_size * 5 + (size_t)intermediate_size, sizeof(float)
+    float *workspace = reserve_workspace(
+        &context->block_workspace, &context->block_workspace_size,
+        (size_t)hidden_size * 5 + (size_t)intermediate_size
     );
     if (!workspace) return failed("Cannot allocate RWKV-7 block workspace",
                                   nil);
@@ -767,22 +871,13 @@ int rwkv7_metal_block(
             channel_normalized, previous_channel, weights->ffn_x_k,
             channel_mixed, hidden_size
         );
-        result = projection_float(
-            context, weights->ffn_key, weights->ffn_key_type,
-            channel_mixed, intermediate,
-            intermediate_size, hidden_size
-        );
-    }
-    if (result == 0) {
-        for (uint32_t index = 0; index < intermediate_size; ++index) {
-            float value = fmaxf(intermediate[index], 0.0f);
-            intermediate[index] = value * value;
-        }
-        result = projection_float(
-            context, weights->ffn_value, weights->ffn_value_type,
-            intermediate, next_residual,
-            hidden_size, intermediate_size
-        );
+        ProjectionJob ffn[2] = {
+            {weights->ffn_key, weights->ffn_key_type, 0, channel_mixed,
+             intermediate, intermediate_size, hidden_size, 0},
+            {weights->ffn_value, weights->ffn_value_type, 0, NULL,
+             next_residual, hidden_size, intermediate_size, 1},
+        };
+        result = projection_batch(context, ffn, 2);
     }
     if (result == 0) {
         for (uint32_t index = 0; index < hidden_size; ++index)
@@ -792,11 +887,25 @@ int rwkv7_metal_block(
         memcpy(next_channel, channel_normalized,
                (size_t)hidden_size * sizeof(float));
     }
-    free(workspace);
     return result;
 }
 
 void rwkv7_metal_release(Rwkv7Metal *context) {
+    if (!context) return;
+    free(context->time_workspace);
+    free(context->block_workspace);
+    for (size_t index = 0; index < 7; ++index)
+        context->state_buffers[index] = nil;
+    context->projection_input = nil;
+    context->projection_output = nil;
+    context->file_buffer = nil;
+    context->update = nil;
+    context->gemv = nil;
+    context->float_gemv = nil;
+    context->transposed_gemv = nil;
+    context->q8_gemv = nil;
+    context->queue = nil;
+    context->device = nil;
     free(context);
 }
 

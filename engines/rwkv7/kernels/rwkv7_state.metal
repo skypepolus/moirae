@@ -6,6 +6,18 @@ struct Rwkv7StateParams {
     uint head_size;
 };
 
+struct Rwkv7ProjectionParams {
+    uint rows;
+    uint columns;
+    uint square_relu_input;
+};
+
+inline float projection_input(float value, uint square_relu_input) {
+    if (!square_relu_input) return value;
+    const float positive = max(value, 0.0f);
+    return positive * positive;
+}
+
 kernel void rwkv7_fp16_gemv(
     device const half *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],
@@ -42,18 +54,19 @@ kernel void rwkv7_fp16_weights_float_gemv(
     device const half *weights [[buffer(0)]],
     device const float *input [[buffer(1)]],
     device float *output [[buffer(2)]],
-    constant Rwkv7StateParams &params [[buffer(7)]],
+    constant Rwkv7ProjectionParams &params [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]],
     uint width [[threads_per_threadgroup]]
 ) {
-    if (row >= params.heads) {
+    if (row >= params.rows) {
         return;
     }
     float sum = 0.0f;
-    const ulong row_offset = (ulong)row * params.head_size;
-    for (uint column = lane; column < params.head_size; column += width) {
-        sum += float(weights[row_offset + column]) * input[column];
+    const ulong row_offset = (ulong)row * params.columns;
+    for (uint column = lane; column < params.columns; column += width) {
+        sum += float(weights[row_offset + column]) *
+               projection_input(input[column], params.square_relu_input);
     }
     sum = simd_sum(sum);
     threadgroup float partial[8];
@@ -70,19 +83,46 @@ kernel void rwkv7_fp16_weights_float_gemv(
     }
 }
 
-kernel void rwkv7_q8_gemv(
-    device const uchar *weights [[buffer(0)]],
+kernel void rwkv7_fp16_transposed_float_gemv(
+    device const half *weights [[buffer(0)]],
     device const float *input [[buffer(1)]],
     device float *output [[buffer(2)]],
-    constant Rwkv7StateParams &params [[buffer(7)]],
+    constant Rwkv7ProjectionParams &params [[buffer(7)]],
     uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_threadgroup]],
     uint width [[threads_per_threadgroup]]
 ) {
-    if (row >= params.heads) {
+    if (row >= params.rows) return;
+    float sum = 0.0f;
+    for (uint column = lane; column < params.columns; column += width) {
+        sum += float(weights[(ulong)column * params.rows + row]) *
+               input[column];
+    }
+    sum = simd_sum(sum);
+    threadgroup float partial[8];
+    if ((lane & 31) == 0) partial[lane >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        float total = 0.0f;
+        for (uint group = 0; group < (width + 31) / 32; ++group)
+            total += partial[group];
+        output[row] = total;
+    }
+}
+
+kernel void rwkv7_q8_gemv(
+    device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant Rwkv7ProjectionParams &params [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint width [[threads_per_threadgroup]]
+) {
+    if (row >= params.rows) {
         return;
     }
-    const uint groups = params.head_size / 32;
+    const uint groups = params.columns / 32;
     float sum = 0.0f;
     for (uint group = lane; group < groups; group += width) {
         device const uchar *block =
@@ -91,7 +131,9 @@ kernel void rwkv7_q8_gemv(
         device const char *quantized = (device const char *)(block + 2);
         uint offset = group * 32;
         for (uint index = 0; index < 32; ++index) {
-            sum += scale * float(quantized[index]) * input[offset + index];
+            sum += scale * float(quantized[index]) *
+                   projection_input(input[offset + index],
+                                    params.square_relu_input);
         }
     }
     sum = simd_sum(sum);

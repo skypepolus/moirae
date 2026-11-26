@@ -2,6 +2,7 @@
 
 #include "rwkv7_metal.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -26,11 +27,78 @@ struct Rwkv7Model {
     Rwkv7ModelConfig config;
     Rwkv7Tensor *tensors;
     size_t tensor_count;
-    char source_fingerprint[65];
+    float *residual;
+    struct stat file_stat;
+    char aot_fingerprint_storage[CC_SHA256_DIGEST_LENGTH * 2 + 1];
+    /* Memoization is logically const; the model owns the pointed-to storage. */
+    char *aot_fingerprint;
 };
 
+static int aot_unchanged(const Rwkv7Model *model) {
+    struct stat current;
+    if (fstat(model->descriptor, &current) != 0) {
+        fprintf(stderr, "[RWKV7] Cannot stat AOT weights: %s\n", strerror(errno));
+        return 0;
+    }
+    const struct stat *original = &model->file_stat;
+    if (current.st_dev != original->st_dev ||
+        current.st_ino != original->st_ino ||
+        current.st_size != original->st_size ||
+        current.st_mtimespec.tv_sec != original->st_mtimespec.tv_sec ||
+        current.st_mtimespec.tv_nsec != original->st_mtimespec.tv_nsec ||
+        current.st_ctimespec.tv_sec != original->st_ctimespec.tv_sec ||
+        current.st_ctimespec.tv_nsec != original->st_ctimespec.tv_nsec) {
+        fprintf(stderr, "[RWKV7] AOT weights changed while the model was open.\n");
+        return 0;
+    }
+    return 1;
+}
+
 const char *rwkv7_model_fingerprint(const Rwkv7Model *model) {
-    return model ? model->source_fingerprint : NULL;
+    if (!model) return NULL;
+    if (!aot_unchanged(model)) return NULL;
+    if (model->aot_fingerprint[0]) return model->aot_fingerprint;
+
+    CC_SHA256_CTX hash;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    if (CC_SHA256_Init(&hash) != 1) {
+        fprintf(stderr, "[RWKV7] Cannot initialize AOT fingerprint.\n");
+        return NULL;
+    }
+    const size_t buffer_size = 256 * 1024;
+    unsigned char *buffer = malloc(buffer_size);
+    if (!buffer) {
+        fprintf(stderr, "[RWKV7] Cannot allocate AOT fingerprint buffer.\n");
+        return NULL;
+    }
+    size_t offset = 0;
+    while (offset < model->size) {
+        size_t remaining = model->size - offset;
+        size_t length = remaining < buffer_size ? remaining : buffer_size;
+        ssize_t received = pread(model->descriptor, buffer, length, (off_t)offset);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0 ||
+            CC_SHA256_Update(&hash, buffer, (CC_LONG)received) != 1) {
+            fprintf(stderr, "[RWKV7] Cannot hash AOT weights: %s\n",
+                    received < 0 ? strerror(errno) : "unexpected EOF or hash error");
+            free(buffer);
+            return NULL;
+        }
+        offset += (size_t)received;
+    }
+    free(buffer);
+    if (CC_SHA256_Final(digest, &hash) != 1) {
+        fprintf(stderr, "[RWKV7] Cannot finalize AOT fingerprint.\n");
+        return NULL;
+    }
+    if (!aot_unchanged(model)) return NULL;
+    static const char hex[] = "0123456789abcdef";
+    for (size_t index = 0; index < sizeof(digest); ++index) {
+        model->aot_fingerprint[index * 2] = hex[digest[index] >> 4];
+        model->aot_fingerprint[index * 2 + 1] = hex[digest[index] & 15];
+    }
+    model->aot_fingerprint[sizeof(digest) * 2] = '\0';
+    return model->aot_fingerprint;
 }
 
 static uint64_t json_u64(const char *json, const char *key) {
@@ -141,6 +209,7 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     if (!metal || !aot_path) return NULL;
     Rwkv7Model *model = calloc(1, sizeof(*model));
     if (!model) return NULL;
+    model->aot_fingerprint = model->aot_fingerprint_storage;
     model->metal = metal;
     model->descriptor = open(aot_path, O_RDONLY);
     if (model->descriptor < 0) {
@@ -154,6 +223,7 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         rwkv7_model_close(model);
         return NULL;
     }
+    model->file_stat = info;
     model->size = (size_t)info.st_size;
     model->mapping = mmap(NULL, model->size, PROT_READ, MAP_PRIVATE,
                           model->descriptor, 0);
@@ -193,7 +263,6 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     if (!fingerprint) goto invalid;
     fingerprint += strlen("\"source_model_sha256\":\"");
     if (strlen(fingerprint) < 64 || fingerprint[64] != '"') goto invalid;
-    memcpy(model->source_fingerprint, fingerprint, 64);
 #define CONFIG_U64(field) \
     do { \
         uint64_t value = json_u64(metadata, #field); \
@@ -240,10 +309,12 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         }
         const char *name = cursor + strlen("{\"name\":\"");
         const char *name_end = strchr(name, '"');
+        if (!name_end) goto invalid;
         const char *offset = strstr(name_end, "\"offset\":");
         const char *type = strstr(name_end, "\"type\":\"");
-        const char *end = strchr(offset, '}');
-        if (!name_end || !offset || !type || !end || type > end ||
+        if (!offset || !type) goto invalid;
+        const char *end = strchr(name_end, '}');
+        if (!end || offset > end || type > end ||
             (size_t)(name_end - name) >=
                 sizeof(model->tensors[0].name)) {
             goto invalid;
@@ -258,6 +329,8 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         cursor = end + 1;
     }
     if (model->tensor_count == 0) goto invalid;
+    model->residual = malloc((size_t)model->config.hidden_size * 2 * sizeof(float));
+    if (!model->residual) goto invalid;
     free(metadata);
     return model;
 
@@ -271,7 +344,11 @@ invalid:
 void rwkv7_model_close(Rwkv7Model *model) {
     if (!model) return;
     free(model->tensors);
-    if (model->mapping) munmap(model->mapping, model->size);
+    free(model->residual);
+    if (model->mapping) {
+        rwkv7_metal_unbind_file(model->metal, model->mapping);
+        munmap(model->mapping, model->size);
+    }
     if (model->descriptor >= 0) close(model->descriptor);
     free(model);
 }
@@ -309,7 +386,7 @@ void rwkv7_model_state_release(Rwkv7ModelState *state) {
     free(state);
 }
 
-int rwkv7_model_step(
+static int model_step(
     Rwkv7Model *model,
     Rwkv7ModelState *state,
     uint32_t token_id,
@@ -329,8 +406,7 @@ int rwkv7_model_step(
         tensor(model, "output_norm.bias");
     if (!embedding || !pre_weight || !pre_bias || !output_weight ||
         !output_norm_weight || !output_norm_bias) return -1;
-    float *residual = malloc((size_t)hidden * 2 * sizeof(float));
-    if (!residual) return -1;
+    float *residual = model->residual;
     float *pre_normalized = residual + hidden;
     for (uint32_t index = 0; index < hidden; ++index)
         residual[index] = half_to_float(
@@ -347,7 +423,6 @@ int rwkv7_model_step(
     for (uint32_t layer = 0; layer < config->num_layers; ++layer) {
         Rwkv7BlockWeights weights = {0};
         if (fill_block_weights(model, layer, &weights) != 0) {
-            free(residual);
             return -1;
         }
         if (rwkv7_metal_block(
@@ -364,7 +439,6 @@ int rwkv7_model_step(
             config->a_rank, config->gate_rank, config->value_rank,
             config->norm_epsilon, layer != 0
         ) != 0) {
-            free(residual);
             return -1;
         }
         memcpy(residual, pre_normalized, (size_t)hidden * sizeof(float));
@@ -377,10 +451,19 @@ int rwkv7_model_step(
         model->metal, output_weight, 1, pre_normalized, logits,
         config->vocab_size, hidden
     ) != 0) {
-        free(residual);
         return -1;
     }
     state->seen_tokens += 1;
-    free(residual);
     return 0;
+}
+
+int rwkv7_model_step(
+    Rwkv7Model *model,
+    Rwkv7ModelState *state,
+    uint32_t token_id,
+    float *logits
+) {
+    @autoreleasepool {
+        return model_step(model, state, token_id, logits);
+    }
 }

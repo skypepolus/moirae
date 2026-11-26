@@ -10,8 +10,6 @@
 
 #define SESSION_DIR_SIZE 4096
 
-extern const char *rwkv7_model_fingerprint(const Rwkv7Model *model);
-
 int rwkv7_session_state_path(
     uint64_t session_id, char *path, size_t path_size
 ) {
@@ -35,7 +33,7 @@ static int state_header(
         return -1;
     }
     memset(header, 0, sizeof(*header));
-    memcpy(header->magic, "RWKVST01", 8);
+    memcpy(header->magic, "RWKVST02", 8);
     header->version = RWKV7_SESSION_STATE_VERSION;
     header->header_size = sizeof(*header);
     header->seen_tokens = state->seen_tokens;
@@ -44,7 +42,7 @@ static int state_header(
     header->head_dim = config->head_dim;
     header->num_layers = config->num_layers;
     header->float_bytes = sizeof(float);
-    memcpy(header->source_fingerprint, fingerprint,
+    memcpy(header->aot_fingerprint, fingerprint,
            RWKV7_FINGERPRINT_SIZE);
     header->channel_bytes =
         (uint64_t)config->num_layers * config->hidden_size * sizeof(float);
@@ -64,6 +62,7 @@ static int write_all(int descriptor, const void *data, size_t size) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (written == 0) return -1;
         cursor += (size_t)written;
         size -= (size_t)written;
     }
@@ -74,6 +73,7 @@ static int read_all(int descriptor, void *data, size_t size) {
     uint8_t *cursor = data;
     while (size) {
         ssize_t received = read(descriptor, cursor, size);
+        if (received < 0 && errno == EINTR) continue;
         if (received <= 0) return -1;
         cursor += (size_t)received;
         size -= (size_t)received;
@@ -131,8 +131,17 @@ int rwkv7_session_state_load(
         return -1;
     }
     Rwkv7StateHeader expected, actual;
-    if (state_header(model, state, &expected) != 0 ||
-        read_all(descriptor, &actual, sizeof(actual)) != 0) {
+    if (read_all(descriptor, &actual, sizeof(actual)) != 0) {
+        close(descriptor);
+        return -1;
+    }
+    if (memcmp(actual.magic, "RWKVST01", 8) == 0 && actual.version == 1) {
+        close(descriptor);
+        fprintf(stderr, "[RWKV7] Legacy session state has no AOT fingerprint; "
+                "start a new session.\n");
+        return -1;
+    }
+    if (state_header(model, state, &expected) != 0) {
         close(descriptor);
         return -1;
     }
@@ -148,24 +157,51 @@ int rwkv7_session_state_load(
         actual.time_bytes != expected.time_bytes ||
         actual.wkv_bytes != expected.wkv_bytes ||
         actual.first_value_bytes != expected.first_value_bytes ||
-        memcmp(actual.source_fingerprint, expected.source_fingerprint,
+        memcmp(actual.aot_fingerprint, expected.aot_fingerprint,
                RWKV7_FINGERPRINT_SIZE) != 0) {
         close(descriptor);
         fprintf(stderr, "[RWKV7] Session state does not match model fingerprint.\n");
         return -1;
     }
-    int result = read_all(descriptor, state->channel,
-                          (size_t)expected.channel_bytes) ||
-                 read_all(descriptor, state->time,
-                          (size_t)expected.time_bytes) ||
-                 read_all(descriptor, state->wkv,
-                          (size_t)expected.wkv_bytes) ||
-                 read_all(descriptor, state->first_value,
-                          (size_t)expected.first_value_bytes);
+    const uint64_t sizes[] = { expected.channel_bytes, expected.time_bytes,
+                               expected.wkv_bytes, expected.first_value_bytes };
+    size_t payload_size = 0;
+    for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
+        if (sizes[index] > SIZE_MAX - payload_size) {
+            close(descriptor);
+            return -1;
+        }
+        payload_size += (size_t)sizes[index];
+    }
+    uint8_t *payload = malloc(payload_size);
+    if (!payload) {
+        close(descriptor);
+        return -1;
+    }
+    int result = read_all(descriptor, payload, payload_size);
     uint8_t extra;
-    if (result == 0 && read(descriptor, &extra, 1) != 0) result = -1;
+    if (result == 0) {
+        ssize_t received;
+        do {
+            received = read(descriptor, &extra, 1);
+        } while (received < 0 && errno == EINTR);
+        if (received != 0) result = -1;
+    }
     if (close(descriptor) != 0) result = -1;
-    if (result == 0) state->seen_tokens = actual.seen_tokens;
+    if (result == 0) {
+        const uint8_t *cursor = payload;
+        memcpy(state->channel, cursor, (size_t)expected.channel_bytes);
+        cursor += expected.channel_bytes;
+        memcpy(state->time, cursor, (size_t)expected.time_bytes);
+        cursor += expected.time_bytes;
+        memcpy(state->wkv, cursor, (size_t)expected.wkv_bytes);
+        cursor += expected.wkv_bytes;
+        memcpy(state->first_value, cursor, (size_t)expected.first_value_bytes);
+        state->seen_tokens = actual.seen_tokens;
+    } else {
+        fprintf(stderr, "[RWKV7] Cannot read complete session state.\n");
+    }
+    free(payload);
     return result;
 }
 

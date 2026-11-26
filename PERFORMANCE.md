@@ -36,6 +36,39 @@ within `2e-3` of the official eager oracle. Q8_0 preserves greedy IDs rather
 than exact logit parity. RWKV uses constant recurrent state and no attention KV
 cache, so decode work and state size do not grow with token history.
 
+After recurrent-buffer reuse and direct transposed low-rank projections, two
+serialized runs of the same eight-token native test on the same machine
+measured FP16 at 17.17–17.19 decode tok/s and Q8_0 at 16.29–17.97 decode
+tok/s. The immediately preceding single-run baselines were 9.08 and 9.62
+tok/s respectively. These short runs are indicative, not a product benchmark.
+Both optimized paths retained exact greedy IDs, 359 dispatches per token,
+and zero new Metal buffers during the measured decode after prefill (down from
+2,864 buffers across eight tokens). Reusable buffers remain resident; snapshot
+loading temporarily allocates a complete state payload to avoid partial
+mutation on failure. Peak RSS was not measured for this comparison.
+
+Submitting independent projections in one concurrent command buffer, and
+fusing the FFN key, ReLU-square and value projections into a second GPU
+submission, reduced command buffers from 359 to 121 per generated token while
+dispatches stayed at 359. The same eight-token native test then measured FP16
+at 36.3–36.5 decode tok/s and Q8_0 at 40.3–40.4 tok/s (two serialized runs
+each; previous 17.2 and 16.3–18.0). Logits are unchanged: FP16 selected logits
+and both greedy sequences matched exactly, and the decode test asserts 968
+command buffers and zero new Metal buffers for the eight generated tokens.
+The remaining cost is per-submission latency (about five waits per layer), so
+further gains would need CPU-side normalization, mixing and WKV readout moved
+onto the GPU. These short runs are indicative, not a product benchmark.
+
+For snapshot AOT identity, a separate CommonCrypto SHA-256 benchmark compared
+serialized `pread` sizes on the same M5 Max, with warm filesystem cache and
+three runs per size. The FP16 AOT took 1.008–1.018 s with 64 KiB reads and
+0.992–0.995 s with 256 KiB reads; Q8_0 took 0.631–0.634 s and 0.622–0.625 s,
+respectively. All digests matched. The 256 KiB buffer is temporary, increasing
+buffer memory by 192 KiB; cold-cache and end-to-end startup were not measured.
+A separate mmap-based benchmark was only slightly faster and raised the
+standalone process's peak RSS to approximately the file size, so the engine
+retains buffered reads. These timings are indicative, not a general guarantee.
+
 ### Serialized Qwen and DeepSeek comparison
 
 Fresh backends were run one at a time on an M5 Max, each with a 32-token
