@@ -1,5 +1,33 @@
 # RWKV-7 Moirae support plan
 
+## Phase 1 implementation status
+
+Phase 1 work is implemented under `ananke/tools/rwkv7_export/`. The product checkpoint is
+pinned by revision and SHA-256, and the converter now validates the complete
+798-tensor native Transformers layout before emitting a deterministic FP16
+`RWKVAOT7` file. The RWKV AOT has its own versioned JSON metadata prelude for
+model dimensions, tensor names/shapes/offsets, state layout, converter version,
+and source fingerprint; it does not reuse the transformer weight header.
+
+The RWKV World tokenizer is compiled from the official 65,536-entry
+`tokenizer.json` into a separate versioned sparse-trie `RWKT` AOT. The official
+tokenizer passes exact encode/decode fixtures, including CJK, emoji, control
+token, and greedy multi-byte matches. The format is documented under Ananke.
+
+`aot_install.py` supports the monolithic RWKV checkpoint by validating its
+license and pinned checksums, range-streaming Safetensors payloads, and
+installing both weight and tokenizer AOTs. Two independent full 3 GB source
+conversions completed successfully and were byte-identical:
+
+- 798-tensor FP16 weight AOT SHA-256:
+  `d81ea32b86f664b8251da727d326e39840cf49c867be988e2c8fae8055e51c24`
+- tokenizer trie AOT SHA-256:
+  `0e58a635ba93b43e374982cfb7c67a64c0946ac180000e9ac5687ef5f3ff2b15`
+
+Phase 1 is complete: its converter, metadata ABI, tokenizer, pinned installer,
+full checkpoint conversion, and reproducibility checks all pass independently
+of Moirae. Phase 2 reference inference is now unblocked.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the
