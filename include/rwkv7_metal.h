@@ -80,6 +80,9 @@ typedef struct Rwkv7BlockWeights {
 } Rwkv7BlockWeights;
 
 Rwkv7Metal *rwkv7_metal_init(const char *metallib_path);
+int rwkv7_metal_bind_file(
+    Rwkv7Metal *context, void *mapping, size_t length
+);
 int rwkv7_metal_wkv_update(
     Rwkv7Metal *context,
     const float *state,

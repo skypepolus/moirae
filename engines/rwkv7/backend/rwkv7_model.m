@@ -136,6 +136,12 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         rwkv7_model_close(model);
         return NULL;
     }
+    if (rwkv7_metal_bind_file(
+            metal, model->mapping, model->size
+        ) != 0) {
+        rwkv7_model_close(model);
+        return NULL;
+    }
     uint64_t metadata_offset = 0;
     uint64_t metadata_size = 0;
     if (memcmp(model->mapping, "RWKVAOT7", 8) != 0) {

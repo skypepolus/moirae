@@ -116,6 +116,15 @@ than change model semantics. Prefill duration and token rate are reported
 separately from recurrent decode. Phase 3 correctness is established; the next
 checkpoint is reducing dispatch/allocation overhead before quantized paths.
 
+The first optimization checkpoint binds the complete mmap-backed AOT as one
+read-only Metal buffer and reuses projection input/output buffers. Eight-token
+greedy generation remains exact while decode throughput increased from
+approximately `3.49` to `9.33` tokens/second on the same machine. Ephemeral
+allocations dropped from `9,384` to `2,864` for the eight tokens; dispatches
+remain `2,872`, so command scheduling—not weight copying—is now the dominant
+overhead. The remaining buffer allocation count is asserted to prevent
+regression.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the

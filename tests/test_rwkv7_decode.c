@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     if (benchmark_generation) {
         assert(metrics.dispatches == 2872);
         assert(metrics.command_buffers == 2872);
-        assert(metrics.allocated_buffers == 9384);
+        assert(metrics.allocated_buffers == 2864);
     }
     printf(
         "{\"argmax\":%u,\"logit0\":%.9g,\"logit45\":%.9g,"

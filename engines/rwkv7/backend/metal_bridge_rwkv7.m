@@ -15,6 +15,13 @@ typedef struct Rwkv7Metal {
     id<MTLComputePipelineState> update;
     id<MTLComputePipelineState> gemv;
     id<MTLComputePipelineState> float_gemv;
+    id<MTLBuffer> file_buffer;
+    id<MTLBuffer> projection_input;
+    id<MTLBuffer> projection_output;
+    void *file_mapping;
+    size_t file_length;
+    size_t projection_input_length;
+    size_t projection_output_length;
     Rwkv7MetalMetrics metrics;
 } Rwkv7Metal;
 
@@ -25,6 +32,22 @@ static int failed(const char *message, NSError *error) {
         NSLog(@"[RWKV7] %s", message);
     }
     return -1;
+}
+
+int rwkv7_metal_bind_file(
+    Rwkv7Metal *context, void *mapping, size_t length
+) {
+    if (!context || !mapping || length == 0) {
+        return failed("Invalid RWKV-7 mmap binding", nil);
+    }
+    id<MTLBuffer> buffer = [context->device
+        newBufferWithBytesNoCopy:mapping length:length
+        options:MTLResourceStorageModeShared deallocator:nil];
+    if (!buffer) return failed("Cannot bind RWKV-7 mmap to Metal", nil);
+    context->file_buffer = buffer;
+    context->file_mapping = mapping;
+    context->file_length = length;
+    return 0;
 }
 
 static int multiply_size(size_t count, size_t item_size, size_t *result) {
@@ -239,7 +262,6 @@ int rwkv7_metal_fp16_gemv(
         return failed("Cannot encode RWKV-7 GEMV", nil);
     }
     context->metrics.command_buffers++;
-    context->metrics.allocated_buffers += 3;
     [encoder setBuffer:matrix offset:0 atIndex:0];
     [encoder setBuffer:vector offset:0 atIndex:1];
     [encoder setBuffer:result offset:0 atIndex:2];
@@ -317,26 +339,49 @@ int projection_float(
         multiply_size(rows, sizeof(float), &output_bytes) < 0) {
         return failed("RWKV-7 float projection dimensions overflow", nil);
     }
-    id<MTLBuffer> matrix = [context->device
-        newBufferWithBytes:weights length:weight_bytes
-        options:MTLResourceStorageModeShared];
-    id<MTLBuffer> vector = [context->device
-        newBufferWithBytes:input length:input_bytes
-        options:MTLResourceStorageModeShared];
-    id<MTLBuffer> result_buffer = [
-        context->device newBufferWithLength:output_bytes
-        options:MTLResourceStorageModeShared
-    ];
+    id<MTLBuffer> matrix = nil;
+    NSUInteger matrix_offset = 0;
+    uintptr_t mapping = (uintptr_t)context->file_mapping;
+    uintptr_t weight_address = (uintptr_t)weights;
+    if (context->file_buffer && weight_address >= mapping &&
+        weight_address - mapping <= context->file_length &&
+        weight_bytes <= context->file_length - (weight_address - mapping)) {
+        matrix = context->file_buffer;
+        matrix_offset = (NSUInteger)(weight_address - mapping);
+    } else {
+        matrix = [context->device
+            newBufferWithBytes:weights length:weight_bytes
+            options:MTLResourceStorageModeShared];
+        context->metrics.allocated_buffers++;
+    }
+    if (!context->projection_input ||
+        context->projection_input_length < input_bytes) {
+        context->projection_input = [context->device
+            newBufferWithLength:input_bytes
+            options:MTLResourceStorageModeShared];
+        context->projection_input_length = input_bytes;
+        context->metrics.allocated_buffers++;
+    }
+    if (!context->projection_output ||
+        context->projection_output_length < output_bytes) {
+        context->projection_output = [context->device
+            newBufferWithLength:output_bytes
+            options:MTLResourceStorageModeShared];
+        context->projection_output_length = output_bytes;
+        context->metrics.allocated_buffers++;
+    }
+    id<MTLBuffer> vector = context->projection_input;
+    id<MTLBuffer> result_buffer = context->projection_output;
     if (!matrix || !vector || !result_buffer) {
         return failed("Cannot allocate RWKV-7 float projection buffers", nil);
     }
+    memcpy([vector contents], input, input_bytes);
     id<MTLCommandBuffer> command = [context->queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder =
         command ? [command computeCommandEncoder] : nil;
     if (!encoder) return failed("Cannot encode RWKV-7 float projection", nil);
     context->metrics.command_buffers++;
-    context->metrics.allocated_buffers += 3;
-    [encoder setBuffer:matrix offset:0 atIndex:0];
+    [encoder setBuffer:matrix offset:matrix_offset atIndex:0];
     [encoder setBuffer:vector offset:0 atIndex:1];
     [encoder setBuffer:result_buffer offset:0 atIndex:2];
     struct {
