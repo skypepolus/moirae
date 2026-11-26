@@ -26,7 +26,12 @@ struct Rwkv7Model {
     Rwkv7ModelConfig config;
     Rwkv7Tensor *tensors;
     size_t tensor_count;
+    char source_fingerprint[65];
 };
+
+const char *rwkv7_model_fingerprint(const Rwkv7Model *model) {
+    return model ? model->source_fingerprint : NULL;
+}
 
 static uint64_t json_u64(const char *json, const char *key) {
     char pattern[96];
@@ -184,6 +189,11 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     memcpy(metadata, model->mapping + metadata_offset,
            (size_t)metadata_size);
     metadata[metadata_size] = 0;
+    const char *fingerprint = strstr(metadata, "\"source_model_sha256\":\"");
+    if (!fingerprint) goto invalid;
+    fingerprint += strlen("\"source_model_sha256\":\"");
+    if (strlen(fingerprint) < 64 || fingerprint[64] != '"') goto invalid;
+    memcpy(model->source_fingerprint, fingerprint, 64);
 #define CONFIG_U64(field) \
     do { \
         uint64_t value = json_u64(metadata, #field); \

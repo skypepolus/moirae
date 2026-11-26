@@ -96,7 +96,10 @@ all: qwen_all
 
 .PHONY: minilm test_minilm tinyroberta test_tinyroberta auxiliary_weights \
 	auxiliary_native
-.PHONY: rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode
+.PHONY: rwkv7_kernels test_rwkv7_state test_rwkv7_time_mix test_rwkv7_decode \
+	test_rwkv7_session test_rwkv7_session_e2e rwkv7_session_tools \
+	rwkv7_backend rwkv7_frontends \
+	rwkv7_shutdown
 minilm: build/minilm/minilm build/minilm/minilm.metallib
 tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
 
@@ -145,6 +148,79 @@ test_rwkv7_decode: $(RWKV7_BUILD_DIR)/test_rwkv7_decode
 		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) 33155 40213
 	$(RWKV7_BUILD_DIR)/test_rwkv7_decode \
 		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT) 33155 40213 45
+
+$(RWKV7_BUILD_DIR)/test_rwkv7_session: tests/test_rwkv7_session.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		engines/rwkv7/backend/rwkv7_session.c \
+		shared/qwen_session.c include/rwkv7_metal.h \
+		include/rwkv7_session.h $(RWKV7_BUILD_DIR)/rwkv7_state.metallib
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u tests/test_rwkv7_session.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		engines/rwkv7/backend/rwkv7_session.c shared/qwen_session.c \
+		$(LDFLAGS) -o $@
+
+test_rwkv7_session: $(RWKV7_BUILD_DIR)/test_rwkv7_session
+	@test -n "$(RWKV7_AOT)" || \
+		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
+	$(RWKV7_BUILD_DIR)/test_rwkv7_session \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib $(RWKV7_AOT)
+
+test_rwkv7_session_e2e: rwkv7_session_tools rwkv7_backend rwkv7_frontends
+	@test -n "$(RWKV7_AOT)" || \
+		(echo "RWKV7_AOT must name an RWKVAOT7 file" >&2; exit 1)
+	@test -n "$(RWKV7_TOKENIZER)" || \
+		(echo "RWKV7_TOKENIZER must name an RWKT file" >&2; exit 1)
+	sh tests/test_rwkv7_session_e2e.sh $(RWKV7_AOT) $(RWKV7_TOKENIZER)
+
+rwkv7_session_tools: tools/qwen_session_create.c \
+		tools/qwen_session_status.c shared/qwen_session.c | $(RWKV7_BUILD_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_session_create.c \
+		shared/qwen_session.c -o $(RWKV7_BUILD_DIR)/rwkv7_session_create
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_session_status.c \
+		shared/qwen_session.c -o $(RWKV7_BUILD_DIR)/rwkv7_session_status
+
+rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/rwkv7_session.c \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
+		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib | $(RWKV7_BUILD_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u \
+		engines/rwkv7/backend/rwkv7_engine.c \
+		engines/rwkv7/backend/rwkv7_model.m \
+		engines/rwkv7/backend/rwkv7_session.c \
+		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
+		$(LDFLAGS) -o $(RWKV7_BUILD_DIR)/rwkv7_backend
+
+rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c \
+		engines/rwkv7/frontend/rwkv7_output.c \
+		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
+		shared/shm_utils.c shared/uds_server.c shared/uds_client.c
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u \
+		engines/rwkv7/frontend/rwkv7_input.c \
+		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
+		shared/shm_utils.c shared/uds_client.c -o \
+		$(RWKV7_BUILD_DIR)/rwkv7_input
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u \
+		engines/rwkv7/frontend/rwkv7_output.c \
+		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
+		shared/shm_utils.c shared/uds_server.c -o \
+		$(RWKV7_BUILD_DIR)/rwkv7_output
+
+rwkv7_shutdown: tools/qwen_shutdown.c shared/qwen_session.c shared/uds_client.c
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
+		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_shutdown.c \
+		shared/qwen_session.c shared/uds_client.c -o \
+		$(RWKV7_BUILD_DIR)/rwkv7_shutdown
 
 auxiliary_weights:
 	$(PYTHON) $(ANANKE)/tools/aot_install.py all --prefix $(PREFIX) $(AOT_ACCEPT_FLAGS)

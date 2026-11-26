@@ -1,0 +1,178 @@
+#include "rwkv7_session.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define SESSION_DIR_SIZE 4096
+
+extern const char *rwkv7_model_fingerprint(const Rwkv7Model *model);
+
+int rwkv7_session_state_path(
+    uint64_t session_id, char *path, size_t path_size
+) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0] || !path) return -1;
+    int length = snprintf(
+        path, path_size, "%s/.moirae/session/%016llX/rwkv.state",
+        home, (unsigned long long)session_id
+    );
+    return length >= 0 && (size_t)length < path_size ? 0 : -1;
+}
+
+static int state_header(
+    const Rwkv7Model *model, const Rwkv7ModelState *state,
+    Rwkv7StateHeader *header
+) {
+    const Rwkv7ModelConfig *config = rwkv7_model_config(model);
+    const char *fingerprint = rwkv7_model_fingerprint(model);
+    if (!config || !state || !fingerprint ||
+        strlen(fingerprint) != RWKV7_FINGERPRINT_SIZE) {
+        return -1;
+    }
+    memset(header, 0, sizeof(*header));
+    memcpy(header->magic, "RWKVST01", 8);
+    header->version = RWKV7_SESSION_STATE_VERSION;
+    header->header_size = sizeof(*header);
+    header->seen_tokens = state->seen_tokens;
+    header->hidden_size = config->hidden_size;
+    header->num_heads = config->num_heads;
+    header->head_dim = config->head_dim;
+    header->num_layers = config->num_layers;
+    header->float_bytes = sizeof(float);
+    memcpy(header->source_fingerprint, fingerprint,
+           RWKV7_FINGERPRINT_SIZE);
+    header->channel_bytes =
+        (uint64_t)config->num_layers * config->hidden_size * sizeof(float);
+    header->time_bytes = header->channel_bytes;
+    header->wkv_bytes =
+        (uint64_t)config->num_layers * config->num_heads *
+        config->head_dim * config->head_dim * sizeof(float);
+    header->first_value_bytes = (uint64_t)config->hidden_size * sizeof(float);
+    return 0;
+}
+
+static int write_all(int descriptor, const void *data, size_t size) {
+    const uint8_t *cursor = data;
+    while (size) {
+        ssize_t written = write(descriptor, cursor, size);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        cursor += (size_t)written;
+        size -= (size_t)written;
+    }
+    return 0;
+}
+
+static int read_all(int descriptor, void *data, size_t size) {
+    uint8_t *cursor = data;
+    while (size) {
+        ssize_t received = read(descriptor, cursor, size);
+        if (received <= 0) return -1;
+        cursor += (size_t)received;
+        size -= (size_t)received;
+    }
+    return 0;
+}
+
+int rwkv7_session_state_save(
+    uint64_t session_id,
+    const Rwkv7Model *model,
+    const Rwkv7ModelState *state
+) {
+    Rwkv7StateHeader header;
+    if (state_header(model, state, &header) != 0) return -1;
+    char path[SESSION_DIR_SIZE], temporary[SESSION_DIR_SIZE + 16];
+    if (rwkv7_session_state_path(
+            session_id, path, sizeof(path)
+        ) != 0) return -1;
+    int length = snprintf(
+        temporary, sizeof(temporary), "%s.tmp.%ld", path, (long)getpid()
+    );
+    if (length < 0 || (size_t)length >= sizeof(temporary)) return -1;
+    int descriptor = open(
+        temporary, O_WRONLY | O_CREAT | O_EXCL, 0600
+    );
+    if (descriptor < 0) return -1;
+    int result = write_all(descriptor, &header, sizeof(header)) ||
+                 write_all(descriptor, state->channel,
+                           (size_t)header.channel_bytes) ||
+                 write_all(descriptor, state->time,
+                           (size_t)header.time_bytes) ||
+                 write_all(descriptor, state->wkv,
+                           (size_t)header.wkv_bytes) ||
+                 write_all(descriptor, state->first_value,
+                           (size_t)header.first_value_bytes);
+    if (result == 0) result = fsync(descriptor);
+    if (close(descriptor) != 0) result = -1;
+    if (result == 0 && rename(temporary, path) != 0) result = -1;
+    if (result != 0) unlink(temporary);
+    return result;
+}
+
+int rwkv7_session_state_load(
+    uint64_t session_id,
+    const Rwkv7Model *model,
+    Rwkv7ModelState *state
+) {
+    char path[SESSION_DIR_SIZE];
+    if (rwkv7_session_state_path(
+            session_id, path, sizeof(path)
+        ) != 0) return -1;
+    int descriptor = open(path, O_RDONLY);
+    if (descriptor < 0) {
+        if (errno == ENOENT) return 1;
+        return -1;
+    }
+    Rwkv7StateHeader expected, actual;
+    if (state_header(model, state, &expected) != 0 ||
+        read_all(descriptor, &actual, sizeof(actual)) != 0) {
+        close(descriptor);
+        return -1;
+    }
+    if (memcmp(actual.magic, expected.magic, 8) != 0 ||
+        actual.version != expected.version ||
+        actual.header_size != sizeof(actual) ||
+        actual.hidden_size != expected.hidden_size ||
+        actual.num_heads != expected.num_heads ||
+        actual.head_dim != expected.head_dim ||
+        actual.num_layers != expected.num_layers ||
+        actual.float_bytes != expected.float_bytes ||
+        actual.channel_bytes != expected.channel_bytes ||
+        actual.time_bytes != expected.time_bytes ||
+        actual.wkv_bytes != expected.wkv_bytes ||
+        actual.first_value_bytes != expected.first_value_bytes ||
+        memcmp(actual.source_fingerprint, expected.source_fingerprint,
+               RWKV7_FINGERPRINT_SIZE) != 0) {
+        close(descriptor);
+        fprintf(stderr, "[RWKV7] Session state does not match model fingerprint.\n");
+        return -1;
+    }
+    int result = read_all(descriptor, state->channel,
+                          (size_t)expected.channel_bytes) ||
+                 read_all(descriptor, state->time,
+                          (size_t)expected.time_bytes) ||
+                 read_all(descriptor, state->wkv,
+                          (size_t)expected.wkv_bytes) ||
+                 read_all(descriptor, state->first_value,
+                          (size_t)expected.first_value_bytes);
+    uint8_t extra;
+    if (result == 0 && read(descriptor, &extra, 1) != 0) result = -1;
+    if (close(descriptor) != 0) result = -1;
+    if (result == 0) state->seen_tokens = actual.seen_tokens;
+    return result;
+}
+
+int rwkv7_session_state_remove(uint64_t session_id) {
+    char path[SESSION_DIR_SIZE];
+    if (rwkv7_session_state_path(
+            session_id, path, sizeof(path)
+        ) != 0) return -1;
+    return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+}

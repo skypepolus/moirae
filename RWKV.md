@@ -149,6 +149,31 @@ a separate future checkpoint after a verified RWKV converter exists. Batched
 prefill is likewise deferred until deterministic recurrence semantics are
 implemented and tested.
 
+## Phase 4 implementation status
+
+RWKV now has dedicated managed-session executables while retaining the existing
+Moirae session/history ownership and UDS prompt/reply protocol:
+
+- `rwkv7_session_create`, `rwkv7_session_status`, `rwkv7_backend`,
+  `rwkv7_input`, `rwkv7_output`, and `rwkv7_shutdown` targets.
+- A native Ananke `RWKT` trie tokenizer runtime with C parity fixtures.
+- A catalogued `rwkv` prompt style using the official 1.5B template shape and
+  automatic BOS insertion for the first turn.
+- A versioned `RWKVST01` snapshot containing seen-token count, fixed channel,
+  time-shift, FP32 WKV, and first-value state.
+- Snapshot saves are atomic; loads verify dimensions, FP32 dtype, AOT source
+  SHA-256, and trailing length before mutating state.
+- A managed two-turn test stops the backend between turns and proves restored
+  recurrent state, unchanged snapshot size, model ownership, and output
+  delivery.
+
+The backend restores state from a clean gateway/backend handoff, rejects state
+that is ahead of persisted history, and clears backend identity during normal
+shutdown. The snapshot remains constant at `12,984,464` bytes for the 1.5B
+model (`144`-byte header plus `12,984,320` bytes of recurrent state). This
+completes the Phase 4 session/lifecycle exit. Tool calls and workspace action
+policy remain outside the engine in Moirai, as required.
+
 ## Goal
 
 Add a dedicated native RWKV-7 "Goose" engine to Moirae while preserving the
