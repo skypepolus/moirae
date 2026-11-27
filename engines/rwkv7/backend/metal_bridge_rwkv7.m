@@ -890,6 +890,7 @@ void rwkv7_metal_release(Rwkv7Metal *context) {
     }
     context->forward_f16_blocked = nil;
     context->forward_f16_matrix = nil;
+    context->forward_q8_matrix = nil;
     context->arena = nil;
     context->lowrank = nil;
     context->library = nil;

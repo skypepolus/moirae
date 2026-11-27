@@ -61,13 +61,14 @@ int rwkv7_metal_reserve_forward(Rwkv7Metal *context, const Rwkv7ModelConfig *con
         context->forward_f16[1] = make_pipeline(context, @"rwkv7_gemv_f16_t16");
         context->forward_f16_blocked = make_pipeline(context, @"rwkv7_gemv_f16_b16");
         context->forward_f16_matrix = make_pipeline(context, @"rwkv7_gemm_f16");
+        context->forward_q8_matrix = make_pipeline(context, @"rwkv7_gemm_q8");
         context->forward_q8[0] = make_pipeline(context, @"rwkv7_gemv_q8_t1");
         context->forward_q8[1] = make_pipeline(context, @"rwkv7_gemv_q8_t16");
         context->forward_transposed[0] = make_pipeline(context, @"rwkv7_gemv_tr_t1");
         context->forward_transposed[1] = make_pipeline(context, @"rwkv7_gemv_tr_t16");
         if (!context->layer_norm || !context->embed_layer_norm || !context->mix6 || !context->mix1 ||
             !context->prepare || !context->wkv_batch || !context->gate_output || !context->forward_f16[0] ||
-            !context->forward_f16[1] || !context->forward_f16_blocked || !context->forward_f16_matrix || !context->forward_q8[0] || !context->forward_q8[1] ||
+            !context->forward_f16[1] || !context->forward_f16_blocked || !context->forward_f16_matrix || !context->forward_q8_matrix || !context->forward_q8[0] || !context->forward_q8[1] ||
             !context->forward_transposed[0] || !context->forward_transposed[1]) {
             context->layer_norm = nil;
             return -1;
@@ -231,6 +232,10 @@ static int encode_gemv_in(
     [encoder setBytes:&params length:sizeof(params) atIndex:7];
     id<MTLComputePipelineState> pipeline = kind == GEMV_F16 ? context->forward_f16[batch]
         : kind == GEMV_Q8 ? context->forward_q8[batch] : context->forward_transposed[batch];
+    if (kind == GEMV_Q8 && batch && (rows & 7u) == 0 && (columns & 63u) == 0) {
+        dispatch(context, encoder, context->forward_q8_matrix, (rows + 15u) / 16u, 1, 64);
+        return 0;
+    }
     if (kind == GEMV_F16 && batch) {
         if ((rows & 7u) == 0 && (columns & 63u) == 0)
             dispatch(context, encoder, context->forward_f16_matrix, (rows + 15u) / 16u, 1, 64);

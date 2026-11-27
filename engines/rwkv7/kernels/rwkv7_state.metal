@@ -574,6 +574,70 @@ template [[host_name("rwkv7_gemv_q8_t1")]] kernel decltype(gemv_q8<1>) gemv_q8<1
 template [[host_name("rwkv7_gemv_q8_t16")]] kernel decltype(gemv_q8<16>) gemv_q8<16>;
 
 /*
+ * Q8_0 on the matrix units, staged like rwkv7_gemm_f16. The weights are dequantized into a float
+ * tile (a half scale times an int8 is exact in float), so the products match the single-token kernel.
+ * Rows must be a multiple of 8 and columns of 64, so a chunk is two whole blocks.
+ */
+kernel void rwkv7_gemm_q8(
+    device const uchar *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    device const float *added [[buffer(3)]],
+    constant GemvParams &params [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float weight_tile[16][64];
+    threadgroup float input_tile[16][64];
+    threadgroup float result_tile[2][2][64];
+    const uint linear = simdgroup * 32 + lane;
+    const uint row_base = group * 16;
+    const uint load_line = linear / 4, load_part = (linear % 4) * 16;
+    const uint blocks = params.columns / 32;
+    device const uchar *row_start = weights +
+        (ulong)min(row_base + load_line, params.rows - 1) * blocks * 34;
+    device const float4 *input_source = (device const float4 *)(
+        input + (ulong)load_line * params.input_stride + load_part);
+    simdgroup_float8x8 first = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 second = simdgroup_float8x8(0.0f);
+    for (uint column = 0; column < params.columns; column += 64) {
+        device const uchar *block = row_start + (ulong)(column / 32 + load_part / 32) * 34;
+        const float scale = float(*(device const half *)block);
+        device const char *quantized = (device const char *)(block + 2) + (load_part % 32);
+        threadgroup float *weight_target = &weight_tile[load_line][load_part];
+        for (uint item = 0; item < 16; ++item) weight_target[item] = scale * float(quantized[item]);
+        threadgroup float4 *input_target = (threadgroup float4 *)&input_tile[load_line][load_part];
+        for (uint part = 0; part < 4; ++part) input_target[part] = input_source[column / 4 + part];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0; step < 64; step += 8) {
+            simdgroup_float8x8 tile, first_inputs, second_inputs;
+            simdgroup_load(tile, &weight_tile[simdgroup * 8][step], 64);
+            simdgroup_load(first_inputs, &input_tile[0][step], 64, ulong2(0, 0), true);
+            simdgroup_load(second_inputs, &input_tile[8][step], 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(first, tile, first_inputs, first);
+            simdgroup_multiply_accumulate(second, tile, second_inputs, second);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint row0 = row_base + simdgroup * 8;
+    if (row0 >= params.rows) return;
+    simdgroup_store(first, &result_tile[simdgroup][0][0], 8);
+    simdgroup_store(second, &result_tile[simdgroup][1][0], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint half_index = 0; half_index < 2; ++half_index) {
+        for (uint item = lane; item < 64; item += 32) {
+            const uint token = half_index * 8 + item / 8;
+            if (token >= params.tokens) continue;
+            const ulong at = (ulong)token * params.output_stride + row0 + item % 8;
+            float value = epilogue_of(result_tile[simdgroup][half_index][(item % 8) * 8 + item / 8], params.epilogue);
+            if (params.add) value += added[at];
+            output[at] = value;
+        }
+    }
+}
+
+/*
  * The low-rank matrices are stored [input][output]. A lane owns one output; the eight simdgroups
  * share the inputs between them and add their sums at the end.
  */

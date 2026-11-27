@@ -388,7 +388,7 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
     in place (the state arrays start on a page; `rwkv7_metal_wrap_state`), and a prompt goes
     through up to 16 tokens at a time (`rwkv7_model_prefill`), reading each weight once for the
     batch, on the matrix units for FP16. On an M5 Max, FP16: decode 35 to 142 tokens/s, prefill 35 to
-    about 1,490 tokens/s (Q8_0: decode 200, prefill 660). Greedy IDs and logits match the earlier path (at most 1e-4 over 300
+    about 1,490 tokens/s (Q8_0: decode 205, prefill 1,360). Greedy IDs and logits match the earlier path (at most 1e-4 over 300
     tokens), batched prefill matches one-token-at-a-time (`test_rwkv7_decode`), and a Continue
     case takes 6 s instead of 54 s. Details and the benchmark (`tests/bench_rwkv7.c`) are in
     `PERFORMANCE.md`. Two things found on the way: the Metal fast-math `tanh` returns NaN for
