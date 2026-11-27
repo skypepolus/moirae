@@ -285,16 +285,19 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
     free history still ends with `HISTORY_FULL`/`CONTEXT_FULL`. A frontend that
     crashes between moving the end offset and bumping the epoch leaves a session
     the backend refuses to start; delete it, since its prompt was never sent.
-* [ ] **Tokenizer regression for SentencePiece-style models (found while
-  testing the above)**: the shared C tokenizer in `ananke/src/ananke_bpe.c`
-  (`d6735ee`, "Add shared AOT tokenizer runtime") no longer matches the
-  reference for Mamba-Codestral, Jamba and Zamba2: `python3
-  tests/test_bpe_tokenizer.py --tokenizer ~/.moirae/models/<model>/tokenizer.json`
-  fails, while the 13 other tokenizers pass. Words come out as single
-  characters (`" Hello"` gives six IDs instead of `[23325]`), so a Codestral
-  prompt tokenized by the current frontends or the Moirai gateway is nonsense
-  to the model; the binaries installed on 25 November predate it and are fine.
-  The history-reset test sends token IDs to avoid it.
+* [x] **Tokenizer regression for SentencePiece-style models (fixed)**: the
+  shared C tokenizer (`ananke/src/ananke_bpe.c`, since `d6735ee`) found a
+  character's token with a binary search whose upper bound moved one too far
+  (`high = mid - 1` on a half-open range). It skipped entries, and could read
+  before the table, so Mamba-Codestral, Jamba and Zamba2 text fell back to byte
+  tokens that no merge applies to: `" Hello"` gave six IDs instead of
+  `[23325]`, and Codestral answered "your message is unclear" to every prompt
+  tokenized by the frontends or the Moirai gateway. The other 13 tokenizers do
+  not use that lookup. Now `tests/test_bpe_tokenizer.py` passes for all 16
+  installed tokenizers (0 mismatches over about 8,500 texts each) and also
+  always runs a synthetic SentencePiece tokenizer, so it fails without any model
+  installed. Binaries and installed vocabularies from before the bug are
+  unaffected; those built since need rebuilding.
 * [ ] **End-token leakage**: Granite 4.2 and Mamba-Codestral keep generating
   past `<|im_end|>` / `</s>` into invented turns, including on single-turn
   prompts. Decide whether the engine stops on the template's end token or the

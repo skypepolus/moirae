@@ -20,17 +20,11 @@ import tempfile
 import time
 import unittest
 
-try:
-    from tokenizers import Tokenizer
-except ImportError:  # the reference tokenizer; without it the prompts cannot be built
-    Tokenizer = None
-
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build" / "mamba-codestral-7b"
 BACKEND = BUILD / "q4_k_m" / "codestral_backend"
 WEIGHTS = Path.home() / ".moirae" / "bin" / "mamba-codestral-7b" / "q4_k_m" / "granite_h_weights_aot.bin"
 # Later turns depend on earlier ones, so a state that lost its past would answer differently.
-TOKENIZER = Path.home() / ".moirae" / "models" / "mamba-codestral-7b" / "tokenizer.json"
 QUESTIONS = ["My name is Ada and my favorite color is green.", "I live in Paris.", "What is my name?",
              "Where do I live?", "What is my favorite color?", "Say my name and my city."]
 THRESHOLD = 40  # tokens; every prompt and reply is shorter, so every other turn resets
@@ -46,8 +40,8 @@ def wait_for(path, process=None, seconds=300):
         time.sleep(0.05)
 
 
-@unittest.skipUnless(BACKEND.exists() and WEIGHTS.exists() and TOKENIZER.exists() and Tokenizer,
-                     "needs the built Codestral backend, its Q4_K_M weights, tokenizer.json and `tokenizers`")
+@unittest.skipUnless(BACKEND.exists() and WEIGHTS.exists(),
+                     "needs the built Codestral backend and Q4_K_M weights")
 class HistoryResetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,7 +51,6 @@ class HistoryResetTests(unittest.TestCase):
             source = Path.home() / ".moirae" / name
             if source.exists():
                 (cls.home / ".moirae" / name).symlink_to(source)
-        cls.tokenizer = Tokenizer.from_file(str(TOKENIZER))
 
     @classmethod
     def tearDownClass(cls):
@@ -101,14 +94,9 @@ class HistoryResetTests(unittest.TestCase):
         wait_for(directory / "backend.sock", backend)
         return output, backend
 
-    def prompt(self, identifier, text, threshold, first=False):
-        """Sends the Mistral instruct framing as token IDs, so the frontend's tokenizer is not involved."""
-        ids = ([1] if first else []) + [3] + self.tokenizer.encode(text, add_special_tokens=False).ids + [4]
-        frame = b"\x02" + b"".join(b"\x1f%d\x1a" % token for token in ids) + b"\x03"
-        result = subprocess.run([str(BUILD / "codestral_input_frontend"), "--session-id", identifier, "--raw"],
-                                input=frame, cwd=ROOT, env=self.environment(threshold), check=True,
-                                capture_output=True, timeout=120)
-        self.assertEqual(result.stdout[:1], b"\x06", result)
+    def prompt(self, identifier, text, threshold):
+        subprocess.run([str(BUILD / "codestral_input_frontend"), "--session-id", identifier, "--prompt", text],
+                       cwd=ROOT, env=self.environment(threshold), check=True, capture_output=True, timeout=120)
 
     def restarting_conversation(self, label, threshold):
         """A new backend per turn, so every reset is followed by a state reload."""
@@ -117,7 +105,7 @@ class HistoryResetTests(unittest.TestCase):
         for number, question in enumerate(QUESTIONS):
             log = str(self.home / ("%s-%d" % (label, number)))
             output, backend = self.start(identifier, directory, threshold, False, log, "--shutdown-on-complete")
-            self.prompt(identifier, question, threshold, number == 0)
+            self.prompt(identifier, question, threshold)
             self.assertEqual(backend.wait(timeout=600), 0, Path(log + ".log").read_text())
             output.wait(timeout=60)
             replies.append(Path(log + ".out").read_text())
@@ -142,7 +130,7 @@ class HistoryResetTests(unittest.TestCase):
             log = str(self.home / label)
             output, backend = self.start(identifier, directory, threshold, True, log)
             for number, question in enumerate(QUESTIONS, 1):
-                self.prompt(identifier, question, threshold, number == 1)
+                self.prompt(identifier, question, threshold)
                 deadline = time.monotonic() + 300
                 while len(re.findall("Generation complete", Path(log + ".log").read_text())) < number:
                     self.assertIsNone(backend.poll(), Path(log + ".log").read_text())

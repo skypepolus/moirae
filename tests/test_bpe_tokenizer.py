@@ -20,7 +20,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, models, normalizers
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "build" / "bpe_tokenize_cli"
@@ -132,6 +132,28 @@ def check(tokenizer_path, texts, workdir):
     return not mismatches
 
 
+def synthetic_sentencepiece(directory):
+    """A small SentencePiece-style tokenizer (byte fallback, U+2581 for spaces) that needs no model files.
+
+    Its alphabet is larger than any lookup that skips entries could survive, so a character whose token
+    the C code fails to find falls back to bytes and the IDs differ from the reference.
+    """
+    alphabet = "\u2581abcdefghijklmnopqrstuvwxyz"
+    merges = [("\u2581", "t"), ("h", "e"), ("\u2581t", "he"), ("o", "n"), ("i", "n"), ("\u2581", "a"), ("q", "u"),
+              ("z", "y"), ("\u2581a", "n"), ("e", "r")]
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    for byte in range(256):
+        vocab[f"<0x{byte:02X}>"] = len(vocab)
+    for token in list(alphabet) + [left + right for left, right in merges]:
+        vocab.setdefault(token, len(vocab))
+    tokenizer = Tokenizer(models.BPE(vocab, merges, byte_fallback=True, unk_token="<unk>"))
+    tokenizer.normalizer = normalizers.Sequence([normalizers.Prepend("\u2581"), normalizers.Replace(" ", "\u2581")])
+    path = Path(directory) / "synthetic-sentencepiece" / "tokenizer.json"
+    path.parent.mkdir()
+    tokenizer.save(str(path))
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer", type=Path, action="append",
@@ -139,13 +161,12 @@ def main():
     args = parser.parse_args()
     paths = args.tokenizer or [
         Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/tokenizer.json")))]
-    if not paths:
-        sys.exit("no tokenizer.json found; pass --tokenizer")
     if not CLI.exists():
         sys.exit(f"missing {CLI}; run `make test_bpe_tokenizer`")
     texts = corpus()
     with tempfile.TemporaryDirectory() as workdir:
-        results = [check(path, texts, Path(workdir)) for path in paths]
+        # Always tested, so the SentencePiece path is covered on a machine without the models.
+        results = [check(path, texts, Path(workdir)) for path in [synthetic_sentencepiece(workdir)] + paths]
     sys.exit(0 if all(results) else 1)
 
 
