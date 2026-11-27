@@ -999,6 +999,14 @@ $(eval $(call MAMBA_RULES,jamba,build/jamba-v0.1,-DGH_MODEL_JAMBA,$(SRC_GRANITE_
 test_granite_h_oracle: granite_h_all
 	python3 tests/test_greedy_oracle.py --engine granite-h
 
+# The input and output frontends of three model families against ananke/docs/PROTOCOL.md; no weights.
+test_input_protocol: granite_8b_input_frontend granite_8b_output_frontend granite_8b_session_create \
+		codestral_input_frontend codestral_output_frontend codestral_session_create rwkv7_frontends \
+		rwkv7_session_tools
+	$(PYTHON) tests/test_input_protocol.py
+
+.PHONY: test_input_protocol
+
 test_codestral_history_reset: codestral_all
 	$(PYTHON) tests/test_mamba_history_reset.py
 

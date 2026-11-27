@@ -15,7 +15,7 @@ typedef enum {
      * three end frames, which it writes as the control characters shown. */
     UDS_CMD_ECHO_EOS       = 0x10, // ETX: the model ended its reply
     UDS_CMD_ECHO_BEGIN     = 0x20, // STX: decoding starts
-    UDS_CMD_ECHO_TRUNCATED = 0x40, // EOT: cut off by the token limit or a full context
+    UDS_CMD_ECHO_TRUNCATED = 0x40, // ETB: cut off by the token limit or a full context or history
     UDS_CMD_ECHO_ERROR     = 0x80  // CAN: the backend failed mid-reply
 } UDSCmdType;
 

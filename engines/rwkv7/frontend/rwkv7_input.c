@@ -1,18 +1,46 @@
 #include "ananke_rwkv_tokenizer.h"
-#include "qwen_session.h"
-#include "shm_ipc_protocol.h"
+#include "input_protocol.h"
 
-#include <stdatomic.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
-#include <unistd.h>
+
+/*
+ * The RWKV-7 input frontend. The protocol is in input_protocol.h; this file holds the model's
+ * tokenizer, its chat framing and its history policy.
+ */
 
 void *map_readonly_aot_file(const char *filepath, size_t *out_size);
-int connect_uds(const char *socket_path);
-int send_control_frame(int sock, const UDSControlFrame *frame);
+
+typedef struct {
+    const char *tokenizer_path;
+    void *map;
+    size_t size;
+} RwkvTokenizer;
+
+static int rwkv_tokenize(const InputModel *model, const char *text, size_t n,
+                         uint32_t *out, size_t room) {
+    const RwkvTokenizer *tokenizer = model->data;
+    if (n > ANANKE_RWKV_MAX_TEXT) return -1;
+    return ananke_rwkv_tokenize(tokenizer->map, tokenizer->size, text, (int)n, out, (uint32_t)room);
+}
+
+/*
+ * RWKV has one special token, <|endoftext|> (0). The tool-call markers are ordinary text to the
+ * model, but the output frontend reports them as control tokens, so they are accepted by name here.
+ */
+static int rwkv_control(const InputModel *model, const char *name, size_t n,
+                        uint32_t *out, size_t room) {
+    if (n == 13 && memcmp(name, "<|endoftext|>", 13) == 0) {
+        if (room == 0) return 0;
+        out[0] = 0;
+        return 1;
+    }
+    if ((n == 11 && memcmp(name, "<tool_call>", 11) == 0) ||
+        (n == 12 && memcmp(name, "</tool_call>", 12) == 0)) {
+        int count = rwkv_tokenize(model, name, n, out, room);
+        return count > 0 ? count : 0;
+    }
+    return 0;
+}
 
 /* The history is reset when it holds this many tokens at the next prompt. */
 static uint64_t reset_threshold(uint64_t capacity) {
@@ -24,183 +52,80 @@ static uint64_t reset_threshold(uint64_t capacity) {
     return capacity / 2 ? capacity / 2 : 1;
 }
 
-int main(int argc, char **argv) {
-    const char *session_text = NULL;
-    const char *tokenizer_path = NULL;
-    const char *direct_prompt = NULL;
-    int raw = 0;
-    for (int index = 1; index < argc; ++index) {
-        if (strcmp(argv[index], "--session-id") == 0 && ++index < argc)
-            session_text = argv[index];
-        else if (strcmp(argv[index], "--tokenizer") == 0 && ++index < argc)
-            tokenizer_path = argv[index];
-        else if (strcmp(argv[index], "--raw") == 0)
-            raw = 1;
-        else if (!direct_prompt)
-            direct_prompt = argv[index];
-        else {
-            fprintf(stderr, "[RWKV7] Unknown input frontend argument.\n");
-            return 1;
-        }
-    }
-    if (!session_text || !tokenizer_path) {
-        fprintf(stderr,
-                "Usage: %s --session-id <id> --tokenizer <aot> [prompt] [--raw]\n",
-                argv[0]);
-        return 1;
-    }
-    uint64_t session_id;
-    if (qwen_session_parse_id(session_text, &session_id) != 0) return 1;
-    size_t tokenizer_size;
-    void *tokenizer = map_readonly_aot_file(tokenizer_path, &tokenizer_size);
-    if (!tokenizer) return 1;
-    uint32_t tokens[QWEN_SESSION_CONTEXT_LIMIT];
-    char prompt[ANANKE_RWKV_MAX_TEXT];
-    int length = 0;
-    /* Bare user text needs the chat framing; raw prompts are already framed. */
-    const int needs_framing = !raw;
-    if (direct_prompt && !raw) {
-        length = snprintf(prompt, sizeof(prompt), "%s", direct_prompt);
-    } else {
-        unsigned char frame;
-        if (fread(&frame, 1, 1, stdin) != 1 || frame != 0x02) return 1;
-        uint8_t state = 0;
-        int input;
-        while ((input = fgetc(stdin)) != EOF && input != 0x03) {
-            if (input == 0x1d || input == 0x1e || input == 0x1f) {
-                state = (uint8_t)input;
-                continue;
-            }
-            if (input == 0x1a) {
-                state = 0;
-                continue;
-            }
-            if ((state == 0x1e || state == 0x1d) &&
-                length + 1 < (int)sizeof(prompt)) {
-                prompt[length++] = (char)input;
-            } else if (state == 0x1f && input == '\\' ) {
-                int prefix = fgetc(stdin);
-                int high = fgetc(stdin);
-                int low = fgetc(stdin);
-                const char hex_high =
-                    high >= '0' && high <= '9' ? high - '0' :
-                    high >= 'a' && high <= 'f' ? high - 'a' + 10 :
-                    high >= 'A' && high <= 'F' ? high - 'A' + 10 : -1;
-                const char hex_low =
-                    low >= '0' && low <= '9' ? low - '0' :
-                    low >= 'a' && low <= 'f' ? low - 'a' + 10 :
-                    low >= 'A' && low <= 'F' ? low - 'A' + 10 : -1;
-                if (prefix != 'x' || hex_high < 0 || hex_low < 0 ||
-                    length + 1 >= (int)sizeof(prompt)) return 1;
-                prompt[length++] = (char)((hex_high << 4) | hex_low);
-            }
-        }
-        if (input != 0x03) return 1;
-    }
-    if (length < 0 || (size_t)length >= sizeof(prompt)) return 1;
-    QwenSession session;
-    if (qwen_session_open(session_id, 1, &session) != 0) return 1;
-    if (qwen_session_require_model(&session, QWEN_SESSION_MODEL) != 0)
-        return 1;
-    uint64_t owner = qwen_session_owner_value(
-        QWEN_SESSION_OWNER_INPUT, (uint32_t)getpid()
-    );
-    uint64_t expected = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
-    if (!atomic_compare_exchange_strong(
-            &session.metadata->owner, &expected, owner
-        )) {
-        /* The backend still owns the session; let the caller retry. */
-        putchar(0x15);
-        fflush(stdout);
-        qwen_session_close(&session);
-        munmap(tokenizer, tokenizer_size);
-        return 0;
-    }
-    uint64_t end = atomic_load(&session.metadata->end_offset);
-    uint64_t start = end;
-    uint64_t capacity = atomic_load(&session.metadata->history_capacity);
-    uint64_t prefix = end == 0 ? 1 : 0;
-    char framed[ANANKE_RWKV_MAX_TEXT];
-    const char *text = prompt;
-    if (needs_framing) {
-        /* The previous reply's end-of-text token is not kept in history. */
-        int framed_length = snprintf(
-            framed, sizeof(framed),
-            "%sUser: %.*s\n\nAssistant: <think></think",
-            end == 0 ? "" : "\n\n", length, prompt
-        );
-        if (framed_length < 0 || (size_t)framed_length >= sizeof(framed))
-            goto reject;
-        text = framed;
-        length = framed_length;
-    }
-    int count = ananke_rwkv_tokenize(
-        tokenizer, tokenizer_size, text, length,
-        tokens, QWEN_SESSION_CONTEXT_LIMIT
-    );
-    if (count <= 0) goto reject;
-    /*
-     * The backend saves its state after every reply, so once the history is
-     * half full its tokens are only a transcript: the state already covers all
-     * of them. Start the history over with this prompt instead of letting it
-     * fill up; the backend sees the new epoch and keeps the state it has.
-     */
-    uint32_t status = atomic_load(&session.metadata->status);
-    uint64_t old_end = end;
-    int reset = old_end >= reset_threshold(capacity) &&
-                atomic_load(&session.metadata->start_offset) == 0 &&
-                (status == QWEN_SESSION_READY || status == QWEN_SESSION_HISTORY_FULL) &&
-                prefix + (uint64_t)count <= capacity;
-    if (reset) {
-        start = end = 0;
-    } else if (prefix + (uint64_t)count > capacity - end) {
-        goto reject;
-    }
-    if (prefix) session.tokens[end++] = 0;
-    for (int index = 0; index < count; ++index)
-        session.tokens[end++] = tokens[index];
-    if (reset) {
-        atomic_store(&session.metadata->history_epoch,
-                     atomic_load(&session.metadata->history_epoch) + 1u);
-    }
-    atomic_store(&session.metadata->end_offset, end);
-    if (reset) {
-        memset(session.tokens + end, 0, (size_t)(old_end > end ? old_end - end : 0) * sizeof(uint32_t));
-    }
-    atomic_store(&session.metadata->status, QWEN_SESSION_PROMPT_READY);
-    char socket[4096];
-    if (qwen_session_backend_socket_path(
-            session_id, socket, sizeof(socket)
-        ) != 0) return 1;
-    int descriptor = connect_uds(socket);
-    UDSControlFrame frame = {
-        .cmd = UDS_CMD_SUBMIT_PROMPT,
-        .session_id = session_id,
-        .token_count = (uint32_t)(end - start),
-        .history_offset = start
-    };
-    int result = descriptor >= 0 &&
-        send_control_frame(descriptor, &frame) == (int)sizeof(frame) ? 0 : 1;
-    if (descriptor >= 0) close(descriptor);
-    qwen_session_sync(&session);
-    qwen_session_close(&session);
-    munmap(tokenizer, tokenizer_size);
-    if (result == 0) {
-        putchar(0x06);
-        fflush(stdout);
-    } else {
-        putchar(0x18);
-        fflush(stdout);
-    }
-    return result;
+/*
+ * The backend saves its state after every reply, so once the history is half full its tokens are
+ * only a transcript: the state already covers all of them. The backend sees the new epoch and
+ * keeps the state it has.
+ */
+static int rwkv_rebase(const InputModel *model, uint64_t session_id, const QwenSession *session,
+                       uint64_t start, uint64_t end) {
+    (void)model;
+    (void)session_id;
+    return start == 0 &&
+           end >= reset_threshold(atomic_load(&session->metadata->history_capacity));
+}
 
-reject:
-    /* Nothing was appended; hand the session back before failing. */
-    atomic_store(&session.metadata->owner,
-                 qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0));
+static SubmitResult rwkv_submit_text(const InputModel *model, uint64_t session_id,
+                                     const char *text, size_t n) {
+    static uint32_t tokens[QWEN_SESSION_CONTEXT_LIMIT + 1];
+    QwenSession session;
+    if (qwen_session_open(session_id, 0, &session) != 0) return SUBMIT_REJECTED;
+    int fresh = atomic_load(&session.metadata->end_offset) == 0;
     qwen_session_close(&session);
-    munmap(tokenizer, tokenizer_size);
-    putchar(0x18);
-    fflush(stdout);
-    return 1;
+
+    /* The previous reply's end-of-text token is not kept in history, so a later turn starts with a gap. */
+    char framed[ANANKE_RWKV_MAX_TEXT];
+    int length = snprintf(framed, sizeof(framed), "%sUser: %.*s\n\nAssistant: <think></think",
+                          fresh ? "" : "\n\n", (int)n, text);
+    if (length < 0 || (size_t)length >= sizeof(framed)) {
+        fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
+        return SUBMIT_REJECTED;
+    }
+    int prefix = fresh ? 1 : 0;  /* a new history starts with <|endoftext|> */
+    tokens[0] = 0;
+    int count = rwkv_tokenize(model, framed, (size_t)length, tokens + prefix,
+                              QWEN_SESSION_CONTEXT_LIMIT - (size_t)prefix);
+    if (count < 0) return SUBMIT_REJECTED;
+    fprintf(stderr, "[Input Frontend] Tokenized %d tokens.\n", prefix + count);
+    return submit_tokens(model, session_id, tokens, prefix + count, fresh);
+}
+
+static int rwkv_option(InputModel *model, int argc, char **argv, int *i) {
+    RwkvTokenizer *tokenizer = model->data;
+    if (strcmp(argv[*i], "--tokenizer") == 0 && *i + 1 < argc) {
+        tokenizer->tokenizer_path = argv[++*i];
+        return 1;
+    }
+    return 0;
+}
+
+static int rwkv_open(InputModel *model) {
+    RwkvTokenizer *tokenizer = model->data;
+    if (!tokenizer->tokenizer_path) {
+        fprintf(stderr, "[Input Frontend] --tokenizer <aot> is required.\n");
+        return 1;
+    }
+    tokenizer->map = map_readonly_aot_file(tokenizer->tokenizer_path, &tokenizer->size);
+    if (!tokenizer->map) return 1;
+    model->vocab_size = ananke_rwkv_vocab_size(tokenizer->map, tokenizer->size);
+    if (!model->vocab_size) {
+        fprintf(stderr, "[Input Frontend] %s is not an RWKV tokenizer.\n", tokenizer->tokenizer_path);
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    RwkvTokenizer tokenizer = {0};
+    InputModel model = {
+        .tokenize = rwkv_tokenize,
+        .control = rwkv_control,
+        .submit_text = rwkv_submit_text,
+        .rebase = rwkv_rebase,
+        .option = rwkv_option,
+        .options_usage = " --tokenizer <aot>",
+        .open = rwkv_open,
+        .data = &tokenizer,
+    };
+    return input_protocol_main(argc, argv, &model);
 }

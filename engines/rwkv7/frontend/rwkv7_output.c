@@ -1,4 +1,5 @@
 #include "ananke_rwkv_tokenizer.h"
+#include "moirae_wire.h"
 #include "qwen_session.h"
 #include "rwkv7_protocol.h"
 #include "shm_ipc_protocol.h"
@@ -31,17 +32,36 @@ static int call_open;
 static int call_closed;
 static int reply_stopped;
 
+/*
+ * Control tokens are written as GS name SUB for a program and as coloured text for a person, and
+ * text as RS text SUB or bare (PROTOCOL.md). Bytes that are not text, and a UTF-8 character split
+ * between tokens, are handled by moirae_wire_text.
+ */
+static int color;
+
 static int write_text(const unsigned char *bytes, size_t length) {
-    return length == 0 ||
-        (putchar(0x1e) != EOF &&
-         fwrite(bytes, 1, length, stdout) == length &&
-         putchar(0x1a) != EOF);
+    moirae_wire_text(bytes, length, color);
+    return 1;
 }
 
 static int write_control(const unsigned char *bytes, size_t length) {
+    moirae_wire_flush();
+    if (color) {
+        /* "<tool_call>" and the like are green; <|...|> tokens are red, as in the other frontends. */
+        printf("%s%.*s\033[0m", length > 1 && bytes[1] == '|' ? "\033[31m" : "\033[32m",
+               (int)length, (const char *)bytes);
+        return 1;
+    }
     return putchar(0x1d) != EOF &&
         fwrite(bytes, 1, length, stdout) == length &&
         putchar(0x1a) != EOF;
+}
+
+/* A reply delimiter: a held incomplete character is written first. */
+static void write_delimiter(int delimiter) {
+    moirae_wire_flush();
+    putchar(delimiter);
+    fflush(stdout);
 }
 
 static size_t longest_marker_prefix(void) {
@@ -121,27 +141,31 @@ static int flush_pending(int all) {
 int main(int argc, char **argv) {
     const char *session_text = NULL;
     const char *tokenizer_path = NULL;
-    int stream = 0;
+    int stream = 0, once = 0, usage = 0;
+    color = -1;
     for (int index = 1; index < argc; ++index) {
-        if (strcmp(argv[index], "--session-id") == 0 && ++index < argc)
-            session_text = argv[index];
-        else if (strcmp(argv[index], "--tokenizer") == 0 && ++index < argc)
-            tokenizer_path = argv[index];
+        if (strcmp(argv[index], "--session-id") == 0 && index + 1 < argc && !session_text)
+            session_text = argv[++index];
+        else if (strcmp(argv[index], "--tokenizer") == 0 && index + 1 < argc)
+            tokenizer_path = argv[++index];
         else if (strcmp(argv[index], "--stream") == 0)
             stream = 1;
-        else if (strcmp(argv[index], "--no-color") == 0 ||
-                 strcmp(argv[index], "--color") == 0) {
-        } else {
-            fprintf(stderr, "[RWKV7] Unknown output frontend argument.\n");
-            return 1;
-        }
+        else if (strcmp(argv[index], "--once") == 0)
+            once = 1;
+        else if (strcmp(argv[index], "--no-color") == 0)
+            color = 0;
+        else if (strcmp(argv[index], "--color") == 0)
+            color = 1;
+        else
+            usage = 1;
     }
-    if (!session_text || !tokenizer_path) {
+    if (usage || !session_text || !tokenizer_path || (stream && once)) {
         fprintf(stderr,
-                "Usage: %s --session-id <id> --tokenizer <aot>\n",
-                argv[0]);
+                "Usage: %s --session-id <16-hex-digits> --tokenizer <aot> [--color | --no-color] "
+                "[--stream | --once]\n", argv[0]);
         return 1;
     }
+    if (color < 0) color = isatty(STDOUT_FILENO);
     uint64_t session_id;
     if (qwen_session_parse_id(session_text, &session_id) != 0) return 1;
     size_t tokenizer_size;
@@ -158,8 +182,11 @@ int main(int argc, char **argv) {
         ) != 0) return 1;
     int server = setup_uds_server(path);
     if (server < 0) return 1;
-    putchar(0x01);
-    fflush(stdout);
+    /* SOH announces that several replies follow; EOT ends the stream. */
+    if (stream) {
+        putchar(0x01);
+        fflush(stdout);
+    }
     int result = 0;
     while (1) {
         UDSControlFrame frame;
@@ -216,18 +243,15 @@ int main(int argc, char **argv) {
             reply_start = 1;
             reply_bracket_checked = 0;
             call_open = call_closed = reply_stopped = 0;
-            putchar(0x02);
-            fflush(stdout);
+            write_delimiter(0x02);
         } else if (frame.cmd == UDS_CMD_ECHO_EOS ||
                    frame.cmd == UDS_CMD_ECHO_TRUNCATED ||
                    frame.cmd == UDS_CMD_ECHO_ERROR) {
-            if (frame.cmd == UDS_CMD_ECHO_ERROR && !stream) result = 1;
             if (flush_pending(1) != 0) result = 1;
-            putchar(frame.cmd == UDS_CMD_ECHO_EOS ? 0x03 :
-                    frame.cmd == UDS_CMD_ECHO_TRUNCATED ? 0x17 : 0x18);
-            fflush(stdout);
-            /* Streaming mode serves every reply until shutdown. */
-            if (!stream || result) break;
+            write_delimiter(frame.cmd == UDS_CMD_ECHO_EOS ? 0x03 :
+                            frame.cmd == UDS_CMD_ECHO_TRUNCATED ? 0x17 : 0x18);
+            /* Every reply is served until shutdown, unless --once. */
+            if (once || result) break;
         } else if (frame.cmd == UDS_CMD_SHUTDOWN) {
             break;
         }
@@ -236,7 +260,6 @@ int main(int argc, char **argv) {
     unlink(path);
     qwen_session_close(&session);
     munmap(tokenizer, tokenizer_size);
-    putchar(0x04);
-    fflush(stdout);
+    if (stream && result == 0) write_delimiter(0x04);
     return result;
 }

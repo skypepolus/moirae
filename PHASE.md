@@ -298,6 +298,16 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   always runs a synthetic SentencePiece tokenizer, so it fails without any model
   installed. Binaries and installed vocabularies from before the bug are
   unaffected; those built since need rebuilding.
+* [x] **Frontends follow PROTOCOL.md (done)**: the input side is one implementation
+  (`include/input_protocol.h`: parsing, ACK/NAK/CAN, appending to the history, starting
+  it over) that each frontend completes with its tokenizer, control tokens, template and history
+  policy, and `tests/test_input_protocol.py` runs the same 17 cases against Granite 4.2,
+  Mamba-Codestral and RWKV-7 (input and output). That brought RWKV-7 in line: `--prompt`, SOH
+  streams, `GS`/`US` in `--raw` (which now adds nothing), CAN with nothing appended when no
+  backend runs, a history-full reply ending ETB, valid UTF-8 and escaped bytes, `--once`,
+  `--color`, and EOT only with `--stream`. RWKV's tokenizer no longer turns the text
+  `<|endoftext|>` into token 0. A prompt sent with `--raw` for a new RWKV session now begins with
+  `GS <|endoftext|>`.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2
   and Mamba-Codestral ran on into invented turns only when driven through the
   Moirai gateway. Their backends stop at the template's end token, and the

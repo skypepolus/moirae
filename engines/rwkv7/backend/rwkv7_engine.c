@@ -272,7 +272,8 @@ int main(int argc, char **argv) {
             UDSControlFrame finish = {
                 .cmd = final_status == QWEN_SESSION_ERROR
                     ? UDS_CMD_ECHO_ERROR
-                    : !stopped && generated >= maximum
+                    : !stopped && (generated >= maximum ||
+                                   final_status == QWEN_SESSION_HISTORY_FULL)
                         ? UDS_CMD_ECHO_TRUNCATED
                         : UDS_CMD_ECHO_EOS,
                 .session_id = session_id,

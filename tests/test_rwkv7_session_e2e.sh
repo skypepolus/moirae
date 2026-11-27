@@ -50,7 +50,7 @@ turn() {
         sleep 1
     done
     "$root/build/rwkv7/rwkv7_input" \
-        --session-id "$session" --tokenizer "$tokenizer" "$prompt"
+        --session-id "$session" --tokenizer "$tokenizer" --prompt "$prompt"
     wait "$output_pid"
     output_pid=
     wait "$backend_pid"
@@ -90,7 +90,7 @@ submit() {
     tries=0
     while [ "$tries" -lt 200 ]; do
         reply=$("$root/build/rwkv7/rwkv7_input" --session-id "$persistent" \
-            --tokenizer "$tokenizer" "$1" | od -An -tx1 | tr -d ' \n')
+            --tokenizer "$tokenizer" --prompt "$1" | od -An -tx1 | tr -d ' \n')
         [ "$reply" = "06" ] && return 0
         [ "$reply" = "15" ] || { echo "prompt rejected ($reply)" >&2; return 1; }
         tries=$((tries + 1))
