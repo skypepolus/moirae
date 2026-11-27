@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "moirae_memory.h"
 #include "rwkv7_metal.h"
 
 #include <limits.h>
@@ -22,15 +23,14 @@ typedef struct Rwkv7Metal {
     id<MTLBuffer> projection_output;
     id<MTLBuffer> state_buffers[7];
     size_t state_buffer_lengths[7];
-    float *time_workspace;
-    size_t time_workspace_size;
-    float *block_workspace;
-    size_t block_workspace_size;
     void *file_mapping;
     size_t file_length;
     size_t projection_input_length;
     size_t projection_output_length;
     Rwkv7MetalMetrics metrics;
+    /* Sized for the limits in rwkv7_metal.h; only the pages in use are touched. */
+    float time_workspace[RWKV7_MAX_HIDDEN * 14 + RWKV7_MAX_RANK * 4];
+    float block_workspace[RWKV7_MAX_HIDDEN * 5 + RWKV7_MAX_INTERMEDIATE];
 } Rwkv7Metal;
 
 static int failed(const char *message, NSError *error) {
@@ -74,7 +74,7 @@ static int multiply_size(size_t count, size_t item_size, size_t *result) {
 
 Rwkv7Metal *rwkv7_metal_init(const char *metallib_path) {
     if (!metallib_path) return NULL;
-    Rwkv7Metal *context = calloc(1, sizeof(*context));
+    Rwkv7Metal *context = moirae_reserve(sizeof(*context));
     if (!context) return NULL;
     context->device = MTLCreateSystemDefaultDevice();
     if (!context->device) {
@@ -549,16 +549,8 @@ static ProjectionJob low_rank_job(
     return job;
 }
 
-static float *reserve_workspace(float **storage, size_t *capacity,
-                                size_t count) {
-    if (count > SIZE_MAX / sizeof(float)) return NULL;
-    if (*capacity < count) {
-        float *expanded = realloc(*storage, count * sizeof(float));
-        if (!expanded) return NULL;
-        *storage = expanded;
-        *capacity = count;
-    }
-    return *storage;
+static float *workspace_of(float *storage, size_t capacity, size_t count) {
+    return count <= capacity ? storage : NULL;
 }
 
 static void combine_mix(
@@ -624,8 +616,9 @@ int rwkv7_metal_time_mix(
         hidden_size != heads * head_size) {
         return failed("Invalid RWKV-7 time-mix arguments", nil);
     }
-    float *storage = reserve_workspace(
-        &context->time_workspace, &context->time_workspace_size,
+    float *storage = workspace_of(
+        context->time_workspace,
+        sizeof(context->time_workspace) / sizeof(float),
         (size_t)hidden_size * 14 +
         (size_t)decay_rank + (size_t)a_rank +
         (size_t)gate_rank + (size_t)value_rank
@@ -836,8 +829,9 @@ int rwkv7_metal_block(
         hidden_size == 0 || intermediate_size == 0) {
         return failed("Invalid RWKV-7 block arguments", nil);
     }
-    float *workspace = reserve_workspace(
-        &context->block_workspace, &context->block_workspace_size,
+    float *workspace = workspace_of(
+        context->block_workspace,
+        sizeof(context->block_workspace) / sizeof(float),
         (size_t)hidden_size * 5 + (size_t)intermediate_size
     );
     if (!workspace) return failed("Cannot allocate RWKV-7 block workspace",
@@ -892,8 +886,6 @@ int rwkv7_metal_block(
 
 void rwkv7_metal_release(Rwkv7Metal *context) {
     if (!context) return;
-    free(context->time_workspace);
-    free(context->block_workspace);
     for (size_t index = 0; index < 7; ++index)
         context->state_buffers[index] = nil;
     context->projection_input = nil;
@@ -906,7 +898,57 @@ void rwkv7_metal_release(Rwkv7Metal *context) {
     context->q8_gemv = nil;
     context->queue = nil;
     context->device = nil;
-    free(context);
+    moirae_unreserve(context, sizeof(*context));
+}
+
+uint64_t rwkv7_metal_reserved_bytes(const Rwkv7Metal *context) {
+    if (!context) return 0;
+    uint64_t total = moirae_page_round(sizeof(*context));
+    for (size_t index = 0; index < 7; ++index)
+        total += context->state_buffer_lengths[index];
+    return total + context->projection_input_length +
+           context->projection_output_length;
+}
+
+int rwkv7_metal_reserve(
+    Rwkv7Metal *context, uint32_t hidden_size, uint32_t intermediate_size,
+    uint32_t heads, uint32_t head_size, uint32_t vocab_size
+) {
+    if (!context || hidden_size == 0 || heads == 0 || head_size == 0 ||
+        hidden_size != heads * head_size ||
+        hidden_size > RWKV7_MAX_HIDDEN ||
+        intermediate_size > RWKV7_MAX_INTERMEDIATE ||
+        vocab_size > RWKV7_MAX_VOCAB) {
+        return failed("Invalid RWKV-7 reservation", nil);
+    }
+    const size_t matrix_bytes =
+        (size_t)heads * head_size * head_size * sizeof(float);
+    const size_t vector_bytes = (size_t)hidden_size * sizeof(float);
+    const size_t sizes[7] = {
+        matrix_bytes, vector_bytes, vector_bytes, vector_bytes,
+        vector_bytes, vector_bytes, matrix_bytes
+    };
+    for (size_t index = 0; index < 7; ++index) {
+        id<MTLBuffer> buffer = [context->device
+            newBufferWithLength:sizes[index]
+            options:MTLResourceStorageModeShared];
+        if (!buffer) return failed("Cannot reserve RWKV-7 state buffer", nil);
+        context->state_buffers[index] = buffer;
+        context->state_buffer_lengths[index] = sizes[index];
+    }
+    /* A batch holds up to PROJECTION_BATCH_LIMIT jobs of the widest vector. */
+    size_t widest = MAX(hidden_size, intermediate_size);
+    size_t input = PROJECTION_BATCH_LIMIT * align_up(widest * sizeof(float));
+    size_t output = PROJECTION_BATCH_LIMIT *
+        align_up(MAX(widest, (size_t)vocab_size) * sizeof(float));
+    if (reserve_arena(context, &context->projection_input,
+                      &context->projection_input_length, input) != 0 ||
+        reserve_arena(context, &context->projection_output,
+                      &context->projection_output_length, output) != 0) {
+        return failed("Cannot reserve RWKV-7 projection buffers", nil);
+    }
+    context->metrics.allocated_buffers = 0;
+    return 0;
 }
 
 void rwkv7_metal_reset_metrics(Rwkv7Metal *context) {

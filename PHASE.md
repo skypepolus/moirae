@@ -319,6 +319,22 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   message and 19 MB for a 300 KB one.
   Not done: when a message is over the limit the gateways still answer 502, not the
   `context_length_exceeded` error clients know.
+* [x] **Fixed memory, RWKV-7 backend first (trial)**: a backend works out its worst case from the
+  model and reserves it once, so nothing allocates while it runs. `include/moirae_memory.h`
+  has `moirae_reserve()` (anonymous, zeroed, page-aligned `mmap`) and `moirae_budget_check()`.
+  A reservation succeeds even beyond physical memory (measured: 4× RAM of `mmap`, 1.3 TB of
+  Metal buffers on a 128 GB machine), so the check compares the budget with `hw.memsize` and the
+  backend logs `Memory budget: … mapped weights + … reserved = … of … physical`. The RWKV-7
+  backend no longer calls `malloc`, `calloc`, `realloc` or `free`: the model, tensor table,
+  metadata copy and residual are one reservation with fixed limits (`RWKV7_MAX_*` in
+  `rwkv7_metal.h`; a model beyond them is refused when opened), the state and its arrays are
+  one reservation, the Metal context carries its own workspaces, the fingerprint hash uses a
+  16 KB stack buffer, the logits are a static array, and the session state is read straight
+  into the arrays (after the file size is checked, so a short or long file still leaves the
+  state untouched). `rwkv7_metal_reserve()` creates every Metal scratch buffer when the model
+  opens; `test_rwkv7_decode` asserts that the first token allocates none. Measured on RWKV-7
+  1.5B: the same tokens per second, peak footprint 144 MB to 146 MB, 13 MB resident while idle.
+  Not done: the other engines, whose `gqa_scores` buffer is still created on first use.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2
   and Mamba-Codestral ran on into invented turns only when driven through the
   Moirai gateway. Their backends stop at the template's end token, and the

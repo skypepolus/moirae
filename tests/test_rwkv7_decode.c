@@ -30,6 +30,7 @@ int main(int argc, char **argv) {
     float *logits = malloc((size_t)config->vocab_size * sizeof(float));
     assert(logits);
     const uint64_t prefill_start = mach_absolute_time();
+    rwkv7_metal_reset_metrics(metal);
     for (int argument = 3; argument < argc; ++argument) {
         char *end = NULL;
         unsigned long token = strtoul(argv[argument], &end, 10);
@@ -39,6 +40,8 @@ int main(int argc, char **argv) {
         ) == 0);
     }
     const uint64_t prefill_stop = mach_absolute_time();
+    /* Opening the model reserved every buffer; the first token allocates none. */
+    assert(rwkv7_metal_metrics(metal).allocated_buffers == 0);
     mach_timebase_info_data_t timebase = {0};
     mach_timebase_info(&timebase);
     const double prefill_seconds =

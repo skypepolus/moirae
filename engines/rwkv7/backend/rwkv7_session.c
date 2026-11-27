@@ -185,22 +185,31 @@ int rwkv7_session_state_load(
         fprintf(stderr, "[RWKV7] Session state does not match model fingerprint.\n");
         return -1;
     }
-    const uint64_t sizes[] = { expected.channel_bytes, expected.time_bytes,
-                               expected.wkv_bytes, expected.first_value_bytes };
-    size_t payload_size = 0;
-    for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
-        if (sizes[index] > SIZE_MAX - payload_size) {
-            close(descriptor);
-            return -1;
-        }
-        payload_size += (size_t)sizes[index];
-    }
-    uint8_t *payload = malloc(payload_size);
-    if (!payload) {
+    /* Size is checked first so a short or long file never reaches the state. */
+    const size_t header_bytes =
+        version2 ? RWKV7_STATE_HEADER_V2_SIZE : sizeof(actual);
+    struct stat file_info;
+    if (fstat(descriptor, &file_info) != 0 ||
+        (uint64_t)file_info.st_size != header_bytes + expected.channel_bytes +
+            expected.time_bytes + expected.wkv_bytes +
+            expected.first_value_bytes) {
         close(descriptor);
+        fprintf(stderr, "[RWKV7] Session state has the wrong size.\n");
         return -1;
     }
-    int result = read_all(descriptor, payload, payload_size);
+    /* A read error after this point leaves the arrays zeroed. */
+    int result = 0;
+    const struct { void *destination; uint64_t bytes; } parts[] = {
+        { state->channel, expected.channel_bytes },
+        { state->time, expected.time_bytes },
+        { state->wkv, expected.wkv_bytes },
+        { state->first_value, expected.first_value_bytes },
+    };
+    for (size_t index = 0; index < sizeof(parts) / sizeof(parts[0]); ++index) {
+        if (result == 0)
+            result = read_all(descriptor, parts[index].destination,
+                              (size_t)parts[index].bytes);
+    }
     uint8_t extra;
     if (result == 0) {
         ssize_t received;
@@ -211,21 +220,14 @@ int rwkv7_session_state_load(
     }
     if (close(descriptor) != 0) result = -1;
     if (result == 0) {
-        const uint8_t *cursor = payload;
-        memcpy(state->channel, cursor, (size_t)expected.channel_bytes);
-        cursor += expected.channel_bytes;
-        memcpy(state->time, cursor, (size_t)expected.time_bytes);
-        cursor += expected.time_bytes;
-        memcpy(state->wkv, cursor, (size_t)expected.wkv_bytes);
-        cursor += expected.wkv_bytes;
-        memcpy(state->first_value, cursor, (size_t)expected.first_value_bytes);
         state->seen_tokens = actual.seen_tokens;
         state->history_base = actual.history_base;
         state->history_epoch = actual.history_epoch;
     } else {
+        for (size_t index = 0; index < sizeof(parts) / sizeof(parts[0]); ++index)
+            memset(parts[index].destination, 0, (size_t)parts[index].bytes);
         fprintf(stderr, "[RWKV7] Cannot read complete session state.\n");
     }
-    free(payload);
     return result;
 }
 

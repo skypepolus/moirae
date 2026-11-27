@@ -8,6 +8,18 @@
 extern "C" {
 #endif
 
+/*
+ * Fixed limits. The backend reserves memory for them once; pages that a
+ * smaller model never writes cost nothing. A model beyond a limit is
+ * refused when it is opened.
+ */
+#define RWKV7_MAX_HIDDEN 16384u
+#define RWKV7_MAX_INTERMEDIATE 65536u
+#define RWKV7_MAX_RANK 1024u
+#define RWKV7_MAX_VOCAB 262144u
+#define RWKV7_MAX_TENSORS 4096u
+#define RWKV7_MAX_METADATA (2u << 20)
+
 typedef struct Rwkv7Metal Rwkv7Metal;
 typedef struct Rwkv7Model Rwkv7Model;
 
@@ -40,6 +52,8 @@ typedef struct Rwkv7ModelState {
     /* Tokens the state absorbed before history offset 0; see rwkv7_session.h. */
     uint64_t history_base;
     uint32_t history_epoch;
+    /* Size of the single reservation that holds this struct and its arrays. */
+    size_t reserved_bytes;
 } Rwkv7ModelState;
 
 typedef struct Rwkv7TimeMixWeights {
@@ -168,6 +182,19 @@ int rwkv7_model_step(
     Rwkv7ModelState *state,
     uint32_t token_id,
     float *logits
+);
+/*
+ * Creates the scratch buffers for the largest call the model makes, so
+ * that decoding never allocates.
+ */
+int rwkv7_metal_reserve(
+    Rwkv7Metal *context, uint32_t hidden_size, uint32_t intermediate_size,
+    uint32_t heads, uint32_t head_size, uint32_t vocab_size
+);
+uint64_t rwkv7_metal_reserved_bytes(const Rwkv7Metal *context);
+/* Worst-case memory of a model: its mapped weights and everything reserved. */
+int rwkv7_model_budget(
+    const Rwkv7Model *model, uint64_t *mapped_bytes, uint64_t *reserved_bytes
 );
 void rwkv7_metal_reset_metrics(Rwkv7Metal *context);
 Rwkv7MetalMetrics rwkv7_metal_metrics(const Rwkv7Metal *context);

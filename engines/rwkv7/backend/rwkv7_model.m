@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 
+#include "moirae_memory.h"
 #include "rwkv7_metal.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -25,9 +26,11 @@ struct Rwkv7Model {
     size_t size;
     uint8_t *mapping;
     Rwkv7ModelConfig config;
-    Rwkv7Tensor *tensors;
+    /* Fixed capacity; pages a smaller model never writes cost nothing. */
+    Rwkv7Tensor tensors[RWKV7_MAX_TENSORS];
     size_t tensor_count;
-    float *residual;
+    float residual[2 * RWKV7_MAX_HIDDEN];
+    char metadata[RWKV7_MAX_METADATA + 1];
     struct stat file_stat;
     char aot_fingerprint_storage[CC_SHA256_DIGEST_LENGTH * 2 + 1];
     /* Memoization is logically const; the model owns the pointed-to storage. */
@@ -65,12 +68,8 @@ const char *rwkv7_model_fingerprint(const Rwkv7Model *model) {
         fprintf(stderr, "[RWKV7] Cannot initialize AOT fingerprint.\n");
         return NULL;
     }
-    const size_t buffer_size = 256 * 1024;
-    unsigned char *buffer = malloc(buffer_size);
-    if (!buffer) {
-        fprintf(stderr, "[RWKV7] Cannot allocate AOT fingerprint buffer.\n");
-        return NULL;
-    }
+    unsigned char buffer[16 * 1024];
+    const size_t buffer_size = sizeof(buffer);
     size_t offset = 0;
     while (offset < model->size) {
         size_t remaining = model->size - offset;
@@ -81,12 +80,10 @@ const char *rwkv7_model_fingerprint(const Rwkv7Model *model) {
             CC_SHA256_Update(&hash, buffer, (CC_LONG)received) != 1) {
             fprintf(stderr, "[RWKV7] Cannot hash AOT weights: %s\n",
                     received < 0 ? strerror(errno) : "unexpected EOF or hash error");
-            free(buffer);
             return NULL;
         }
         offset += (size_t)received;
     }
-    free(buffer);
     if (CC_SHA256_Final(digest, &hash) != 1) {
         fprintf(stderr, "[RWKV7] Cannot finalize AOT fingerprint.\n");
         return NULL;
@@ -207,7 +204,7 @@ static int fill_block_weights(
 
 Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     if (!metal || !aot_path) return NULL;
-    Rwkv7Model *model = calloc(1, sizeof(*model));
+    Rwkv7Model *model = moirae_reserve(sizeof(*model));
     if (!model) return NULL;
     model->aot_fingerprint = model->aot_fingerprint_storage;
     model->metal = metal;
@@ -247,15 +244,12 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     memcpy(&metadata_offset, model->mapping + 16, 8);
     memcpy(&metadata_size, model->mapping + 24, 8);
     if (metadata_offset != 64 ||
-        metadata_size > model->size - metadata_offset) {
+        metadata_size > model->size - metadata_offset ||
+        metadata_size > RWKV7_MAX_METADATA) {
         rwkv7_model_close(model);
         return NULL;
     }
-    char *metadata = malloc((size_t)metadata_size + 1);
-    if (!metadata) {
-        rwkv7_model_close(model);
-        return NULL;
-    }
+    char *metadata = model->metadata;
     memcpy(metadata, model->mapping + metadata_offset,
            (size_t)metadata_size);
     metadata[metadata_size] = 0;
@@ -293,19 +287,25 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
             model->config.num_heads * model->config.head_dim) {
         goto invalid;
     }
+    if (model->config.hidden_size == 0 ||
+        model->config.hidden_size > RWKV7_MAX_HIDDEN ||
+        model->config.intermediate_size > RWKV7_MAX_INTERMEDIATE ||
+        model->config.vocab_size > RWKV7_MAX_VOCAB ||
+        model->config.decay_rank > RWKV7_MAX_RANK ||
+        model->config.a_rank > RWKV7_MAX_RANK ||
+        model->config.gate_rank > RWKV7_MAX_RANK ||
+        model->config.value_rank > RWKV7_MAX_RANK) {
+        fprintf(stderr, "[RWKV7] The model exceeds the fixed memory limits.\n");
+        goto invalid;
+    }
 
     const char *tensors = strstr(metadata, "\"tensors\":[");
     if (!tensors) goto invalid;
     const char *cursor = tensors + strlen("\"tensors\":[");
-    size_t capacity = 0;
     while ((cursor = strstr(cursor, "{\"name\":\"")) != NULL) {
-        if (capacity == model->tensor_count) {
-            capacity = capacity ? capacity * 2 : 1024;
-            Rwkv7Tensor *expanded = realloc(
-                model->tensors, capacity * sizeof(*model->tensors)
-            );
-            if (!expanded) goto invalid;
-            model->tensors = expanded;
+        if (model->tensor_count == RWKV7_MAX_TENSORS) {
+            fprintf(stderr, "[RWKV7] The model has too many tensors.\n");
+            goto invalid;
         }
         const char *name = cursor + strlen("{\"name\":\"");
         const char *name_end = strchr(name, '"');
@@ -329,61 +329,95 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         cursor = end + 1;
     }
     if (model->tensor_count == 0) goto invalid;
-    model->residual = malloc((size_t)model->config.hidden_size * 2 * sizeof(float));
-    if (!model->residual) goto invalid;
-    free(metadata);
+    if (rwkv7_metal_reserve(
+            metal, model->config.hidden_size, model->config.intermediate_size,
+            model->config.num_heads, model->config.head_dim,
+            model->config.vocab_size
+        ) != 0) {
+        rwkv7_model_close(model);
+        return NULL;
+    }
     return model;
 
 invalid:
     fprintf(stderr, "[RWKV7] Invalid RWKVAOT7 metadata\n");
-    free(metadata);
     rwkv7_model_close(model);
     return NULL;
 }
 
 void rwkv7_model_close(Rwkv7Model *model) {
     if (!model) return;
-    free(model->tensors);
-    free(model->residual);
     if (model->mapping) {
         rwkv7_metal_unbind_file(model->metal, model->mapping);
         munmap(model->mapping, model->size);
     }
     if (model->descriptor >= 0) close(model->descriptor);
-    free(model);
+    moirae_unreserve(model, sizeof(*model));
 }
 
 const Rwkv7ModelConfig *rwkv7_model_config(const Rwkv7Model *model) {
     return model ? &model->config : NULL;
 }
 
+/* One reservation holds the state struct and its four arrays. */
+static int state_layout(
+    const Rwkv7ModelConfig *config, size_t *shift_bytes, size_t *wkv_bytes,
+    size_t *first_bytes, size_t *total
+) {
+    size_t shift_count, wkv_count;
+    if (__builtin_mul_overflow((size_t)config->num_layers,
+                               (size_t)config->hidden_size, &shift_count) ||
+        __builtin_mul_overflow(shift_count, (size_t)config->head_dim,
+                               &wkv_count) ||
+        __builtin_mul_overflow(shift_count, sizeof(float), shift_bytes) ||
+        __builtin_mul_overflow(wkv_count, sizeof(float), wkv_bytes)) {
+        return -1;
+    }
+    *first_bytes = (size_t)config->hidden_size * sizeof(float);
+    const size_t header = (sizeof(Rwkv7ModelState) + 15u) & ~(size_t)15u;
+    *total = header + 2 * *shift_bytes + *wkv_bytes + *first_bytes;
+    return *total < *wkv_bytes ? -1 : 0;
+}
+
+int rwkv7_model_budget(
+    const Rwkv7Model *model, uint64_t *mapped_bytes, uint64_t *reserved_bytes
+) {
+    size_t shift, wkv, first, total;
+    if (!model || !mapped_bytes || !reserved_bytes ||
+        state_layout(&model->config, &shift, &wkv, &first, &total) != 0) {
+        return -1;
+    }
+    *mapped_bytes = model->size;
+    *reserved_bytes = moirae_page_round(sizeof(*model)) +
+        moirae_page_round(total) +
+        (uint64_t)model->config.vocab_size * sizeof(float) +
+        rwkv7_metal_reserved_bytes(model->metal);
+    return 0;
+}
+
 Rwkv7ModelState *rwkv7_model_state_create(const Rwkv7Model *model) {
     if (!model) return NULL;
-    const Rwkv7ModelConfig *config = &model->config;
-    Rwkv7ModelState *state = calloc(1, sizeof(*state));
-    if (!state) return NULL;
-    size_t shift_count = (size_t)config->num_layers *
-                         config->hidden_size;
-    size_t wkv_count = shift_count * config->head_dim;
-    state->channel = calloc(shift_count, sizeof(float));
-    state->time = calloc(shift_count, sizeof(float));
-    state->wkv = calloc(wkv_count, sizeof(float));
-    state->first_value = calloc(config->hidden_size, sizeof(float));
-    if (!state->channel || !state->time || !state->wkv ||
-        !state->first_value) {
-        rwkv7_model_state_release(state);
+    size_t shift, wkv, first, total;
+    if (state_layout(&model->config, &shift, &wkv, &first, &total) != 0)
         return NULL;
-    }
+    uint8_t *memory = moirae_reserve(total);
+    if (!memory) return NULL;
+    Rwkv7ModelState *state = (Rwkv7ModelState *)memory;
+    uint8_t *cursor = memory + ((sizeof(*state) + 15u) & ~(size_t)15u);
+    state->channel = (float *)cursor;
+    cursor += shift;
+    state->time = (float *)cursor;
+    cursor += shift;
+    state->wkv = (float *)cursor;
+    cursor += wkv;
+    state->first_value = (float *)cursor;
+    state->reserved_bytes = total;
     return state;
 }
 
 void rwkv7_model_state_release(Rwkv7ModelState *state) {
     if (!state) return;
-    free(state->channel);
-    free(state->time);
-    free(state->wkv);
-    free(state->first_value);
-    free(state);
+    moirae_unreserve(state, state->reserved_bytes);
 }
 
 static int model_step(

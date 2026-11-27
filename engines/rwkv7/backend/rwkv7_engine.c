@@ -1,3 +1,4 @@
+#include "moirae_memory.h"
 #include "qwen_session.h"
 #include "rwkv7_metal.h"
 #include "rwkv7_protocol.h"
@@ -104,14 +105,19 @@ int main(int argc, char **argv) {
 
     Rwkv7Metal *metal = rwkv7_metal_init(metallib);
     Rwkv7Model *model = metal ? rwkv7_model_open(metal, aot) : NULL;
-    Rwkv7ModelState *state =
-        model ? rwkv7_model_state_create(model) : NULL;
+    uint64_t mapped_bytes = 0, reserved_bytes = 0;
+    if (!model ||
+        rwkv7_model_budget(model, &mapped_bytes, &reserved_bytes) != 0 ||
+        moirae_budget_check("RWKV7", mapped_bytes, reserved_bytes) != 0) {
+        return 1;
+    }
+    Rwkv7ModelState *state = rwkv7_model_state_create(model);
     if (!state) return 1;
     const Rwkv7ModelConfig *config = rwkv7_model_config(model);
     int loaded = rwkv7_session_state_load(session_id, model, state);
     if (loaded < 0) return 1;
-    float *logits = malloc((size_t)config->vocab_size * sizeof(float));
-    if (!logits) return 1;
+    /* Reserved by the static array; only the pages in use are touched. */
+    static float logits[RWKV7_MAX_VOCAB];
     if (qwen_session_record_precision(
             &session, QWEN_SESSION_MODEL,
             strstr(aot, "q8") ? "q8_0" : "fp16"
@@ -302,7 +308,6 @@ int main(int argc, char **argv) {
             close(output);
         }
     }
-    free(logits);
     rwkv7_model_state_release(state);
     rwkv7_model_close(model);
     rwkv7_metal_release(metal);
