@@ -380,6 +380,23 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   refuses to start when it does not fit. Untouched reservations cost nothing: every engine
   sits at 14–18 MB resident right after reserving up to 41 GB. The budget adds the mapped
   weights, the key/value cache and every Metal buffer the bridge created (`allocatedSize`).
+  * **RWKV-7 decodes and prefills on the GPU.** Decode ran the layer's elementwise work on the
+    CPU between five GPU submissions per layer (121 command buffers per token) and copied the
+    recurrent state in and out every time; it did 35 tokens/s, and prefill ran one token at a
+    time. A token is now one command buffer: every operation is a Metal kernel
+    (`rwkv7_state.metal`, `rwkv7_forward.m`), the state lives in shared memory the GPU updates
+    in place (the state arrays start on a page; `rwkv7_metal_wrap_state`), and a prompt goes
+    through up to 16 tokens at a time (`rwkv7_model_prefill`), reading each weight once for the
+    batch. On an M5 Max, FP16: decode 35 to 142 tokens/s, prefill 35 to about 740 tokens/s
+    (Q8_0 decode 200). Greedy IDs and logits match the earlier path (at most 1e-4 over 300
+    tokens), batched prefill matches one-token-at-a-time (`test_rwkv7_decode`), and a Continue
+    case takes 6 s instead of 54 s. Details and the benchmark (`tests/bench_rwkv7.c`) are in
+    `PERFORMANCE.md`. Two things found on the way: the Metal fast-math `tanh` returns NaN for
+    large inputs, which greedy decoding reads as token 0 (an empty reply) - a real tool prompt
+    triggered it, so the kernel clamps its input, the forward pass refuses non-finite logits, and
+    `tests/fixtures/rwkv7_tool_prompt_tokens.txt` is a regression test; and the first-stage
+    low-rank matrices are kept transposed (50 MB) because reading them as stored took 1.5 ms of
+    every 8 ms token.
   * **RWKV-7** no longer calls `malloc`, `calloc`, `realloc` or `free`: the model, tensor table,
     metadata copy and residual are one reservation with fixed limits (`RWKV7_MAX_*` in
     `rwkv7_metal.h`; a model beyond them is refused when opened), the state and its arrays are

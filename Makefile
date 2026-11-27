@@ -105,6 +105,7 @@ minilm: build/minilm/minilm build/minilm/minilm.metallib
 tinyroberta: build/tinyroberta/tinyroberta build/tinyroberta/tinyroberta.metallib
 
 RWKV7_BUILD_DIR = build/rwkv7
+RWKV7_METAL_SOURCES = engines/rwkv7/backend/metal_bridge_rwkv7.m engines/rwkv7/backend/rwkv7_forward.m
 
 rwkv7_kernels: $(RWKV7_BUILD_DIR)/rwkv7_state.metallib
 
@@ -117,10 +118,10 @@ $(RWKV7_BUILD_DIR)/rwkv7_state.metallib: \
 	xcrun -sdk macosx metallib $(RWKV7_BUILD_DIR)/rwkv7_state.air -o $@
 
 $(RWKV7_BUILD_DIR)/test_rwkv7_state: tests/test_rwkv7_state.c \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m include/rwkv7_metal.h \
+		$(RWKV7_METAL_SOURCES) include/rwkv7_metal.h \
 		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib
 	$(CC) $(CFLAGS) tests/test_rwkv7_state.c \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m $(LDFLAGS) -o $@
+		$(RWKV7_METAL_SOURCES) $(LDFLAGS) -o $@
 
 test_rwkv7_state: $(RWKV7_BUILD_DIR)/test_rwkv7_state
 	$(RWKV7_BUILD_DIR)/test_rwkv7_state \
@@ -134,11 +135,11 @@ test_rwkv7_time_mix: $(RWKV7_BUILD_DIR)/test_rwkv7_state
 
 $(RWKV7_BUILD_DIR)/test_rwkv7_decode: tests/test_rwkv7_decode.c \
 		engines/rwkv7/backend/rwkv7_model.m \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m include/rwkv7_metal.h \
+		$(RWKV7_METAL_SOURCES) include/rwkv7_metal.h \
 		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib
 	$(CC) $(CFLAGS) tests/test_rwkv7_decode.c \
 		engines/rwkv7/backend/rwkv7_model.m \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m $(LDFLAGS) -o $@
+		$(RWKV7_METAL_SOURCES) $(LDFLAGS) -o $@
 
 test_rwkv7_decode: $(RWKV7_BUILD_DIR)/test_rwkv7_decode
 	@test -n "$(RWKV7_AOT)" || \
@@ -152,14 +153,14 @@ test_rwkv7_decode: $(RWKV7_BUILD_DIR)/test_rwkv7_decode
 
 $(RWKV7_BUILD_DIR)/test_rwkv7_session: tests/test_rwkv7_session.c \
 		engines/rwkv7/backend/rwkv7_model.m \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		$(RWKV7_METAL_SOURCES) \
 		engines/rwkv7/backend/rwkv7_session.c \
 		shared/qwen_session.c include/rwkv7_metal.h \
 		include/rwkv7_session.h $(RWKV7_BUILD_DIR)/rwkv7_state.metallib
 	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
 		-DMOIRAE_CONTEXT_LIMIT=16384u tests/test_rwkv7_session.c \
 		engines/rwkv7/backend/rwkv7_model.m \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		$(RWKV7_METAL_SOURCES) \
 		engines/rwkv7/backend/rwkv7_session.c shared/qwen_session.c \
 		$(LDFLAGS) -o $@
 
@@ -189,7 +190,7 @@ rwkv7_session_tools: tools/qwen_session_create.c \
 rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
 		engines/rwkv7/backend/rwkv7_model.m \
 		engines/rwkv7/backend/rwkv7_session.c \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		$(RWKV7_METAL_SOURCES) \
 		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
 		$(RWKV7_BUILD_DIR)/rwkv7_state.metallib | $(RWKV7_BUILD_DIR)
 	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"rwkv7-1.5b-20260805\" \
@@ -197,7 +198,7 @@ rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
 		engines/rwkv7/backend/rwkv7_engine.c \
 		engines/rwkv7/backend/rwkv7_model.m \
 		engines/rwkv7/backend/rwkv7_session.c \
-		engines/rwkv7/backend/metal_bridge_rwkv7.m \
+		$(RWKV7_METAL_SOURCES) \
 		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
 		$(LDFLAGS) -o $(RWKV7_BUILD_DIR)/rwkv7_backend
 

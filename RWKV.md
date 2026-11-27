@@ -156,6 +156,18 @@ a separate future checkpoint after a verified RWKV converter exists. Batched
 prefill is likewise deferred until deterministic recurrence semantics are
 implemented and tested.
 
+### GPU forward pass and batched prefill
+
+Decode and prefill no longer run the layer's elementwise work on the CPU. The whole model is one
+command buffer per token (`rwkv7_forward.m`; the kernels are in `rwkv7_state.metal`), the
+recurrent state is shared with the GPU and updated in place, and `rwkv7_model_prefill` runs a
+prompt up to `RWKV7_FORWARD_BATCH` (16) tokens at a time, so the recurrent update and each weight
+read are shared by the batch. The WKV update walks the batch's tokens in order, as the recurrence
+requires; everything else is parallel over tokens. FP16 decode went from 35 to about 142
+tokens/second and prefill from 35 to about 740; see `PERFORMANCE.md`. Exact greedy IDs, the Phase 2
+logit tolerances, and agreement between batched and one-token-at-a-time runs are asserted by
+`test_rwkv7_decode`. The CPU-orchestrated path remains in the bridge for `test_rwkv7_state`.
+
 ## Phase 4 implementation status
 
 RWKV now has dedicated managed-session executables while retaining the existing

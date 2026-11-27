@@ -10,28 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct Rwkv7Metal {
-    id<MTLDevice> device;
-    id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> update;
-    id<MTLComputePipelineState> gemv;
-    id<MTLComputePipelineState> float_gemv;
-    id<MTLComputePipelineState> transposed_gemv;
-    id<MTLComputePipelineState> q8_gemv;
-    id<MTLBuffer> file_buffer;
-    id<MTLBuffer> projection_input;
-    id<MTLBuffer> projection_output;
-    id<MTLBuffer> state_buffers[7];
-    size_t state_buffer_lengths[7];
-    void *file_mapping;
-    size_t file_length;
-    size_t projection_input_length;
-    size_t projection_output_length;
-    Rwkv7MetalMetrics metrics;
-    /* Sized for the limits in rwkv7_metal.h; only the pages in use are touched. */
-    float time_workspace[RWKV7_MAX_HIDDEN * 14 + RWKV7_MAX_RANK * 4];
-    float block_workspace[RWKV7_MAX_HIDDEN * 5 + RWKV7_MAX_INTERMEDIATE];
-} Rwkv7Metal;
+#include "rwkv7_metal_private.h"
 
 static int failed(const char *message, NSError *error) {
     if (error) {
@@ -98,6 +77,7 @@ Rwkv7Metal *rwkv7_metal_init(const char *metallib_path) {
         rwkv7_metal_release(context);
         return NULL;
     }
+    context->library = library;
     id<MTLFunction> function = [
         library newFunctionWithName:@"rwkv7_wkv_update"
     ];
@@ -896,6 +876,22 @@ void rwkv7_metal_release(Rwkv7Metal *context) {
     context->float_gemv = nil;
     context->transposed_gemv = nil;
     context->q8_gemv = nil;
+    context->layer_norm = nil;
+    context->embed_layer_norm = nil;
+    context->mix6 = nil;
+    context->mix1 = nil;
+    context->prepare = nil;
+    context->wkv_batch = nil;
+    context->gate_output = nil;
+    for (size_t index = 0; index < 2; ++index) {
+        context->forward_f16[index] = nil;
+        context->forward_q8[index] = nil;
+        context->forward_transposed[index] = nil;
+    }
+    context->forward_f16_blocked = nil;
+    context->arena = nil;
+    context->lowrank = nil;
+    context->library = nil;
     context->queue = nil;
     context->device = nil;
     moirae_unreserve(context, sizeof(*context));
@@ -907,7 +903,8 @@ uint64_t rwkv7_metal_reserved_bytes(const Rwkv7Metal *context) {
     for (size_t index = 0; index < 7; ++index)
         total += context->state_buffers[index].allocatedSize;
     return total + context->projection_input.allocatedSize +
-           context->projection_output.allocatedSize;
+           context->projection_output.allocatedSize + context->arena.allocatedSize +
+           context->lowrank.allocatedSize;
 }
 
 int rwkv7_metal_reserve(

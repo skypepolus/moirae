@@ -29,7 +29,9 @@ struct Rwkv7Model {
     /* Fixed capacity; pages a smaller model never writes cost nothing. */
     Rwkv7Tensor tensors[RWKV7_MAX_TENSORS];
     size_t tensor_count;
-    float residual[2 * RWKV7_MAX_HIDDEN];
+    /* The weights of every layer, looked up once by the first forward pass. */
+    Rwkv7BlockWeights blocks[RWKV7_MAX_LAYERS];
+    int blocks_ready;
     char metadata[RWKV7_MAX_METADATA + 1];
     struct stat file_stat;
     char aot_fingerprint_storage[CC_SHA256_DIGEST_LENGTH * 2 + 1];
@@ -114,16 +116,6 @@ static float json_float(const char *json, const char *key) {
     return strtof(value + strlen(pattern), NULL);
 }
 
-float half_to_float(uint16_t value);
-int projection_float(
-    Rwkv7Metal *context, const void *weights, uint32_t type,
-    const float *input, float *output, uint32_t rows, uint32_t columns
-);
-void layer_norm_public(
-    const float *input, const uint16_t *weight, const uint16_t *bias,
-    float *output, uint32_t size, float epsilon
-);
-
 static const Rwkv7Tensor *tensor_entry(
     const Rwkv7Model *model, const char *name
 ) {
@@ -201,6 +193,8 @@ static int fill_block_weights(
 #undef FETCH_TYPED
     return 0;
 }
+
+static int prepare_blocks(Rwkv7Model *model);
 
 Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
     if (!metal || !aot_path) return NULL;
@@ -291,6 +285,8 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
         model->config.hidden_size > RWKV7_MAX_HIDDEN ||
         model->config.intermediate_size > RWKV7_MAX_INTERMEDIATE ||
         model->config.vocab_size > RWKV7_MAX_VOCAB ||
+        model->config.num_layers == 0 ||
+        model->config.num_layers > RWKV7_MAX_LAYERS ||
         model->config.decay_rank > RWKV7_MAX_RANK ||
         model->config.a_rank > RWKV7_MAX_RANK ||
         model->config.gate_rank > RWKV7_MAX_RANK ||
@@ -333,9 +329,21 @@ Rwkv7Model *rwkv7_model_open(Rwkv7Metal *metal, const char *aot_path) {
             metal, model->config.hidden_size, model->config.intermediate_size,
             model->config.num_heads, model->config.head_dim,
             model->config.vocab_size
-        ) != 0) {
+        ) != 0 ||
+        rwkv7_metal_reserve_forward(metal, &model->config) != 0) {
         rwkv7_model_close(model);
         return NULL;
+    }
+    /* A real model gets its layers' weights now, so that running it allocates nothing; a file that
+     * only carries metadata (the tests') is refused when something runs it. */
+    for (size_t index = 0; index < model->tensor_count; ++index) {
+        if (strcmp(model->tensors[index].name, "blk.0.attn.x_r") == 0) {
+            if (prepare_blocks(model) != 0) {
+                rwkv7_model_close(model);
+                return NULL;
+            }
+            break;
+        }
     }
     return model;
 
@@ -359,23 +367,26 @@ const Rwkv7ModelConfig *rwkv7_model_config(const Rwkv7Model *model) {
     return model ? &model->config : NULL;
 }
 
-/* One reservation holds the state struct and its four arrays. */
+/*
+ * One reservation holds the state struct and its four arrays. The arrays the GPU updates start on a
+ * page and fill whole pages, so that Metal can share them; the padding is never read or saved.
+ */
 static int state_layout(
     const Rwkv7ModelConfig *config, size_t *shift_bytes, size_t *wkv_bytes,
     size_t *first_bytes, size_t *total
 ) {
-    size_t shift_count, wkv_count;
+    size_t shift_count, wkv_count, shift_raw, wkv_raw;
     if (__builtin_mul_overflow((size_t)config->num_layers,
                                (size_t)config->hidden_size, &shift_count) ||
-        __builtin_mul_overflow(shift_count, (size_t)config->head_dim,
-                               &wkv_count) ||
-        __builtin_mul_overflow(shift_count, sizeof(float), shift_bytes) ||
-        __builtin_mul_overflow(wkv_count, sizeof(float), wkv_bytes)) {
+        __builtin_mul_overflow(shift_count, (size_t)config->head_dim, &wkv_count) ||
+        __builtin_mul_overflow(shift_count, sizeof(float), &shift_raw) ||
+        __builtin_mul_overflow(wkv_count, sizeof(float), &wkv_raw)) {
         return -1;
     }
+    *shift_bytes = moirae_page_round(shift_raw);
+    *wkv_bytes = moirae_page_round(wkv_raw);
     *first_bytes = (size_t)config->hidden_size * sizeof(float);
-    const size_t header = (sizeof(Rwkv7ModelState) + 15u) & ~(size_t)15u;
-    *total = header + 2 * *shift_bytes + *wkv_bytes + *first_bytes;
+    *total = moirae_page_round(sizeof(Rwkv7ModelState)) + 2 * *shift_bytes + *wkv_bytes + *first_bytes;
     return *total < *wkv_bytes ? -1 : 0;
 }
 
@@ -403,7 +414,7 @@ Rwkv7ModelState *rwkv7_model_state_create(const Rwkv7Model *model) {
     uint8_t *memory = moirae_reserve(total);
     if (!memory) return NULL;
     Rwkv7ModelState *state = (Rwkv7ModelState *)memory;
-    uint8_t *cursor = memory + ((sizeof(*state) + 15u) & ~(size_t)15u);
+    uint8_t *cursor = memory + moirae_page_round(sizeof(*state));
     state->channel = (float *)cursor;
     cursor += shift;
     state->time = (float *)cursor;
@@ -412,82 +423,60 @@ Rwkv7ModelState *rwkv7_model_state_create(const Rwkv7Model *model) {
     cursor += wkv;
     state->first_value = (float *)cursor;
     state->reserved_bytes = total;
+    state->gpu = rwkv7_metal_wrap_state(model->metal, state, shift, wkv);
+    if (!state->gpu) {
+        moirae_unreserve(state, total);
+        return NULL;
+    }
     return state;
 }
 
 void rwkv7_model_state_release(Rwkv7ModelState *state) {
     if (!state) return;
+    rwkv7_metal_unwrap_state(state->gpu);
     moirae_unreserve(state, state->reserved_bytes);
 }
 
-static int model_step(
+static int prepare_blocks(Rwkv7Model *model) {
+    if (model->blocks_ready) return 0;
+    for (uint32_t layer = 0; layer < model->config.num_layers; ++layer)
+        if (fill_block_weights(model, layer, &model->blocks[layer]) != 0) return -1;
+    if (rwkv7_metal_prepare_lowrank(model->metal, &model->config, model->blocks) != 0) return -1;
+    model->blocks_ready = 1;
+    return 0;
+}
+
+int rwkv7_model_prefill(
     Rwkv7Model *model,
     Rwkv7ModelState *state,
-    uint32_t token_id,
+    const uint32_t *tokens,
+    size_t count,
     float *logits
 ) {
-    const Rwkv7ModelConfig *config = model ? &model->config : NULL;
-    if (!config || !state || !logits || token_id >= config->vocab_size)
-        return -1;
-    const uint32_t hidden = config->hidden_size;
-    const uint16_t *embedding = tensor(model, "token_embd.weight");
-    const uint16_t *pre_weight = tensor(model, "blk.0.pre_norm.weight");
-    const uint16_t *pre_bias = tensor(model, "blk.0.pre_norm.bias");
-    const uint16_t *output_weight = tensor(model, "output.weight");
-    const uint16_t *output_norm_weight =
-        tensor(model, "output_norm.weight");
-    const uint16_t *output_norm_bias =
-        tensor(model, "output_norm.bias");
-    if (!embedding || !pre_weight || !pre_bias || !output_weight ||
-        !output_norm_weight || !output_norm_bias) return -1;
-    float *residual = model->residual;
-    float *pre_normalized = residual + hidden;
-    for (uint32_t index = 0; index < hidden; ++index)
-        residual[index] = half_to_float(
-            embedding[(size_t)token_id * hidden + index]
-        );
-    layer_norm_public(
-        residual, pre_weight, pre_bias, pre_normalized,
-        hidden, config->norm_epsilon
-    );
-    memcpy(residual, pre_normalized, (size_t)hidden * sizeof(float));
-    memset(state->first_value, 0,
-           (size_t)hidden * sizeof(float));
-    size_t matrix_layer = (size_t)hidden * config->head_dim;
-    for (uint32_t layer = 0; layer < config->num_layers; ++layer) {
-        Rwkv7BlockWeights weights = {0};
-        if (fill_block_weights(model, layer, &weights) != 0) {
-            return -1;
+    if (!model || !state || !tokens || count == 0 || prepare_blocks(model) != 0) return -1;
+    Rwkv7ForwardWeights weights = {
+        .config = &model->config,
+        .embedding = tensor(model, "token_embd.weight"),
+        .pre_norm_weight = tensor(model, "blk.0.pre_norm.weight"),
+        .pre_norm_bias = tensor(model, "blk.0.pre_norm.bias"),
+        .output_norm_weight = tensor(model, "output_norm.weight"),
+        .output_norm_bias = tensor(model, "output_norm.bias"),
+        .output = tensor(model, "output.weight"),
+        .blocks = model->blocks,
+    };
+    if (!weights.embedding || !weights.pre_norm_weight || !weights.pre_norm_bias ||
+        !weights.output_norm_weight || !weights.output_norm_bias || !weights.output) return -1;
+    @autoreleasepool {
+        for (size_t done = 0; done < count;) {
+            size_t chunk = count - done;
+            if (chunk > RWKV7_FORWARD_BATCH) chunk = RWKV7_FORWARD_BATCH;
+            const int last = done + chunk == count;
+            if (rwkv7_metal_forward(model->metal, &weights, state, tokens + done, (uint32_t)chunk,
+                                    last ? logits : NULL) != 0) return -1;
+            state->seen_tokens += chunk;
+            done += chunk;
         }
-        if (rwkv7_metal_block(
-            model->metal, &weights, residual, state->first_value,
-            state->time + (size_t)layer * hidden,
-            state->channel + (size_t)layer * hidden,
-            state->wkv + (size_t)layer * matrix_layer,
-            pre_normalized, state->first_value,
-            state->time + (size_t)layer * hidden,
-            state->channel + (size_t)layer * hidden,
-            state->wkv + (size_t)layer * matrix_layer,
-            hidden, config->num_heads, config->head_dim,
-            config->intermediate_size, config->decay_rank,
-            config->a_rank, config->gate_rank, config->value_rank,
-            config->norm_epsilon, layer != 0
-        ) != 0) {
-            return -1;
-        }
-        memcpy(residual, pre_normalized, (size_t)hidden * sizeof(float));
     }
-    layer_norm_public(
-        residual, output_norm_weight, output_norm_bias, pre_normalized,
-        hidden, config->norm_epsilon
-    );
-    if (projection_float(
-        model->metal, output_weight, 1, pre_normalized, logits,
-        config->vocab_size, hidden
-    ) != 0) {
-        return -1;
-    }
-    state->seen_tokens += 1;
     return 0;
 }
 
@@ -497,7 +486,5 @@ int rwkv7_model_step(
     uint32_t token_id,
     float *logits
 ) {
-    @autoreleasepool {
-        return model_step(model, state, token_id, logits);
-    }
+    return rwkv7_model_prefill(model, state, &token_id, 1, logits);
 }

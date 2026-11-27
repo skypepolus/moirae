@@ -97,9 +97,79 @@ int main(int argc, char **argv) {
         (size_t)config->num_layers * config->num_heads *
             config->head_dim * config->head_dim * sizeof(float);
     if (benchmark_generation) {
-        assert(metrics.dispatches == 2872);
-        assert(metrics.command_buffers == 968);
+        /* One command buffer per token; a layer takes at most 21 dispatches. */
+        assert(metrics.command_buffers == generation_count);
+        assert(metrics.dispatches > 0 &&
+               metrics.dispatches <= generation_count * (config->num_layers * 21u + 3u));
         assert(metrics.allocated_buffers == 0);
+    }
+    /*
+     * Many tokens in one pass must reach the state and logits that one token at a time does, and
+     * is what makes a long prompt cheap.
+     */
+    double batched_seconds = 0.0;
+    size_t batched_tokens = 0;
+    if (benchmark_generation) {
+        uint32_t all[2 + sizeof(expected) / sizeof(expected[0])] = {33155, 40213};
+        memcpy(all + 2, expected, sizeof(expected));
+        const size_t all_count = sizeof(all) / sizeof(all[0]);
+        Rwkv7ModelState *batched = rwkv7_model_state_create(model);
+        float *batched_logits = malloc((size_t)config->vocab_size * sizeof(float));
+        assert(batched && batched_logits);
+        assert(rwkv7_model_prefill(model, batched, all, all_count, batched_logits) == 0);
+        assert(batched->seen_tokens == state->seen_tokens);
+        assert(argmax_finite(batched_logits, config->vocab_size) ==
+               argmax_finite(logits, config->vocab_size));
+        float worst_logit = 0.0f, worst_state = 0.0f;
+        for (uint32_t index = 0; index < config->vocab_size; ++index)
+            worst_logit = fmaxf(worst_logit, fabsf(batched_logits[index] - logits[index]));
+        const size_t shift_count = (size_t)config->num_layers * config->hidden_size;
+        for (size_t index = 0; index < shift_count; ++index) {
+            worst_state = fmaxf(worst_state, fabsf(batched->time[index] - state->time[index]));
+            worst_state = fmaxf(worst_state, fabsf(batched->channel[index] - state->channel[index]));
+        }
+        for (size_t index = 0; index < shift_count * config->head_dim; ++index)
+            worst_state = fmaxf(worst_state, fabsf(batched->wkv[index] - state->wkv[index]));
+        assert(worst_logit <= 5.0e-3f);
+        assert(worst_state <= 5.0e-3f);
+        free(batched_logits);
+        rwkv7_model_state_release(batched);
+
+        /* A prompt-sized run: whole batches of tokens, after one warm-up pass. */
+        enum { PROMPT_TOKENS = 512 };
+        static uint32_t prompt[PROMPT_TOKENS];
+        for (size_t index = 0; index < PROMPT_TOKENS; ++index)
+            prompt[index] = expected[index % (sizeof(expected) / sizeof(expected[0]))];
+        Rwkv7ModelState *timed = rwkv7_model_state_create(model);
+        assert(timed);
+        assert(rwkv7_model_prefill(model, timed, prompt, RWKV7_FORWARD_BATCH, NULL) == 0);
+        const uint64_t batched_start = mach_absolute_time();
+        assert(rwkv7_model_prefill(model, timed, prompt, PROMPT_TOKENS, NULL) == 0);
+        batched_seconds = (double)(mach_absolute_time() - batched_start) *
+                          (double)timebase.numer / (double)timebase.denom / 1.0e9;
+        batched_tokens = PROMPT_TOKENS;
+        rwkv7_model_state_release(timed);
+
+        /*
+         * A real prompt (the Continue tool prompt, 1,280 tokens) drives some activations so high that
+         * a fast-math tanh returned NaN, which greedy decoding read as an empty reply.
+         */
+        FILE *fixture = fopen("tests/fixtures/rwkv7_tool_prompt_tokens.txt", "r");
+        if (fixture) {
+            static uint32_t fixture_tokens[4096];
+            size_t fixture_count = 0;
+            unsigned value;
+            while (fixture_count < 4096 && fscanf(fixture, "%u", &value) == 1)
+                fixture_tokens[fixture_count++] = value;
+            fclose(fixture);
+            Rwkv7ModelState *real = rwkv7_model_state_create(model);
+            float *real_logits = malloc((size_t)config->vocab_size * sizeof(float));
+            assert(real && real_logits);
+            assert(rwkv7_model_prefill(model, real, fixture_tokens, fixture_count, real_logits) == 0);
+            assert(argmax_finite(real_logits, config->vocab_size) != 0);
+            free(real_logits);
+            rwkv7_model_state_release(real);
+        }
     }
     printf(
         "{\"argmax\":%u,\"logit0\":%.9g,\"logit45\":%.9g,"
@@ -108,6 +178,7 @@ int main(int argc, char **argv) {
         "\"generation_tokens_per_second\":%.6f,"
         "\"prefill_seconds\":%.6f,"
         "\"prefill_tokens_per_second\":%.6f,"
+        "\"batched_prefill_tokens\":%zu,\"batched_prefill_tokens_per_second\":%.6f,"
         "\"dispatches\":%llu,\"command_buffers\":%llu,"
         "\"allocated_buffers\":%llu}\n",
         argmax, logits[0], logits[45], (unsigned long long)state->seen_tokens,
@@ -115,6 +186,7 @@ int main(int argc, char **argv) {
         generation_count ? (double)generation_count / seconds : 0.0,
         prefill_seconds,
         (double)(argc - 3) / prefill_seconds,
+        batched_tokens, batched_tokens ? (double)batched_tokens / batched_seconds : 0.0,
         (unsigned long long)metrics.dispatches,
         (unsigned long long)metrics.command_buffers,
         (unsigned long long)metrics.allocated_buffers

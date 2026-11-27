@@ -17,7 +17,10 @@ extern "C" {
 #define RWKV7_MAX_INTERMEDIATE 65536u
 #define RWKV7_MAX_RANK 1024u
 #define RWKV7_MAX_VOCAB 262144u
+#define RWKV7_MAX_LAYERS 128u
 #define RWKV7_MAX_TENSORS 4096u
+/* The most tokens one forward pass takes: prefill runs this many at a time. */
+#define RWKV7_FORWARD_BATCH 16u
 #define RWKV7_MAX_METADATA (2u << 20)
 
 typedef struct Rwkv7Metal Rwkv7Metal;
@@ -54,6 +57,8 @@ typedef struct Rwkv7ModelState {
     uint32_t history_epoch;
     /* Size of the single reservation that holds this struct and its arrays. */
     size_t reserved_bytes;
+    /* The GPU's view of channel, time and wkv, which it updates in place; see rwkv7_metal_wrap_state. */
+    void *gpu;
 } Rwkv7ModelState;
 
 typedef struct Rwkv7TimeMixWeights {
@@ -102,7 +107,44 @@ typedef struct Rwkv7BlockWeights {
     uint32_t ffn_value_type;
 } Rwkv7BlockWeights;
 
+/* Everything the forward pass reads from the model; every pointer lies in the bound AOT file. */
+typedef struct Rwkv7ForwardWeights {
+    const Rwkv7ModelConfig *config;
+    const uint16_t *embedding;
+    const uint16_t *pre_norm_weight;
+    const uint16_t *pre_norm_bias;
+    const uint16_t *output_norm_weight;
+    const uint16_t *output_norm_bias;
+    const void *output;
+    const Rwkv7BlockWeights *blocks;
+} Rwkv7ForwardWeights;
+
 Rwkv7Metal *rwkv7_metal_init(const char *metallib_path);
+/* Creates the pipelines and scratch memory of the forward pass for a model. */
+int rwkv7_metal_reserve_forward(Rwkv7Metal *context, const Rwkv7ModelConfig *config);
+/*
+ * Keeps a transposed copy of the first-stage low-rank matrices of every layer, for the forward pass.
+ * Called once the layers' weights are known, before the first forward pass.
+ */
+int rwkv7_metal_prepare_lowrank(
+    Rwkv7Metal *context, const Rwkv7ModelConfig *config, const Rwkv7BlockWeights *blocks
+);
+/*
+ * Lets the GPU update a state in place. channel, time and wkv must start on a page and be padded
+ * to whole pages. The handle is released with rwkv7_metal_unwrap_state.
+ */
+void *rwkv7_metal_wrap_state(
+    Rwkv7Metal *context, Rwkv7ModelState *state, size_t shift_bytes, size_t wkv_bytes
+);
+void rwkv7_metal_unwrap_state(void *handle);
+/*
+ * Runs `count` tokens (at most RWKV7_FORWARD_BATCH) through the whole model in one command buffer and
+ * advances the state. When logits is not NULL it receives those of the last token.
+ */
+int rwkv7_metal_forward(
+    Rwkv7Metal *context, const Rwkv7ForwardWeights *weights, Rwkv7ModelState *state,
+    const uint32_t *tokens, uint32_t count, float *logits
+);
 int rwkv7_metal_bind_file(
     Rwkv7Metal *context, void *mapping, size_t length
 );
@@ -181,6 +223,14 @@ int rwkv7_model_step(
     Rwkv7Model *model,
     Rwkv7ModelState *state,
     uint32_t token_id,
+    float *logits
+);
+/* Runs a prompt through the model, many tokens per pass; logits (optional) are those of the last token. */
+int rwkv7_model_prefill(
+    Rwkv7Model *model,
+    Rwkv7ModelState *state,
+    const uint32_t *tokens,
+    size_t count,
     float *logits
 );
 /*

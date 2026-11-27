@@ -210,15 +210,18 @@ int main(int argc, char **argv) {
         }
         uint32_t next = 0;
         int have_next = 0;
-        for (; processed < end; ++processed) {
-            if (rwkv7_model_step(
-                    model, state, session.tokens[processed], logits
+        /* The whole prompt in batches; only the last token's logits are needed. */
+        if (processed < end) {
+            if (rwkv7_model_prefill(
+                    model, state, session.tokens + processed,
+                    (size_t)(end - processed), logits
                 ) != 0) {
                 result = 1;
-                break;
+            } else {
+                processed = end;
+                next = greedy(logits, config->vocab_size);
+                have_next = 1;
             }
-            next = greedy(logits, config->vocab_size);
-            have_next = 1;
         }
         int output = connect_uds(output_path);
         uint32_t final_status = QWEN_SESSION_READY;
