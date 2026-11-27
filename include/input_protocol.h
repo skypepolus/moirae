@@ -154,8 +154,12 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
     if (!atomic_compare_exchange_strong_explicit(
             &session.metadata->status, &expected_status, QWEN_SESSION_INPUT_WRITING,
             memory_order_acq_rel, memory_order_acquire)) {
-        fprintf(stderr, "[Input Frontend] Session is not ready (status %u).\n",
-                expected_status);
+        if (expected_status == QWEN_SESSION_CONTEXT_FULL || expected_status == QWEN_SESSION_HISTORY_FULL)
+            fprintf(stderr, "[Input Frontend] Prompt exceeds the context window: the session's %s is full "
+                            "(status %u).\n",
+                    expected_status == QWEN_SESSION_CONTEXT_FULL ? "context" : "history", expected_status);
+        else
+            fprintf(stderr, "[Input Frontend] Session is not ready (status %u).\n", expected_status);
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
         return SUBMIT_REJECTED;
@@ -304,7 +308,7 @@ static void reject(Message* m, const char* why) {
 }
 
 static void add_token(Message* m, uint32_t id) {
-    if (m->token_count >= QWEN_SESSION_CONTEXT_LIMIT) reject(m, "exceeds the context window");
+    if (m->token_count >= QWEN_SESSION_CONTEXT_LIMIT) reject(m, "is too long for the context window");
     else raw_ids[m->token_count++] = id;
 }
 
@@ -328,6 +332,10 @@ static void add_text(Message* m, const uint8_t* bytes, size_t n) {
 
 static void add_control(Message* m, const char* name, size_t n) {
     if (m->problem) return;
+    if (m->raw && m->token_count >= QWEN_SESSION_CONTEXT_LIMIT) {
+        reject(m, "is too long for the context window");
+        return;
+    }
     if (!m->raw) {
         reject(m, "contains a control token, which needs --raw");
         return;

@@ -355,6 +355,9 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
     under `~/.moirae/bin` need rebuilding and reinstalling.**
   * **Exit status.** `--raw --prompt ""` wrote CAN but exited 0; the protocol says 0 only after
     ACK.
+  * **Full sessions and raw prompts.** A session marked full said "Session is not ready (status 4)",
+  and a raw prompt that filled the window said it "names a control token the model does not have";
+  both now say the prompt exceeds the context window. The RWKV tokenizer prints its size phrase too.
   The phrases a CAN uses for a prompt that is too large are now part of the protocol, because the
   gateways map them to HTTP 400 `context_length_exceeded`; every frontend's tests check them.
 * [x] **Message length limit per model (done)**: the frontends refused any message or segment

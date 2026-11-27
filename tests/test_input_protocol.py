@@ -294,30 +294,64 @@ class ProtocolTests(unittest.TestCase):
                 self.assertTrue(any(phrase in result.stderr for phrase in self.SIZE_PHRASES),
                                 (spec[0], arguments, result.stderr))
 
+    def boundary(self, spec, arguments, framed):
+        """The largest number of words that a message of that shape takes, and a function that tries one."""
+        def attempt(count):
+            identifier, _ = self.session(spec[1], spec[3])
+            run = self.frontend(spec, identifier, arguments, framed(count))
+            tokens = [int(part.split()[0]) for part in run.stderr.decode().split("Tokenized ")[1:]]
+            self.assertIn(run.stdout, (ACK, CAN), (spec[0], count, run.returncode))
+            self.assertGreaterEqual(run.returncode, 0, "killed by a signal: %s %d" % (spec[0], count))
+            return run, tokens[0] if tokens else 0
+
+        low, high = 1, 2
+        while attempt(high)[0].stdout == ACK and high < 400_000:
+            low, high = high, high * 2
+        while high - low > 1:
+            middle = (low + high) // 2
+            low, high = (middle, high) if attempt(middle)[0].stdout == ACK else (low, middle)
+        return low, attempt
+
     def test_a_message_that_fills_the_context_exactly_never_overruns_the_token_array(self):
         """The template's own tokens follow the user's text; they were written without a bounds check, so a
         message that filled the array to the last token made the frontend write one token past it."""
         for spec in self.each():
-            def attempt(count):
-                identifier, _ = self.session(spec[1], spec[3])
-                run = self.frontend(spec, identifier, [], message(RS + b"x " * count + SUB))
-                tokens = [int(part.split()[0]) for part in run.stderr.decode().split("Tokenized ")[1:]]
-                self.assertIn(run.stdout, (ACK, CAN), (spec[0], count, run.returncode))
-                self.assertGreaterEqual(run.returncode, 0, "killed by a signal: %s %d" % (spec[0], count))
-                return run.stdout == ACK, tokens[0] if tokens else 0
-
-            low, high = 1, 2
-            while attempt(high)[0] and high < 400_000:
-                low, high = high, high * 2
-            while high - low > 1:
-                middle = (low + high) // 2
-                low, high = (middle, high) if attempt(middle)[0] else (low, middle)
+            low, attempt = self.boundary(spec, [], lambda count: message(RS + b"x " * count + SUB))
             accepted = attempt(low)[1]
             with self.subTest(frontend=spec[0], limit=accepted):
                 for count in range(low - 2, low + 12):
-                    ok, tokens = attempt(count)
+                    tokens = attempt(count)[1]
                     self.assertLessEqual(tokens, accepted, "%s reported %d tokens, more than the %d it accepts"
                                          % (spec[0], tokens, accepted))
+
+    def test_a_raw_prompt_that_does_not_fit_says_so_whatever_follows_the_text(self):
+        """A control token after text that fills the context found no room and was reported as unknown."""
+        for spec in self.each():
+            control = GS + spec[5].encode() + SUB
+            low, attempt = self.boundary(spec, ["--raw"], lambda count: message(RS + b"x " * count + SUB, control))
+            with self.subTest(frontend=spec[0]):
+                for count in range(low - 2, low + 12):
+                    run, _ = attempt(count)
+                    if run.stdout == CAN:
+                        self.assertTrue(any(phrase in run.stderr for phrase in self.SIZE_PHRASES),
+                                        (spec[0], count, run.stderr))
+                        self.assertNotIn(b"does not have", run.stderr)
+
+    def test_a_session_whose_context_is_full_refuses_with_the_size_phrase(self):
+        """After a reply cut off at the end of the context the next prompt used to be refused as "not ready"."""
+        for spec in self.each():
+            if spec[0] in ("rwkv7", "mamba-codestral"):
+                continue  # their saved state covers the history, so a full one is started over instead
+            identifier, path = self.session(spec[1], spec[3])
+            meta = bytearray((path / "context.meta").read_bytes())
+            limit = struct.unpack_from("<I", meta, 48)[0]
+            struct.pack_into("<Q", meta, 32, limit)   # end_offset: the history fills the context
+            struct.pack_into("<I", meta, 52, 4)       # status: CONTEXT_FULL
+            (path / "context.meta").write_bytes(bytes(meta))
+            result = self.frontend(spec, identifier, ["--raw"], message(US + b"7" + SUB), expect=CAN)
+            self.assertTrue(any(phrase in result.stderr for phrase in self.SIZE_PHRASES),
+                            (spec[0], result.stderr))
+            self.assertIn(b"is full", result.stderr)
 
     # ---- output frontend -------------------------------------------------------------------
 
