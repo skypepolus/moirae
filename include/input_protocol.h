@@ -70,6 +70,7 @@ typedef struct InputModel {
     /* Writes the tokens of the control token `name` to out: their number, or 0 when there is none. */
     int (*control)(const struct InputModel*, const char* name, size_t n, uint32_t* out, size_t room);
     uint64_t vocab_size;  /* a token ID in a raw message must be below this */
+    size_t max_text;      /* bytes of text in a message or a segment; set by open */
     /* A message of user text: adds the chat template, tokenizes and calls submit_tokens. */
     SubmitResult (*submit_text)(const struct InputModel*, uint64_t session_id, const char* text, size_t n);
     /*
@@ -270,9 +271,15 @@ typedef struct {
     int peeked;                  /* a byte given back, or -2 for none */
 } Source;
 
-static char text[16384];                                /* the user's text */
+/*
+ * A model's limit on one message's text, and on any one segment of it, is set by its tokenizer
+ * (InputModel.max_text): about four bytes for each token of its context window, 16 KB to 1 MB.
+ * The buffers are sized once the model is open.
+ */
+static char* text;                                      /* the user's text */
+static size_t text_capacity;
 static uint32_t raw_ids[QWEN_SESSION_CONTEXT_LIMIT];    /* tokens of a raw message */
-static uint8_t segment[sizeof(text)];                   /* the segment being read */
+static uint8_t* segment;                                /* the segment being read */
 static char reason[96];
 
 static int source_get(Source* src) {
@@ -300,7 +307,7 @@ static void add_token(Message* m, uint32_t id) {
 static void add_text(Message* m, const uint8_t* bytes, size_t n) {
     if (m->problem || n == 0) return;
     if (!m->raw) {
-        if (m->length + n >= sizeof(text)) {
+        if (m->length + n >= text_capacity) {
             reject(m, "is too long");
         } else {
             memcpy(text + m->length, bytes, n);
@@ -359,7 +366,7 @@ static int read_segment(Source* src, int stop_at_etx, int legacy_etx, size_t* n,
             }
             if (!escaped) return ETX;
         }
-        if (*n < sizeof(segment)) segment[(*n)++] = (uint8_t)c;
+        if (*n < text_capacity) segment[(*n)++] = (uint8_t)c;
         else *overflow = 1;
     }
 }
@@ -458,7 +465,7 @@ static int parse_body(Source* src, Message* m, int stop_at_etx) {
             size_t n = 0;
             int overflow = 0;
             do {
-                if (n < sizeof(segment)) segment[n++] = (uint8_t)c;
+                if (n < text_capacity) segment[n++] = (uint8_t)c;
                 else overflow = 1;
                 c = source_get(src);
             } while (c != EOF && (c >= 0x80 || moirae_wire_ascii_text((uint8_t)c)));
@@ -537,6 +544,13 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
         return 1;
     }
     if (model->open && model->open(model) != 0) return 1;
+    text_capacity = model->max_text;
+    text = malloc(text_capacity + 1);
+    segment = malloc(text_capacity + 1);
+    if (!text || !segment) {
+        fprintf(stderr, "[Input Frontend] Out of memory for a prompt of %zu bytes.\n", text_capacity);
+        return 1;
+    }
 
     if (!prompt) return read_standard_input(session_id, model, raw);
     Source src = {.bytes = (const unsigned char*)prompt, .peeked = -2};

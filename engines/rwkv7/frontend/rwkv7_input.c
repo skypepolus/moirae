@@ -19,7 +19,7 @@ typedef struct {
 static int rwkv_tokenize(const InputModel *model, const char *text, size_t n,
                          uint32_t *out, size_t room) {
     const RwkvTokenizer *tokenizer = model->data;
-    if (n > ANANKE_RWKV_MAX_TEXT) return -1;
+    if (n > ananke_rwkv_max_text()) return -1;
     return ananke_rwkv_tokenize(tokenizer->map, tokenizer->size, text, (int)n, out, (uint32_t)room);
 }
 
@@ -74,10 +74,12 @@ static SubmitResult rwkv_submit_text(const InputModel *model, uint64_t session_i
     qwen_session_close(&session);
 
     /* The previous reply's end-of-text token is not kept in history, so a later turn starts with a gap. */
-    char framed[ANANKE_RWKV_MAX_TEXT];
-    int length = snprintf(framed, sizeof(framed), "%sUser: %.*s\n\nAssistant: <think></think",
+    static char* framed;
+    const size_t framed_capacity = (size_t)ananke_rwkv_max_text() + 1;
+    if (!framed && !(framed = malloc(framed_capacity))) return SUBMIT_REJECTED;
+    int length = snprintf(framed, framed_capacity, "%sUser: %.*s\n\nAssistant: <think></think",
                           fresh ? "" : "\n\n", (int)n, text);
-    if (length < 0 || (size_t)length >= sizeof(framed)) {
+    if (length < 0 || (size_t)length >= framed_capacity) {
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
         return SUBMIT_REJECTED;
     }
@@ -108,6 +110,8 @@ static int rwkv_open(InputModel *model) {
     tokenizer->map = map_readonly_aot_file(tokenizer->tokenizer_path, &tokenizer->size);
     if (!tokenizer->map) return 1;
     model->vocab_size = ananke_rwkv_vocab_size(tokenizer->map, tokenizer->size);
+    /* The tokenizer also takes the template around the text. */
+    model->max_text = (size_t)ananke_rwkv_max_text() - ANANKE_RWKV_TEMPLATE_ROOM;
     if (!model->vocab_size) {
         fprintf(stderr, "[Input Frontend] %s is not an RWKV tokenizer.\n", tokenizer->tokenizer_path);
         return 1;

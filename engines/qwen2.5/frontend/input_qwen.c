@@ -48,61 +48,64 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     // templates are filled with a lone STX where the user's text belongs, and
     // the text, which may hold any byte, is spliced in afterwards.
     const char* prompt = "\x02";
-    char formatted_prompt[16384];
+    /* The template around the user's text takes less than 4 KB. */
+    static char* formatted_prompt;
+    const size_t formatted_capacity = model->max_text + 4096;
+    if (!formatted_prompt && !(formatted_prompt = malloc(formatted_capacity))) return SUBMIT_REJECTED;
 #if MOIRAE_FALCON3_CHAT_TEMPLATE
     /* Falcon3's role markers are ordinary text, not control tokens, and it has no BOS. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_FALCON3, prompt);
 #elif MOIRAE_BITNET_CHAT_TEMPLATE
     /* BitNet's template has no role tokens; BOS is added as in the model card's usage. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_BITNET, prompt);
 #elif MOIRAE_JAMBA_CHAT_TEMPLATE
     /* Jamba v0.1 is a base model with no chat template: the text is continued after BOS. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_JAMBA, prompt);
 #elif MOIRAE_ZAMBA2_CHAT_TEMPLATE
     /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_ZAMBA2, prompt);
 #elif MOIRAE_MISTRAL_CHAT_TEMPLATE
     /* Mistral v3 instruct layout: <s>[INST] user text [/INST]. The tokenizer puts
      * the space before the text; none follows it. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_MISTRAL, prompt);
 #elif MOIRAE_GRANITE_H_CHAT_TEMPLATE
     /* Granite 4.0 role markers with the default system message from the model's chat template. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_GRANITE_H, prompt);
 #elif MOIRAE_GRANITE_CHAT_TEMPLATE
     /* ChatML with the empty system block the model's chat template always emits. */
 #if MOIRAE_GRANITE_THINKING
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_GRANITE_THINKING, prompt);
 #else
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_GRANITE "\x1D""</think>""\x1A" "\x03", prompt);
 #endif
 #elif MOIRAE_KANANA_CHAT_TEMPLATE
     /* ChatML without a default system message, as in the model's chat template. */
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_KANANA, prompt);
 #elif MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_DEEPSEEK_V2, prompt);
 #elif MOIRAE_DEEPSEEK_CHAT_TEMPLATE
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_DEEPSEEK, prompt);
 #else
-    int formatted_prompt_len = snprintf(formatted_prompt, sizeof(formatted_prompt),
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_QWEN, prompt);
 #endif
-    if (formatted_prompt_len < 0 || (size_t)formatted_prompt_len >= sizeof(formatted_prompt)) {
+    if (formatted_prompt_len < 0 || (size_t)formatted_prompt_len >= formatted_capacity) {
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
         return SUBMIT_REJECTED;
     }
     char* slot = memchr(formatted_prompt + 1, STX, (size_t)formatted_prompt_len - 1);
-    if (!slot || (size_t)formatted_prompt_len - 1 + user_length >= sizeof(formatted_prompt)) {
+    if (!slot || (size_t)formatted_prompt_len - 1 + user_length >= formatted_capacity) {
         fprintf(stderr, "[Input Frontend] Prompt is too long.\n");
         return SUBMIT_REJECTED;
     }
@@ -249,6 +252,7 @@ static int qwen_open(InputModel* model) {
     }
     model->data = &vocabulary;
     model->vocab_size = ((const AOTVocabHeader*)vocabulary.map)->vocab_size;
+    model->max_text = (size_t)ananke_bpe_max_text();
     return 0;
 }
 

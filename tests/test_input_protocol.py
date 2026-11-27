@@ -31,6 +31,7 @@ ACK, NAK, CAN = b"\x06", b"\x15", b"\x18"
 STX, ETX, SOH, EOT, SUB, GS, RS, US = (bytes([b]) for b in (2, 3, 1, 4, 0x1A, 0x1D, 0x1E, 0x1F))
 
 # (name, directory, input binary, session_create binary, extra arguments, a control token and its ID)
+# LONG is a text the model must take: its limit is four bytes of text per token of its context window.
 FRONTENDS = [
     ("granite-4.2", BUILD / "granite-4.2/8b", "granite_input_frontend", "granite_session_create", [],
      "<|im_end|>", 100257),
@@ -52,6 +53,9 @@ OUTPUTS = {
               RS + b"Hello" + SUB + GS + b"<tool_call>" + SUB),
 }
 ECHO_TOKEN, SHUTDOWN, ECHO_EOS, ECHO_BEGIN, ECHO_TRUNCATED, ECHO_ERROR = 0x02, 0x08, 0x10, 0x20, 0x40, 0x80
+
+
+LONG = {"granite-4.2": 300_000, "mamba-codestral": 300_000, "rwkv7": 60_000}
 
 
 def message(*segments):
@@ -214,6 +218,25 @@ class ProtocolTests(unittest.TestCase):
             history = self.history(path)
             self.assertNotEqual(history, [token])  # tokenized as characters, not as the special token
             self.assertGreater(len(history), 1)
+
+    def test_a_message_may_be_as_long_as_the_model_reads(self):
+        for spec in self.each():
+            body = ("word " * (LONG[spec[0]] // 5)).encode()
+            for label, arguments, framed in (("raw", ["--raw"], message(RS + body + SUB)),
+                                             ("template", [], message(RS + body + SUB))):
+                identifier, path = self.session(spec[1], spec[3])
+                with self.subTest(case=label, bytes=len(body)):
+                    self.frontend(spec, identifier, arguments, framed, expect=ACK)
+                    self.assertGreater(len(self.history(path)), len(body) // 10)
+
+    def test_a_message_beyond_the_limit_is_refused(self):
+        for spec in self.each():
+            identifier, path = self.session(spec[1], spec[3])
+            self.frontend(spec, identifier, ["--raw"], message(RS + b"word " * 500_000 + SUB), expect=CAN)
+            self.assertEqual(self.history(path), [])
+            identifier, path = self.session(spec[1], spec[3])
+            self.frontend(spec, identifier, [], message(RS + b"word " * 500_000 + SUB), expect=CAN)
+            self.assertEqual(self.history(path), [])
 
     # ---- output frontend -------------------------------------------------------------------
 

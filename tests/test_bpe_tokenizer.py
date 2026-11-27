@@ -24,7 +24,7 @@ from tokenizers import Tokenizer, models, normalizers
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "build" / "bpe_tokenize_cli"
-MAX_BYTES = 12000
+MAX_BYTES = 300000
 
 EDGE_CASES = [
     "Hello", " Hello", "Hello ", "  leading and trailing  ", "a\n\nb", "a\r\nb\r\n", "\n", " \n \n",
@@ -99,6 +99,11 @@ def file_chunks(seed):
     return chunks
 
 
+LONG_SOURCE = "".join(
+    path.read_text(encoding="utf-8", errors="ignore")
+    for pattern in ("src/*.c", "moirai/*.py") for path in sorted(ROOT.parent.joinpath("moirai").glob(pattern)))
+
+
 def corpus():
     texts = EDGE_CASES + [nfd(t) for t in EDGE_CASES] + file_chunks(1) + random_strings(6000, 2)
     return [t for t in texts if t and "\0" not in t and len(t.encode("utf-8")) <= MAX_BYTES]
@@ -114,6 +119,11 @@ def check(tokenizer_path, texts, workdir):
     reference = Tokenizer.from_file(str(tokenizer_path))
     added = [item["content"] for item in json.loads(tokenizer_path.read_text())["added_tokens"]]
     texts = [t for t in texts if not any(token in t for token in added)]
+    # A large file, as a coding client sends: a whole SentencePiece text is one piece, so a tokenizer
+    # that is quadratic in the text takes minutes here.
+    source = "".join(line for line in LONG_SOURCE.splitlines(keepends=True)
+                      if not any(token in line for token in added))
+    texts += [source[:250000]]
     output = subprocess.run([CLI, vocab], input="\0".join(texts).encode("utf-8"),
                             check=True, capture_output=True).stdout.decode().split("\n")
     mismatches = []

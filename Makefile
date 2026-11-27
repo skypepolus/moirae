@@ -756,7 +756,7 @@ test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
 # ~/.moirae/models/*/tokenizer.json (pass others with --tokenizer).
 test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h | prep
 	mkdir -p build
-	$(CC) $(CFLAGS) tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c \
+	$(CC) $(CFLAGS) -DMOIRAE_CONTEXT_LIMIT=131072u tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c \
 		-o build/bpe_tokenize_cli
 	python3 tests/test_bpe_tokenizer.py
 
