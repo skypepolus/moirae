@@ -298,11 +298,17 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   always runs a synthetic SentencePiece tokenizer, so it fails without any model
   installed. Binaries and installed vocabularies from before the bug are
   unaffected; those built since need rebuilding.
-* [ ] **End-token leakage**: Granite 4.2 and Mamba-Codestral keep generating
-  past `<|im_end|>` / `</s>` into invented turns, including on single-turn
-  prompts. Decide whether the engine stops on the template's end token or the
-  output frontend must truncate, and add a fixture that fails when text follows
-  the end token.
+* [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2
+  and Mamba-Codestral ran on into invented turns only when driven through the
+  Moirai gateway. Their backends stop at the template's end token, and the
+  frontends' own templates stop cleanly (`What is the capital of France?` ends
+  with EOS in 7 tokens). The gateway, however, sent the special tokens of every
+  non-ChatML template (`<|im_start|>`, `<|im_end|>`, `<think>`, `<s>`, `[INST]`,
+  `</s>`, the Granite-H and DeepSeek markers) as ordinary text, so Granite saw
+  96 tokens of `<`, `|`, `im`, `_start` where the frontend makes 26, and
+  Codestral never saw `[INST]` as a token. A model that has never seen its end of
+  turn as one token does not reliably produce it. The gateways now send those
+  tokens as control tokens and keep message text as text; see `moirai/CHANGELOG.md`.
 * [ ] **Unterminated tool calls (watch)**: Granite ended a reply inside
   `<tool_call>` without `</tool_call>` (valid JSON followed by `[]}`), but only
   while the Moirai gateway was feeding a "new" session another conversation's
