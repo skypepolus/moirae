@@ -435,9 +435,10 @@ characters, so a program can drive a session through pipes;
 - **Replies.** The output frontend writes STX, the text, then ETX (the model
   ended the reply), ETB (it was cut off) or CAN (the backend failed). The
   end-of-sequence token is not printed. Other control tokens the model
-  generates, such as `<think>`, are written as GS name SUB, or as coloured
-  text when standard output is a terminal (`--color` and `--no-color`
-  override that).
+  generates, such as `<think>`, are written as GS name SUB. For a developer
+  reading a reply in a terminal they are coloured text instead (`--color`
+  forces it, `--no-color` prevents it); programs, the gateways included, always
+  use `--no-color` and the GS form.
 - **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
   `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
   the chat template and allows `GS name SUB` and `US digits SUB`. The output
