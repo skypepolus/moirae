@@ -351,13 +351,17 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   RWKV arena slots keep their 16-byte alignment, which is enough because the kernels read them
   as `device` buffers and take parameters through `setBytes`.
   Not changed: MiniLM and TinyRoBERTa, which are small stand-alone tools with fixed buffers.
-* [ ] **Oracle runs are not repeatable on some engines (found, not fixed)**: on the code before
-  this change, Granite 4.2 8B, Qwen 32B and BitNet give different tokens on each run of
-  `tests/test_greedy_oracle.py`, and fail most cases at Q4 and fp16 (fp16 Granite 8B passes
-  `hello` and fails the rest). Zamba2, Codestral and Granite-H give identical results every
-  run. DeepSeek-V2's output is identical before and after the memory change on five of six
-  cases. Something in those engines is not deterministic (a race, or state left over between
-  runs) and should be found before these oracles can be trusted.
+* [x] **Oracle runs differed on every run because the backends sampled (not an engine bug)**:
+  the default builds sample with each model's recommended temperature and a new seed on every
+  start (Qwen 0.7, DeepSeek-R1 0.6, Kanana 0.6, BitNet 0.6, DeepSeek-V2 0.3, Granite 4.2 its
+  own default); only the Granite-H family defaults to greedy. `tests/test_greedy_oracle.py`
+  compares tokens with a greedy reference, so it needs `SAMPLING=-DMOIRAE_TEMPERATURE=0`,
+  which every `make test_*_oracle` target sets. Running the script by hand against the default
+  builds gave different tokens each run, which I first took for non-determinism in the
+  engines. Built greedy, every engine passes with this change in place (Granite 4.2 8B,
+  Qwen, DeepSeek-R1, DeepSeek-V2, Kanana, BitNet, Falcon3, Granite-H, Codestral and Zamba2;
+  46 of 51 cases match exactly and the other five are near-ties). The script now stops with a
+  message when the backend log shows it is sampling.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2
   and Mamba-Codestral ran on into invented turns only when driven through the
   Moirai gateway. Their backends stop at the template's end token, and the

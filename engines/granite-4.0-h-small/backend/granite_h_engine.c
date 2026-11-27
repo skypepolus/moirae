@@ -701,8 +701,9 @@ int main(int argc, char **argv) {
         int found = mamba_checkpoint_read_header(id, &saved) == 0 &&
                     !memcmp(saved.fingerprint, fingerprint, sizeof(fingerprint));
         int usable = found && start == 0 && (saved.epoch + 1 == epoch || (saved.epoch == epoch && saved.covers_end <= end));
-        if (usable && checkpoint_load(id, &saved, gh_metal_contents(s.ssm_state), ssm_bytes,
-                                      gh_metal_contents(s.conv_state), conv_bytes) == 0) {
+        int loaded = usable && checkpoint_load(id, &saved, gh_metal_contents(s.ssm_state), ssm_bytes,
+                                               gh_metal_contents(s.conv_state), conv_bytes) == 0;
+        if (loaded) {
             processed = saved.epoch == epoch ? saved.covers_end : 0;
             sequence = (uint32_t)processed;
             printf(TAG " Resumed from a saved state covering %llu tokens (history epoch %u).\n",
@@ -710,8 +711,9 @@ int main(int argc, char **argv) {
         } else if (epoch > 0 || (found && saved.epoch == epoch && saved.covers_end > end)) {
             fprintf(stderr, TAG " The history was reset but its saved state is missing or does not match.\n");
             return 1;
-        } else {
-            /* Nothing usable: the whole history is still there, so replay it from zero. */
+        } else if (usable) {
+            /* A load that failed may have written part of the state; replaying the history needs it zero.
+             * Without a load attempt the buffers are untouched and still zero. */
             memset(gh_metal_contents(s.ssm_state), 0, ssm_bytes);
             memset(gh_metal_contents(s.conv_state), 0, conv_bytes);
         }

@@ -126,6 +126,10 @@ def run_case(oracle_path, timeout, engine, precision, weights):
              "--prompt", meta["user_prompt"]], check=True, capture_output=True, text=True)
         prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stderr).group(1))
         log, _ = backend.communicate(timeout=timeout)
+        if re.search(r"Sampling: temperature", log):
+            raise RuntimeError(
+                "this backend samples, so its tokens differ on every run; build it greedy "
+                "(make SAMPLING=-DMOIRAE_TEMPERATURE=0 ..., which the make test_*_oracle targets do)")
         done = re.search(r"Generation complete: (\d+) tokens( \(EOS\))? in ([\d.]+) s", log)
         if not done:
             raise RuntimeError("backend did not complete:\n" + log)
