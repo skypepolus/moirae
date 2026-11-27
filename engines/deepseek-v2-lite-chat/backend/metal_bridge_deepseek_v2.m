@@ -82,7 +82,13 @@ int deepseek_v2_metal_init(const char *path) {
     return 0;
 }
 void *deepseek_v2_metal_bind(void *p, size_t n) { return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n options:MTLResourceStorageModeShared deallocator:nil]; }
-void *deepseek_v2_metal_allocate(size_t n) { return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared]; }
+static uint64_t reserved_total;
+uint64_t deepseek_v2_metal_reserved_bytes(void) { return reserved_total; }
+void *deepseek_v2_metal_allocate(size_t n) {
+    id<MTLBuffer> buffer = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
+    return (__bridge_retained void *)buffer;
+}
 void *deepseek_v2_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
 void deepseek_v2_metal_release(void *p) { if (p) CFRelease(p); }
 int deepseek_v2_batched_available(void) { return batched_available; }

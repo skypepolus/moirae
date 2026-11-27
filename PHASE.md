@@ -319,22 +319,45 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   message and 19 MB for a 300 KB one.
   Not done: when a message is over the limit the gateways still answer 502, not the
   `context_length_exceeded` error clients know.
-* [x] **Fixed memory, RWKV-7 backend first (trial)**: a backend works out its worst case from the
+* [x] **Fixed memory in every engine (done)**: a backend works out its worst case from the
   model and reserves it once, so nothing allocates while it runs. `include/moirae_memory.h`
   has `moirae_reserve()` (anonymous, zeroed, page-aligned `mmap`) and `moirae_budget_check()`.
   A reservation succeeds even beyond physical memory (measured: 4× RAM of `mmap`, 1.3 TB of
-  Metal buffers on a 128 GB machine), so the check compares the budget with `hw.memsize` and the
-  backend logs `Memory budget: … mapped weights + … reserved = … of … physical`. The RWKV-7
-  backend no longer calls `malloc`, `calloc`, `realloc` or `free`: the model, tensor table,
-  metadata copy and residual are one reservation with fixed limits (`RWKV7_MAX_*` in
-  `rwkv7_metal.h`; a model beyond them is refused when opened), the state and its arrays are
-  one reservation, the Metal context carries its own workspaces, the fingerprint hash uses a
-  16 KB stack buffer, the logits are a static array, and the session state is read straight
-  into the arrays (after the file size is checked, so a short or long file still leaves the
-  state untouched). `rwkv7_metal_reserve()` creates every Metal scratch buffer when the model
-  opens; `test_rwkv7_decode` asserts that the first token allocates none. Measured on RWKV-7
-  1.5B: the same tokens per second, peak footprint 144 MB to 146 MB, 13 MB resident while idle.
-  Not done: the other engines, whose `gqa_scores` buffer is still created on first use.
+  Metal buffers on a 128 GB machine), so the check compares the budget with `hw.memsize` and
+  each backend logs `Memory budget: … mapped weights + … reserved = … of … physical` and
+  refuses to start when it does not fit. Untouched reservations cost nothing: every engine
+  sits at 14–18 MB resident right after reserving up to 41 GB. The budget adds the mapped
+  weights, the key/value cache and every Metal buffer the bridge created (`allocatedSize`).
+  * **RWKV-7** no longer calls `malloc`, `calloc`, `realloc` or `free`: the model, tensor table,
+    metadata copy and residual are one reservation with fixed limits (`RWKV7_MAX_*` in
+    `rwkv7_metal.h`; a model beyond them is refused when opened), the state and its arrays are
+    one reservation, the Metal context carries its own workspaces, the fingerprint hash uses a
+    16 KB stack buffer, the logits are a static array, and the session state is read straight
+    into the arrays (after the file size is checked, so a short or long file still leaves the
+    state untouched). `rwkv7_metal_reserve()` creates every Metal scratch buffer when the model
+    opens; `test_rwkv7_decode` asserts that the first token allocates none. Same tokens per
+    second as before (34.5 against 34.7, within the run-to-run spread).
+  * **Qwen, DeepSeek-R1 and Granite 4.2** (one bridge, three copies): `metal_reserve()` creates
+    the decode attention scores for `MOIRAE_CONTEXT_LIMIT` and the two Q4 predecode buffers
+    when the CPU-predecode build is used, instead of on first use; a call that exceeds the
+    reservation stops the backend.
+  * **Kanana and DeepSeek-V2** create their prefill score, probability and latent buffers with
+    the other batch buffers, sized from `BATCH_SCORE_BUDGET` and the context (about 1.5 GiB of
+    scores each), and no longer free and recreate them while prefilling.
+  * **Granite-H family, BitNet family**: they already created everything at start-up, so they
+    only gained the budget.
+  Alignment: the reservations are only wrapped in Metal buffers where they already were (the
+  mapped weights and key/value cache); the scratch buffers come from `newBufferWithLength`. The
+  RWKV arena slots keep their 16-byte alignment, which is enough because the kernels read them
+  as `device` buffers and take parameters through `setBytes`.
+  Not changed: MiniLM and TinyRoBERTa, which are small stand-alone tools with fixed buffers.
+* [ ] **Oracle runs are not repeatable on some engines (found, not fixed)**: on the code before
+  this change, Granite 4.2 8B, Qwen 32B and BitNet give different tokens on each run of
+  `tests/test_greedy_oracle.py`, and fail most cases at Q4 and fp16 (fp16 Granite 8B passes
+  `hello` and fails the rest). Zamba2, Codestral and Granite-H give identical results every
+  run. DeepSeek-V2's output is identical before and after the memory change on five of six
+  cases. Something in those engines is not deterministic (a race, or state left over between
+  runs) and should be found before these oracles can be trusted.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2
   and Mamba-Codestral ran on into invented turns only when driven through the
   Moirai gateway. Their backends stop at the template's end token, and the

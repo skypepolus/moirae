@@ -7,6 +7,8 @@
 int deepseek_v2_metal_init(const char *metallib_path);
 void *deepseek_v2_metal_bind(void *pointer, size_t length);
 void *deepseek_v2_metal_allocate(size_t length);
+/* Bytes of Metal buffers created so far; the engine reports it in its budget. */
+uint64_t deepseek_v2_metal_reserved_bytes(void);
 void *deepseek_v2_metal_contents(void *buffer);
 void deepseek_v2_metal_wait(void);
 void deepseek_v2_embed(void *, void *, uint64_t, uint32_t);

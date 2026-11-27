@@ -905,9 +905,9 @@ uint64_t rwkv7_metal_reserved_bytes(const Rwkv7Metal *context) {
     if (!context) return 0;
     uint64_t total = moirae_page_round(sizeof(*context));
     for (size_t index = 0; index < 7; ++index)
-        total += context->state_buffer_lengths[index];
-    return total + context->projection_input_length +
-           context->projection_output_length;
+        total += context->state_buffers[index].allocatedSize;
+    return total + context->projection_input.allocatedSize +
+           context->projection_output.allocatedSize;
 }
 
 int rwkv7_metal_reserve(

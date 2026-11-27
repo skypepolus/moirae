@@ -45,8 +45,12 @@ void *bn_metal_bind(void *p, size_t n) {
     return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n
                                                               options:MTLResourceStorageModeShared deallocator:nil];
 }
+static uint64_t reserved_total;
+uint64_t bn_metal_reserved_bytes(void) { return reserved_total; }
 void *bn_metal_allocate(size_t n) {
-    return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
+    return (__bridge_retained void *)buffer;
 }
 void *bn_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
 

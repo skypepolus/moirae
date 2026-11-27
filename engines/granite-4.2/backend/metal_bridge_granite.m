@@ -28,6 +28,8 @@ static id<MTLComputePipelineState> pso_gqa_scores = nil;
 static id<MTLComputePipelineState> pso_gqa_softmax = nil;
 static id<MTLComputePipelineState> pso_gqa_values = nil;
 static id<MTLBuffer> gqa_scores = nil;
+/* Bytes of Metal buffers this bridge created; the engine reports it in its budget. */
+static uint64_t reserved_total = 0;
 static id<MTLComputePipelineState> pso_gemv = nil;
 static id<MTLComputePipelineState> pso_swiglu = nil;
 static id<MTLComputePipelineState> pso_residual_add = nil;
@@ -446,12 +448,6 @@ void metal_dispatch_gemm_batched(
 
         uint32_t slot = q4_predecoded_next_slot++ & 1;
         dispatch_semaphore_wait(q4_predecoded_available[slot], DISPATCH_TIME_FOREVER);
-        if (!q4_predecoded_buffers[slot]) {
-            q4_predecoded_buffers[slot] =
-                [device newBufferWithLength:q4_predecoded_buffer_size
-                                    options:MTLResourceStorageModeShared];
-        }
-
         uint64_t output_bytes = (uint64_t)N * K * sizeof(uint16_t);
         uint64_t blocks_per_row = K / 256;
         uint64_t block_bytes = weight_type == 12 ? 144 : 210;
@@ -574,7 +570,39 @@ void* metal_bind_buffer_no_copy(void* host_ptr, size_t length) {
 void* metal_allocate_buffer(size_t length) {
     if (!device) return NULL;
     id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
     return (__bridge_retained void*)buffer;
+}
+
+uint64_t metal_reserved_bytes(void) {
+    return reserved_total;
+}
+
+int metal_reserve(uint32_t max_seq_len) {
+    if (!device) return -1;
+    NSUInteger score_bytes = (NSUInteger)GRANITE_HEADS * max_seq_len * sizeof(float);
+    gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
+    if (!gqa_scores) {
+        NSLog(@"[Metal Bridge] Failed to reserve decode attention scores.");
+        return -1;
+    }
+    reserved_total += gqa_scores.allocatedSize;
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    if (pso_gemm_q4_predecoded_metal4 != nil &&
+        strcmp(qwen_weight_format, "q4_k_m") == 0) {
+        for (int slot = 0; slot < 2; ++slot) {
+            q4_predecoded_buffers[slot] =
+                [device newBufferWithLength:q4_predecoded_buffer_size
+                                    options:MTLResourceStorageModeShared];
+            if (!q4_predecoded_buffers[slot]) {
+                NSLog(@"[Metal Bridge] Failed to reserve Q4 predecode buffers.");
+                return -1;
+            }
+            reserved_total += q4_predecoded_buffers[slot].allocatedSize;
+        }
+    }
+#endif
+    return 0;
 }
 
 void* metal_buffer_contents(void* buffer) {
@@ -657,11 +685,8 @@ void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t 
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
     NSUInteger score_bytes = (NSUInteger)GRANITE_HEADS * max_seq_len * sizeof(float);
     if (!gqa_scores || gqa_scores.length < score_bytes) {
-        gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
-        if (!gqa_scores) {
-            NSLog(@"[Metal Bridge] Failed to allocate decode attention scores.");
-            exit(1);
-        }
+        NSLog(@"[Metal Bridge] Decode attention scores exceed the reservation.");
+        exit(1);
     }
     ensure_encoder();
 

@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
+#include "moirae_memory.h"
 #include "qwen_weights.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
@@ -477,6 +478,11 @@ int main(int argc, char** argv) {
         !fstate.batched_gate || !fstate.batched_up || !fstate.batched_mlp_inter ||
         !fstate.batched_down) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
+        return 1;
+    }
+    if (metal_reserve(MOIRAE_CONTEXT_LIMIT) != 0 ||
+        moirae_budget_check("Backend", weights_size,
+                            kv_pool_size + metal_reserved_bytes()) != 0) {
         return 1;
     }
 

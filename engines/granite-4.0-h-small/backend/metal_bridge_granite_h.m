@@ -81,8 +81,12 @@ void *gh_metal_bind(void *p, size_t n) {
     return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n
                                                               options:MTLResourceStorageModeShared deallocator:nil];
 }
+static uint64_t reserved_total;
+uint64_t gh_metal_reserved_bytes(void) { return reserved_total; }
 void *gh_metal_allocate(size_t n) {
-    return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
+    return (__bridge_retained void *)buffer;
 }
 void *gh_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
 

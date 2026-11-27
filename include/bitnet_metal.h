@@ -31,6 +31,8 @@ typedef struct {
 int bn_metal_init(const char *metallib_path);
 void *bn_metal_bind(void *pointer, size_t length);
 void *bn_metal_allocate(size_t length);
+/* Bytes of Metal buffers created so far; the engine reports it in its budget. */
+uint64_t bn_metal_reserved_bytes(void);
 void *bn_metal_contents(void *buffer);
 void bn_metal_wait(void);
 /* `x` by `y` is the grid of threads, or of threadgroups for the kernels that

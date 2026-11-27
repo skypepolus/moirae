@@ -1,4 +1,5 @@
 #include <stdatomic.h>
+#include "moirae_memory.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -220,6 +221,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
         if (!(*buffers[i].buffer = bn_metal_allocate(buffers[i].bytes))) return 1;
     if (!s.weights || !s.cache) return 1;
+    if (moirae_budget_check(MOIRAE_MODEL_ID, weight_size, cache_bytes + bn_metal_reserved_bytes()) != 0) return 1;
     int server = setup_uds_server(backend_path);
     if (server < 0) return 1;
     qwen_session_record_precision(&session, MOIRAE_MODEL_ID, "ternary");

@@ -1,4 +1,5 @@
 #include <stdatomic.h>
+#include "moirae_memory.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -657,6 +658,7 @@ int main(int argc, char **argv) {
                 weight_size / 1e9, cache_bytes / 1e9);
         return 1;
     }
+    if (moirae_budget_check(MOIRAE_MODEL_ID, weight_size, cache_bytes + gh_metal_reserved_bytes()) != 0) return 1;
     const char *dump_path = getenv("MOIRAE_GRANITE_H_DUMP");
     if (dump_path && *dump_path && !(s.dump = fopen(dump_path, "wb"))) {
         fprintf(stderr, TAG " Cannot open hidden-state dump: %s\n", dump_path);
