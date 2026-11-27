@@ -47,6 +47,7 @@ typedef struct Rwkv7Metal {
     id<MTLComputePipelineState> gate_output;
     id<MTLComputePipelineState> forward_f16[2];
     id<MTLComputePipelineState> forward_f16_blocked;
+    id<MTLComputePipelineState> forward_f16_matrix;
     id<MTLComputePipelineState> forward_q8[2];
     id<MTLComputePipelineState> forward_transposed[2];
     id<MTLBuffer> arena;

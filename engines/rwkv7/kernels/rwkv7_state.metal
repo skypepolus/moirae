@@ -464,6 +464,71 @@ kernel void gemv_f16_blocked(
 
 template [[host_name("rwkv7_gemv_f16_b16")]] kernel decltype(gemv_f16_blocked<16, 4>) gemv_f16_blocked<16, 4>;
 
+/*
+ * The same batch product on the matrix units. A threadgroup of two simdgroups owns 16 rows. It stages
+ * 64 columns of those weights and of the 16 tokens' inputs in threadgroup memory with contiguous
+ * reads, and each simdgroup multiplies its 8 rows by them in 8x8 tiles, so every weight is read once
+ * for the batch. Rows must be a multiple of 8 and columns of 64.
+ */
+kernel void rwkv7_gemm_f16(
+    device const half *weights [[buffer(0)]],
+    device const float *input [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    device const float *added [[buffer(3)]],
+    constant GemvParams &params [[buffer(7)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup half weight_tile[16][64];
+    threadgroup float input_tile[16][64];
+    threadgroup float result_tile[2][2][64];
+    const uint linear = simdgroup * 32 + lane;
+    const uint row_base = group * 16;
+    const uint load_line = linear / 4, load_part = (linear % 4) * 16;
+    device const half4 *weight_source = (device const half4 *)(
+        weights + (ulong)min(row_base + load_line, params.rows - 1) * params.columns + load_part);
+    device const float4 *input_source = (device const float4 *)(
+        input + (ulong)load_line * params.input_stride + load_part);
+    simdgroup_float8x8 first = simdgroup_float8x8(0.0f);
+    simdgroup_float8x8 second = simdgroup_float8x8(0.0f);
+    for (uint column = 0; column < params.columns; column += 64) {
+        threadgroup half4 *weight_target = (threadgroup half4 *)&weight_tile[load_line][load_part];
+        threadgroup float4 *input_target = (threadgroup float4 *)&input_tile[load_line][load_part];
+        for (uint part = 0; part < 4; ++part) {
+            weight_target[part] = weight_source[column / 4 + part];
+            input_target[part] = input_source[column / 4 + part];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0; step < 64; step += 8) {
+            simdgroup_half8x8 tile;
+            simdgroup_float8x8 first_inputs, second_inputs;
+            simdgroup_load(tile, &weight_tile[simdgroup * 8][step], 64);
+            simdgroup_load(first_inputs, &input_tile[0][step], 64, ulong2(0, 0), true);
+            simdgroup_load(second_inputs, &input_tile[8][step], 64, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(first, tile, first_inputs, first);
+            simdgroup_multiply_accumulate(second, tile, second_inputs, second);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint row0 = row_base + simdgroup * 8;
+    if (row0 >= params.rows) return;
+    simdgroup_store(first, &result_tile[simdgroup][0][0], 8);
+    simdgroup_store(second, &result_tile[simdgroup][1][0], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    /* result_tile[half][row][token]; a lane takes consecutive rows of one token. */
+    for (uint half_index = 0; half_index < 2; ++half_index) {
+        for (uint item = lane; item < 64; item += 32) {
+            const uint token = half_index * 8 + item / 8;
+            if (token >= params.tokens) continue;
+            const ulong at = (ulong)token * params.output_stride + row0 + item % 8;
+            float value = epilogue_of(result_tile[simdgroup][half_index][(item % 8) * 8 + item / 8], params.epilogue);
+            if (params.add) value += added[at];
+            output[at] = value;
+        }
+    }
+}
+
 /* Q8_0 weights: 32 int8 values behind a half scale, 34 bytes per block. */
 template <uint TOKENS>
 kernel void gemv_q8(

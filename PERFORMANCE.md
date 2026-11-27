@@ -67,14 +67,18 @@ place, and a prompt is run up to 16 tokens at a time so that each weight is read
 
 | Precision | Prefill (tok/s) | Decode (tok/s) | Before (prefill / decode) |
 | --- | ---: | ---: | ---: |
-| FP16 | about 740 | about 142 | about 35 / 36 |
+| FP16 | about 1,490 | about 142 | about 35 / 36 |
 | Q8_0 | about 660 | about 200 | about 35 / 40 |
 
 Decode is close to the memory limit: the large projections move the 2.9 GB of weights in about
 4.8 ms of each 7 ms token (about 600 GB/s), and removing them leaves 1.4 ms of small kernels.
-Prefill is limited by reading the activations of 16 tokens for every row of weights, not by the
-weights; the first-stage low-rank matrices are kept transposed (50 MB) because reading them as
-stored took 1.5 ms of each decode token. Logits match the earlier implementation to 1e-4 over 300
+Prefill multiplies the weights of FP16 projections by the 16 tokens of a batch on the matrix units
+(`simdgroup_matrix`, half weights times float activations, staged in threadgroup memory with
+contiguous reads); that took prefill from 740 to 1,490 tokens/s once a first version that loaded
+tiles straight from memory (985) showed the strided reads were the limit. The projections now take
+about 7 ms of each 16-token batch against about 5 ms to read the weights. Q8_0 prefill still uses
+the plain batched kernel. The first-stage low-rank matrices are kept transposed (50 MB) because
+reading them as stored took 1.5 ms of each decode token. Logits match the earlier implementation to 1e-4 over 300
 tokens, the eight greedy IDs are unchanged, and `test_rwkv7_decode` also checks that batched
 prefill equals one token at a time and that a real 1,280-token tool prompt gives finite logits.
 Metal's fast-math `tanh` returns NaN for large inputs, so the kernel clamps its input.

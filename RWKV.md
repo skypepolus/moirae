@@ -163,8 +163,9 @@ command buffer per token (`rwkv7_forward.m`; the kernels are in `rwkv7_state.met
 recurrent state is shared with the GPU and updated in place, and `rwkv7_model_prefill` runs a
 prompt up to `RWKV7_FORWARD_BATCH` (16) tokens at a time, so the recurrent update and each weight
 read are shared by the batch. The WKV update walks the batch's tokens in order, as the recurrence
-requires; everything else is parallel over tokens. FP16 decode went from 35 to about 142
-tokens/second and prefill from 35 to about 740; see `PERFORMANCE.md`. Exact greedy IDs, the Phase 2
+requires; everything else is parallel over tokens, and the FP16 projections of a batch run on the
+matrix units. FP16 decode went from 35 to about 142 tokens/second and prefill from 35 to about
+1,490; see `PERFORMANCE.md`. Exact greedy IDs, the Phase 2
 logit tolerances, and agreement between batched and one-token-at-a-time runs are asserted by
 `test_rwkv7_decode`. The CPU-orchestrated path remains in the bridge for `test_rwkv7_state`.
 
