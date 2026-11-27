@@ -40,6 +40,19 @@ uint32_t decimal_tokenize(const char* text, int text_len) {
 	return token_id;
 }
 
+/* Appends the token of a template segment; an unknown name (0) adds nothing. False when the array is full. */
+static int add_template_token(uint32_t* ids, int* count, uint32_t id) {
+    if (id == 0) return 1;
+    if (*count >= QWEN_SESSION_CONTEXT_LIMIT) return 0;
+    ids[(*count)++] = id;
+    return 1;
+}
+
+static SubmitResult too_long(void) {
+    fprintf(stderr, "[Input Frontend] Prompt exceeds the context window.\n");
+    return SUBMIT_REJECTED;
+}
+
 /* Applies the chat template to the user's text, tokenizes it, appends it to
  * the session history and notifies the backend. */
 static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
@@ -149,14 +162,10 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 					}
 					break;
 				case GS:
-					if (0 < (token_ids[token_count] = control_tokenize(text, text_len))) {
-						token_count++;
-					}
+					if (!add_template_token(token_ids, &token_count, control_tokenize(text, text_len))) return too_long();
 					break;
 				case US:
-					if (0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {
-						token_count++;
-					}
+					if (!add_template_token(token_ids, &token_count, decimal_tokenize(text, text_len))) return too_long();
 					break;
 				default:
 					break;
@@ -168,9 +177,7 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 			text = formatted_prompt + i - text_len;
 			switch(state) {
 			case GS:
-				if(0 < (token_ids[token_count] = control_tokenize(text, text_len))) {
-					token_count++;
-				}
+				if (!add_template_token(token_ids, &token_count, control_tokenize(text, text_len))) return too_long();
 				break;
 			case RS:
 				{
@@ -183,9 +190,7 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 					}
 				break;
 			case US:
-				if(0 < (token_ids[token_count] = decimal_tokenize(text, text_len))) {
-					token_count++;
-				}
+				if (!add_template_token(token_ids, &token_count, decimal_tokenize(text, text_len))) return too_long();
 				break;
 			}
 			state = STX;

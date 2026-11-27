@@ -39,6 +39,27 @@ FRONTENDS = [
      [], "[INST]", 3),
     ("rwkv7", BUILD / "rwkv7", "rwkv7_input", "rwkv7_session_create",
      ["--tokenizer", str(RWKV_TOKENIZER)], "<|endoftext|>", 0),
+    ("qwen2.5-32b", BUILD / "qwen2.5", "qwen_input_frontend", "qwen_session_create", [], "<tool_call>", 151657),
+    ("qwen2.5-72b", BUILD / "qwen2.5/72b", "qwen72_input_frontend", "qwen72_session_create", [],
+     "<tool_call>", 151657),
+    ("deepseek-r1-qwen", BUILD / "deepseek-r1-distill-qwen-32b", "deepseek_input_frontend",
+     "deepseek_session_create", [], "<think>", 151648),
+    ("deepseek-r1-llama", BUILD / "deepseek-r1-distill-llama-70b", "r1_llama_input_frontend",
+     "r1_llama_session_create", [], "<think>", 128013),
+    ("deepseek-v2", BUILD / "deepseek-v2-lite-chat", "deepseek_v2_input_frontend", "deepseek_v2_session_create",
+     [], "<\uff5cbegin\u2581of\u2581sentence\uff5c>", 100000),
+    ("kanana", BUILD / "kanana-2-30b-a3b", "kanana_input_frontend", "kanana_session_create", [],
+     "<|im_end|>", 128010),
+    ("bitnet", BUILD / "bitnet-b1.58-2b-4t", "bitnet_input_frontend", "bitnet_session_create", [],
+     "<|eot_id|>", 128009),
+    ("falcon3", BUILD / "falcon3-10b-instruct-1.58bit", "falcon3_input_frontend", "falcon3_session_create", [],
+     ">>SUMMARY<<", 3),
+    ("granite-h", BUILD / "granite-4.0-h-small", "granite_h_input_frontend", "granite_h_session_create", [],
+     "<think>", 100274),
+    ("zamba2", BUILD / "zamba2-7b-instruct", "zamba2_input_frontend", "zamba2_session_create", [],
+     "<|im_start|>", 1),
+    ("jamba", BUILD / "jamba-v0.1", "jamba_input_frontend", "jamba_session_create", [],
+     "<|startoftext|>", 1),
 ]
 
 
@@ -52,10 +73,32 @@ OUTPUTS = {
     "rwkv7": ("rwkv7_output", ["--tokenizer", str(RWKV_TOKENIZER)], 0, (RS + b"Hello" + SUB, RS + b"<tool_call>" + SUB),
               RS + b"Hello" + SUB + GS + b"<tool_call>" + SUB),
 }
+def _reply(output, eos, control, shown=b"Hello"):
+    """An output frontend's entry: the raw prompt that makes the reply tokens, and what it must print."""
+    name = control.encode()
+    return (output, [], eos, (RS + b"Hello" + SUB, GS + name + SUB), RS + shown + SUB + GS + name + SUB)
+
+
+OUTPUTS.update({
+    "qwen2.5-32b": _reply("qwen_output_frontend", 151643, "<tool_call>"),
+    "qwen2.5-72b": _reply("qwen72_output_frontend", 151643, "<tool_call>"),
+    "deepseek-r1-qwen": _reply("deepseek_output_frontend", 151643, "<think>"),
+    "deepseek-r1-llama": _reply("r1_llama_output_frontend", 128001, "<think>"),
+    "deepseek-v2": _reply("deepseek_v2_output_frontend", 100001, "<\uff5cbegin\u2581of\u2581sentence\uff5c>"),
+    "kanana": _reply("kanana_output_frontend", 128010, "<|im_end|>"),
+    "bitnet": _reply("bitnet_output_frontend", 128009, "<|eot_id|>"),
+    "falcon3": _reply("falcon3_output_frontend", 11, ">>SUMMARY<<"),
+    "granite-h": _reply("granite_h_output_frontend", 100257, "<think>"),
+    "zamba2": _reply("zamba2_output_frontend", 2, "<|im_start|>", b" Hello"),  # SentencePiece puts a space first
+    "jamba": _reply("jamba_output_frontend", 2, "<|startoftext|>"),
+})
 ECHO_TOKEN, SHUTDOWN, ECHO_EOS, ECHO_BEGIN, ECHO_TRUNCATED, ECHO_ERROR = 0x02, 0x08, 0x10, 0x20, 0x40, 0x80
 
 
+# The other families take at least 16 KB (a 4,096-token context), so 12 KB of text fits all of them.
 LONG = {"granite-4.2": 300_000, "mamba-codestral": 300_000, "rwkv7": 60_000}
+LONG.update({name: 12_000 for name in ("qwen2.5-32b", "qwen2.5-72b", "deepseek-r1-qwen", "deepseek-r1-llama",
+                                      "deepseek-v2", "kanana", "bitnet", "falcon3", "granite-h", "zamba2", "jamba")})
 
 
 def message(*segments):
@@ -170,6 +213,14 @@ class ProtocolTests(unittest.TestCase):
             self.frontend(spec, identifier, [], STX + text("no end"), expect=CAN)
             self.assertEqual(self.history(path), [])
 
+    def test_an_empty_raw_prompt_is_refused_and_the_exit_status_says_so(self):
+        for spec in self.each():
+            for arguments, stdin in ((["--raw", "--prompt", ""], b""), (["--raw"], message())):
+                identifier, path = self.session(spec[1], spec[3])
+                result = self.frontend(spec, identifier, arguments, stdin, expect=CAN)
+                self.assertNotEqual(result.returncode, 0, (spec[0], arguments))  # 0 only after ACK
+                self.assertEqual(self.history(path), [])
+
     def test_empty_input_is_rejected(self):
         for spec in self.each():
             identifier, _ = self.session(spec[1], spec[3])
@@ -229,20 +280,51 @@ class ProtocolTests(unittest.TestCase):
                     self.frontend(spec, identifier, arguments, framed, expect=ACK)
                     self.assertGreater(len(self.history(path)), len(body) // 10)
 
+    # What a refusal for size says on standard error. Moirai's gateways read these phrases to answer
+    # context_length_exceeded instead of a server error, so they are part of the protocol (PROTOCOL.md).
+    SIZE_PHRASES = (b"Prompt exceeds", b"Prompt is too long", b"it is too long")
+
     def test_a_message_beyond_the_limit_is_refused(self):
         for spec in self.each():
-            identifier, path = self.session(spec[1], spec[3])
-            self.frontend(spec, identifier, ["--raw"], message(RS + b"word " * 500_000 + SUB), expect=CAN)
-            self.assertEqual(self.history(path), [])
-            identifier, path = self.session(spec[1], spec[3])
-            self.frontend(spec, identifier, [], message(RS + b"word " * 500_000 + SUB), expect=CAN)
-            self.assertEqual(self.history(path), [])
+            for arguments in (["--raw"], []):
+                identifier, path = self.session(spec[1], spec[3])
+                result = self.frontend(spec, identifier, arguments, message(RS + b"word " * 500_000 + SUB),
+                                       expect=CAN)
+                self.assertEqual(self.history(path), [])
+                self.assertTrue(any(phrase in result.stderr for phrase in self.SIZE_PHRASES),
+                                (spec[0], arguments, result.stderr))
+
+    def test_a_message_that_fills_the_context_exactly_never_overruns_the_token_array(self):
+        """The template's own tokens follow the user's text; they were written without a bounds check, so a
+        message that filled the array to the last token made the frontend write one token past it."""
+        for spec in self.each():
+            def attempt(count):
+                identifier, _ = self.session(spec[1], spec[3])
+                run = self.frontend(spec, identifier, [], message(RS + b"x " * count + SUB))
+                tokens = [int(part.split()[0]) for part in run.stderr.decode().split("Tokenized ")[1:]]
+                self.assertIn(run.stdout, (ACK, CAN), (spec[0], count, run.returncode))
+                self.assertGreaterEqual(run.returncode, 0, "killed by a signal: %s %d" % (spec[0], count))
+                return run.stdout == ACK, tokens[0] if tokens else 0
+
+            low, high = 1, 2
+            while attempt(high)[0] and high < 400_000:
+                low, high = high, high * 2
+            while high - low > 1:
+                middle = (low + high) // 2
+                low, high = (middle, high) if attempt(middle)[0] else (low, middle)
+            accepted = attempt(low)[1]
+            with self.subTest(frontend=spec[0], limit=accepted):
+                for count in range(low - 2, low + 12):
+                    ok, tokens = attempt(count)
+                    self.assertLessEqual(tokens, accepted, "%s reported %d tokens, more than the %d it accepts"
+                                         % (spec[0], tokens, accepted))
 
     # ---- output frontend -------------------------------------------------------------------
 
-    def start_output(self, spec, arguments):
+    def start_output(self, spec, arguments, raw=None):
         name, directory, input_binary, create, _, _, _ = spec
-        binary, extra, eos, raw, shown = OUTPUTS[name]
+        binary, extra, eos, default_raw, shown = OUTPUTS[name]
+        raw = default_raw if raw is None else raw
         identifier, path = self.session(directory, create, listening=False)
         backend = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         backend.bind(str(path / "backend.sock"))
@@ -304,6 +386,31 @@ class ProtocolTests(unittest.TestCase):
                 self.reply(spec, sock, path, identifier, command)
                 output, _ = process.communicate(timeout=30)
                 self.assertEqual(output, STX + OUTPUTS[spec[0]][4] + byte)
+
+    def test_output_writes_bytes_that_are_not_text_escaped_and_ends_a_split_character_at_a_control_token(self):
+        # Granite 4.2's vocabulary: tokens 16275 = E2 82 (the start of a euro sign), 105 = AC (its end),
+        # 189 = 0x01, 188 = NUL, 221 = DEL, 9906 = "Hello".
+        spec = next(spec for spec in FRONTENDS if spec[0] == "granite-4.2")
+        if not (spec[1] / spec[2]).exists() or not (spec[1] / spec[3]).exists():
+            self.skipTest("the Granite 4.2 frontends are not built")
+        ids = lambda *numbers: tuple(US + str(number).encode() + SUB for number in numbers)
+        think = GS + b"<think>" + SUB
+        for label, raw, expected in (
+                ("a character split across two tokens is one piece of text", ids(16275, 105),
+                 RS + "\u20ac".encode() + SUB),
+                ("a character that never completes is written as its bytes", ids(16275),
+                 US + b"\\xE2" + SUB + US + b"\\x82" + SUB),
+                ("a held tail ends where a control token starts", ids(16275) + (think,) + ids(105),
+                 US + b"\\xE2" + SUB + US + b"\\x82" + SUB + think + US + b"\\xAC" + SUB),
+                ("0x01, NUL and DEL are escaped", ids(189, 188, 221),
+                 US + b"\\x01" + SUB + US + b"\\x00" + SUB + US + b"\\x7F" + SUB),
+                ("escapes end the text around them", ids(9906, 189, 9906),
+                 RS + b"Hello" + SUB + US + b"\\x01" + SUB + RS + b"Hello" + SUB)):
+            with self.subTest(case=label):
+                identifier, path, process, sock = self.start_output(spec, ["--no-color", "--once"], raw=raw)
+                self.reply(spec, sock, path, identifier, ECHO_EOS)
+                output, _ = process.communicate(timeout=30)
+                self.assertEqual(output, STX + expected + ETX)
 
     def test_output_colour_mode_writes_controls_as_coloured_text(self):
         for spec in self.each():

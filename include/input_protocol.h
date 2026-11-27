@@ -559,7 +559,7 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
     if (m.problem) fprintf(stderr, "[Input Frontend] Prompt rejected: it %s.\n", m.problem);
     else result = submit_message(session_id, &m);
     reply(result);
-    return result == SUBMIT_ACCEPTED || result == SUBMIT_EMPTY ? 0 : 1;
+    return result == SUBMIT_ACCEPTED ? 0 : 1;
 }
 
 #endif

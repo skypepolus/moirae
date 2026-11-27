@@ -333,13 +333,30 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
 * [x] **Frontends follow PROTOCOL.md (done)**: the input side is one implementation
   (`include/input_protocol.h`: parsing, ACK/NAK/CAN, appending to the history, starting
   it over) that each frontend completes with its tokenizer, control tokens, template and history
-  policy, and `tests/test_input_protocol.py` runs the same 17 cases against Granite 4.2,
+  policy, and `tests/test_input_protocol.py` runs the same cases against Granite 4.2,
   Mamba-Codestral and RWKV-7 (input and output). That brought RWKV-7 in line: `--prompt`, SOH
   streams, `GS`/`US` in `--raw` (which now adds nothing), CAN with nothing appended when no
   backend runs, a history-full reply ending ETB, valid UTF-8 and escaped bytes, `--once`,
   `--color`, and EOT only with `--stream`. RWKV's tokenizer no longer turns the text
   `<|endoftext|>` into token 0. A prompt sent with `--raw` for a new RWKV session now begins with
   `GS <|endoftext|>`.
+  **Review of all 14 built frontends** (the suite covered 3 of them): it now runs 22 cases against
+  every family: Qwen 32B and 72B, DeepSeek-R1 (Qwen and Llama), DeepSeek-V2, Kanana, BitNet,
+  Falcon3, Granite-H, Zamba2 and Jamba as well. All passed, and the output frontend's escaping
+  matches the protocol (a held incomplete character is written as `US \xXX` before a control
+  token or the end, bytes that are not text are escaped). It found two defects, both fixed:
+  * **Out-of-bounds write.** In the template path of `input_qwen.c` the template's own control
+    tokens after the user's text were written without a bounds check, so a message that filled the
+    token array exactly wrote one `uint32_t` past it (confirmed with AddressSanitizer:
+    `global-buffer-overflow`, WRITE of size 4, at `submit_prompt.token_ids`), and the room left
+    for the following text then went negative. It affected ten of the families, and a gateway
+    client could trigger it just by choosing a message length. The frontend now refuses such a
+    prompt with CAN ("Prompt exceeds the context window"). **Installed copies of the frontends
+    under `~/.moirae/bin` need rebuilding and reinstalling.**
+  * **Exit status.** `--raw --prompt ""` wrote CAN but exited 0; the protocol says 0 only after
+    ACK.
+  The phrases a CAN uses for a prompt that is too large are now part of the protocol, because the
+  gateways map them to HTTP 400 `context_length_exceeded`; every frontend's tests check them.
 * [x] **Message length limit per model (done)**: the frontends refused any message or segment
   over 16 KB, so a file a coding client reads failed with HTTP 502. The limit is now four bytes of
   text per token of the model's context window, 16 KB to 1 MB, and is a build setting of the
