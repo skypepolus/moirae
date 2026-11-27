@@ -186,6 +186,8 @@ A recurrent engine does not need old tokens to continue: RWKV-7 saves its whole
 state after every reply, so when the history reaches half its capacity the input
 frontend starts it over at offset 0 with the next prompt and increments
 `history_epoch`; the backend keeps the state it has (`RWKV.md`, "History reset").
+A pure Mamba2 model (Mamba-Codestral) does the same once its backend has saved
+`mamba.state`, which the frontend checks before it rewinds (`include/mamba_checkpoint.h`).
 The atomic owner field packs the current writer role and PID. Input claims it
 while appending; the backend atomically takes it before inference. A coordinator
 recovering a crashed process must clear a stale owner while the backend is

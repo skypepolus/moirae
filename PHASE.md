@@ -254,22 +254,47 @@ Goal: Enable massive agent concurrency and unbounded state retention by moving c
 These items come from live runs of the Moirai C gateway against real models and
 are not yet scheduled. They keep inference in Moirae and leave orchestration in Moirai.
 
-* [ ] **Recurrent models: history reset instead of compaction**: transformers
-  keep memory compaction. RWKV-7 is done: its backend already saves the whole
-  state after every reply, so the state covers every token in the history and
-  the tokens are only a transcript. When the history holds at least half its
-  capacity (`MOIRAE_RWKV7_HISTORY_RESET_TOKENS` overrides the threshold) the
-  input frontend writes the next prompt at offset 0 and bumps
-  `history_epoch` in the session metadata (the old padding word); the backend
-  sees the epoch one ahead of its state's, moves the state's `history_base` up
-  to `seen_tokens` and carries on. This is exact: replies match a session that
-  never resets (`tests/test_rwkv7_session_e2e.sh`, and 7 turns through the C
-  gateway). A crash anywhere leaves the old state valid, because the state only
-  ever covers tokens that existed. Version 3 state files add `history_base`;
-  version 2 files still load. Remaining: a single reply that outgrows the free
-  history still ends with `HISTORY_FULL` (the reset happens between replies);
-  Mamba-Codestral needs the same split, and Granite-H, which also keeps a
-  growing KV cache, needs compaction or a KV dump.
+* [x] **Recurrent models: history reset instead of compaction**: transformers
+  keep memory compaction; recurrent models rewind their history once a saved
+  state covers it. Both are done for **RWKV-7** and **Mamba-Codestral**
+  (pure Mamba2). Granite-H, Zamba2 and Jamba also keep a growing attention
+  cache, so they still need compaction or a KV dump.
+  - *RWKV-7* saves its state (about 13 MB) after every reply. When the history
+    holds at least half its capacity (`MOIRAE_RWKV7_HISTORY_RESET_TOKENS`
+    overrides the threshold) the input frontend writes the next prompt at
+    offset 0 and bumps `history_epoch` in the session metadata (the old padding
+    word); the backend adopts the epoch and keeps its state. See `RWKV.md`.
+  - *Mamba-Codestral* keeps its state only in memory (268 MB), so the backend
+    writes `mamba.state` (`include/mamba_checkpoint.h`) after the reply that
+    takes the history to half of `min(history capacity, context limit)`
+    (`MOIRAE_HISTORY_CHECKPOINT_TOKENS` overrides it), before it releases the
+    session. The input frontend starts the history over only while that file
+    covers the whole history of the current epoch, and increments
+    `history_epoch`; the running backend adopts it. A restarted backend resumes
+    from the checkpoint instead of replaying the history (up to 131,072 tokens
+    at about 150 tokens/s), and after a reset it must, because the tokens are
+    gone. The checkpoint carries a fingerprint of the model, precision and
+    weights, and a backend refuses to start on a reset history whose checkpoint
+    is missing or does not match. Enabled by `-DMOIRAE_HISTORY_CHECKPOINT=1`,
+    which only the Codestral build sets, so no other engine's frontend changes.
+  - Exact, not approximate: replies are byte-identical with and without resets
+    (`tests/test_rwkv7_session_e2e.sh`; `tests/test_mamba_history_reset.py`,
+    where later turns ask for facts from before a reset), with a backend
+    restarted every turn and with one persistent backend.
+  - Limits: the reset happens between replies, so one reply that outgrows the
+    free history still ends with `HISTORY_FULL`/`CONTEXT_FULL`. A frontend that
+    crashes between moving the end offset and bumping the epoch leaves a session
+    the backend refuses to start; delete it, since its prompt was never sent.
+* [ ] **Tokenizer regression for SentencePiece-style models (found while
+  testing the above)**: the shared C tokenizer in `ananke/src/ananke_bpe.c`
+  (`d6735ee`, "Add shared AOT tokenizer runtime") no longer matches the
+  reference for Mamba-Codestral, Jamba and Zamba2: `python3
+  tests/test_bpe_tokenizer.py --tokenizer ~/.moirae/models/<model>/tokenizer.json`
+  fails, while the 13 other tokenizers pass. Words come out as single
+  characters (`" Hello"` gives six IDs instead of `[23325]`), so a Codestral
+  prompt tokenized by the current frontends or the Moirai gateway is nonsense
+  to the model; the binaries installed on 25 November predate it and are fine.
+  The history-reset test sends token IDs to avoid it.
 * [ ] **End-token leakage**: Granite 4.2 and Mamba-Codestral keep generating
   past `<|im_end|>` / `</s>` into invented turns, including on single-turn
   prompts. Decide whether the engine stops on the template's end token or the

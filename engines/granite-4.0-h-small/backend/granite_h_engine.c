@@ -473,6 +473,109 @@ static uint32_t next_token(State *s) {
     return *(uint32_t *)gh_metal_contents(s->token);
 }
 
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+/* A pure Mamba2 model has only its recurrent state; see include/mamba_checkpoint.h. */
+#include <CommonCrypto/CommonDigest.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include "mamba_checkpoint.h"
+
+/* Identifies the model, precision and weights a state belongs to, without reading them all. */
+static void checkpoint_fingerprint(const void *map, size_t size, const char *precision,
+                                   uint8_t out[MAMBA_CHECKPOINT_FINGERPRINT_SIZE]) {
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    CC_SHA256_Update(&hash, MOIRAE_MODEL_ID, sizeof(MOIRAE_MODEL_ID));
+    CC_SHA256_Update(&hash, precision, (CC_LONG)strlen(precision) + 1);
+    uint64_t total = size;
+    CC_SHA256_Update(&hash, &total, sizeof(total));
+    const AOTWeightHeader *header = map;
+    size_t table = sizeof(*header) + (size_t)header->num_tensors * sizeof(AOTTensorEntry);
+    CC_SHA256_Update(&hash, map, (CC_LONG)(table < size ? table : size));
+    const size_t sample = 4096, offsets[] = {(table + sample - 1) / sample * sample, size / 2 / sample * sample,
+                                            size > sample ? size - sample : 0};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+        if (offsets[i] < size)
+            CC_SHA256_Update(&hash, (const uint8_t *)map + offsets[i],
+                             (CC_LONG)(size - offsets[i] < sample ? size - offsets[i] : sample));
+    CC_SHA256_Final(out, &hash);
+}
+
+static int write_all(int descriptor, const void *data, size_t size) {
+    const uint8_t *cursor = data;
+    while (size) {
+        ssize_t written = write(descriptor, cursor, size > (8u << 20) ? (8u << 20) : size);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        cursor += written;
+        size -= (size_t)written;
+    }
+    return 0;
+}
+
+/* Replaces <session>/mamba.state atomically, so a reader sees a whole checkpoint or the old one. */
+static int checkpoint_save(uint64_t id, uint32_t epoch, uint64_t covers_end,
+                           const uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE],
+                           const void *ssm, size_t ssm_bytes, const void *conv, size_t conv_bytes) {
+    char path[4096], temporary[4112];
+    if (mamba_checkpoint_path(id, path, sizeof(path)) != 0 ||
+        snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", path, (long)getpid()) >= (int)sizeof(temporary)) return -1;
+    MambaCheckpointHeader header = {.version = MAMBA_CHECKPOINT_VERSION, .header_size = sizeof(header),
+                                    .epoch = epoch, .covers_end = covers_end,
+                                    .ssm_bytes = ssm_bytes, .conv_bytes = conv_bytes};
+    memcpy(header.magic, "MAMBAST1", 8);
+    memcpy(header.fingerprint, fingerprint, sizeof(header.fingerprint));
+    int descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (descriptor < 0) return -1;
+    int result = write_all(descriptor, &header, sizeof(header)) || write_all(descriptor, ssm, ssm_bytes) ||
+                 write_all(descriptor, conv, conv_bytes) || fsync(descriptor);
+    if (close(descriptor) != 0) result = -1;
+    if (result == 0 && rename(temporary, path) != 0) result = -1;
+    if (result != 0) unlink(temporary);
+    return result;
+}
+
+static int read_all(int descriptor, void *data, size_t size) {
+    uint8_t *cursor = data;
+    while (size) {
+        ssize_t received = read(descriptor, cursor, size);
+        if (received < 0 && errno == EINTR) continue;
+        if (received <= 0) return -1;
+        cursor += received;
+        size -= (size_t)received;
+    }
+    return 0;
+}
+
+/* Loads the state a checkpoint holds. Returns 0, or -1 with the buffers possibly half written. */
+static int checkpoint_load(uint64_t id, const MambaCheckpointHeader *header,
+                           void *ssm, size_t ssm_bytes, void *conv, size_t conv_bytes) {
+    char path[4096];
+    if (mamba_checkpoint_path(id, path, sizeof(path)) != 0) return -1;
+    int descriptor = open(path, O_RDONLY);
+    if (descriptor < 0) return -1;
+    struct stat info;
+    int result = fstat(descriptor, &info) || (size_t)info.st_size != sizeof(*header) + ssm_bytes + conv_bytes ||
+                 header->ssm_bytes != ssm_bytes || header->conv_bytes != conv_bytes ||
+                 lseek(descriptor, (off_t)sizeof(*header), SEEK_SET) < 0 ||
+                 read_all(descriptor, ssm, ssm_bytes) || read_all(descriptor, conv, conv_bytes);
+    close(descriptor);
+    return result ? -1 : 0;
+}
+
+/* The history is checkpointed once it holds this many tokens. */
+static uint64_t checkpoint_threshold(const QwenSession *session) {
+    const char *configured = getenv("MOIRAE_HISTORY_CHECKPOINT_TOKENS");
+    char *rest = NULL;
+    unsigned long long value = configured ? strtoull(configured, &rest, 10) : 0;
+    if (configured && rest != configured && !*rest && value > 0) return value;
+    uint64_t capacity = atomic_load(&session->metadata->history_capacity);
+    uint64_t limit = session->metadata->context_limit;
+    return (capacity < limit ? capacity : limit) / 2;
+}
+#endif
+
 int main(int argc, char **argv) {
     uint64_t id = 0; int have_id = 0, shutdown_on_eos = 0, shutdown_on_complete = 0;
     for (int i = 1; i < argc; ++i) {
@@ -583,6 +686,35 @@ int main(int argc, char **argv) {
     fflush(stdout);
     uint64_t processed = atomic_load(&session.metadata->start_offset), start = processed;
     uint32_t sequence = 0; int result = 0;
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+    uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+    checkpoint_fingerprint(weight_map, weight_size, precision, fingerprint);
+    const size_t conv_bytes = (size_t)GH_MAMBA_LAYERS * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * h;
+    uint32_t epoch = atomic_load(&session.metadata->history_epoch);
+    const uint64_t threshold = checkpoint_threshold(&session);
+    {
+        /* Resume from the saved state instead of replaying the history; after a reset it is the only way. */
+        MambaCheckpointHeader saved;
+        uint64_t end = atomic_load(&session.metadata->end_offset);
+        int found = mamba_checkpoint_read_header(id, &saved) == 0 &&
+                    !memcmp(saved.fingerprint, fingerprint, sizeof(fingerprint));
+        int usable = found && start == 0 && (saved.epoch + 1 == epoch || (saved.epoch == epoch && saved.covers_end <= end));
+        if (usable && checkpoint_load(id, &saved, gh_metal_contents(s.ssm_state), ssm_bytes,
+                                      gh_metal_contents(s.conv_state), conv_bytes) == 0) {
+            processed = saved.epoch == epoch ? saved.covers_end : 0;
+            sequence = (uint32_t)processed;
+            printf(TAG " Resumed from a saved state covering %llu tokens (history epoch %u).\n",
+                   (unsigned long long)processed, epoch);
+        } else if (epoch > 0 || (found && saved.epoch == epoch && saved.covers_end > end)) {
+            fprintf(stderr, TAG " The history was reset but its saved state is missing or does not match.\n");
+            return 1;
+        } else {
+            /* Nothing usable: the whole history is still there, so replay it from zero. */
+            memset(gh_metal_contents(s.ssm_state), 0, ssm_bytes);
+            memset(gh_metal_contents(s.conv_state), 0, conv_bytes);
+        }
+    }
+#endif
     uint64_t backend_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
     uint64_t no_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
     for (;;) {
@@ -606,6 +738,22 @@ int main(int argc, char **argv) {
             continue;
         }
         uint64_t end = atomic_load(&session.metadata->end_offset);
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+        /* The input frontend started the history over; the state in memory already covers all of the old one. */
+        uint32_t current_epoch = atomic_load(&session.metadata->history_epoch);
+        if (current_epoch != epoch) {
+            if (current_epoch != epoch + 1 || atomic_load(&session.metadata->start_offset) != 0) {
+                fprintf(stderr, TAG " Invalid session history epoch.\n");
+                atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+                atomic_store(&session.metadata->owner, no_owner);
+                result = 1;
+                continue;
+            }
+            epoch = current_epoch;
+            processed = start = 0;
+            sequence = 0;
+        }
+#endif
         if (!frame.token_count || frame.history_offset < processed ||
             frame.history_offset + frame.token_count != end || end - start > GH_CONTEXT) {
             fprintf(stderr, TAG " Invalid session history state.\n");
@@ -669,6 +817,15 @@ int main(int argc, char **argv) {
         }
         if (out >= 0) close(out);
         clock_gettime(CLOCK_MONOTONIC, &generation_end);
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+        /* Before the session is released, so a prompt that finds the checkpoint may rely on it. */
+        if (!result && processed == atomic_load(&session.metadata->end_offset) && processed - start >= threshold) {
+            gh_metal_wait();
+            if (checkpoint_save(id, epoch, processed, fingerprint, gh_metal_contents(s.ssm_state), ssm_bytes,
+                                gh_metal_contents(s.conv_state), conv_bytes) != 0)
+                fprintf(stderr, TAG " Cannot save the recurrent state; the history will keep growing.\n");
+        }
+#endif
         atomic_store(&session.metadata->status, sequence >= GH_CONTEXT ? QWEN_SESSION_CONTEXT_FULL : QWEN_SESSION_READY);
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         double elapsed = (double)(generation_end.tv_sec - generation_start.tv_sec) +

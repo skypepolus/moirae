@@ -12,6 +12,9 @@
 #include "moirae_bpe.h"
 #include "moirae_wire.h"
 #include "moirae_chat_templates.h"
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+#include "mamba_checkpoint.h"
+#endif
 
 // External declarations from shared utilities
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
@@ -284,8 +287,14 @@ static SubmitResult submit_tokens(uint64_t session_id, const uint32_t* token_ids
             atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
         uint64_t old_capacity =
             atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
-        if (old_start <= old_end && old_end - old_start < session.metadata->context_limit &&
-            old_end < old_capacity) {
+        int rebase_possible = 0;
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+        rebase_possible = old_start == 0 &&
+            mamba_checkpoint_covers(session_id, atomic_load(&session.metadata->history_epoch), old_end);
+#endif
+        if (rebase_possible ||
+            (old_start <= old_end && old_end - old_start < session.metadata->context_limit &&
+             old_end < old_capacity)) {
             atomic_compare_exchange_strong_explicit(
                 &session.metadata->status, &status, QWEN_SESSION_READY,
                 memory_order_acq_rel, memory_order_acquire);
@@ -309,6 +318,17 @@ static SubmitResult submit_tokens(uint64_t session_id, const uint32_t* token_ids
         atomic_load_explicit(&session.metadata->start_offset, memory_order_acquire);
     uint64_t capacity =
         atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+    uint64_t old_end = start_offset;
+    int rebase = 0;
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+    /*
+     * A saved state that covers the whole history makes its tokens a transcript:
+     * write this prompt at the beginning instead of after them.
+     */
+    rebase = context_start == 0 && start_offset > 0 &&
+             mamba_checkpoint_covers(session_id, atomic_load(&session.metadata->history_epoch), start_offset);
+    if (rebase) start_offset = 0;
+#endif
     if (start_offset < context_start || start_offset - context_start > session.metadata->context_limit ||
         (uint64_t)token_count > capacity - start_offset ||
         (uint64_t)token_count >
@@ -347,6 +367,17 @@ static SubmitResult submit_tokens(uint64_t session_id, const uint32_t* token_ids
            (size_t)token_count * sizeof(uint32_t));
     atomic_store_explicit(&session.metadata->end_offset, start_offset + token_count,
                           memory_order_release);
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+    if (rebase) {
+        /* The end moves first: a crash between the two leaves an epoch the backend refuses to start on. */
+        atomic_fetch_add_explicit(&session.metadata->history_epoch, 1u, memory_order_release);
+        if (old_end > start_offset + token_count)
+            memset(session.tokens + start_offset + token_count, 0,
+                   (size_t)(old_end - start_offset - token_count) * sizeof(uint32_t));
+    }
+#endif
+    (void)old_end;
+    (void)rebase;
     atomic_store_explicit(&session.metadata->status, QWEN_SESSION_PROMPT_READY,
                           memory_order_release);
 

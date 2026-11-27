@@ -983,7 +983,8 @@ $(eval $(call MAMBA_RULES,granite_h,build/granite-4.0-h-small,,$(SRC_GRANITE_H)/
 $(eval $(call MAMBA_RULES,codestral,build/mamba-codestral-7b,-DGH_MODEL_CODESTRAL_MAMBA,$(SRC_GRANITE_H)/frontend/codestral_tokens.c,\
 	-DMOIRAE_MODEL_ID=\"mamba-codestral-7b\" -DMOIRAE_MODEL_AOT_ROOT=\"mamba-codestral-7b\" \
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
-	-DMOIRAE_MISTRAL_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"mamba-codestral-7b\"))
+	-DMOIRAE_MISTRAL_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"mamba-codestral-7b\" \
+	-DMOIRAE_HISTORY_CHECKPOINT=1))
 
 $(eval $(call MAMBA_RULES,zamba2,build/zamba2-7b-instruct,-DGH_MODEL_ZAMBA2,$(SRC_GRANITE_H)/frontend/zamba2_tokens.c,\
 	-DMOIRAE_MODEL_ID=\"zamba2-7b-instruct\" -DMOIRAE_MODEL_AOT_ROOT=\"zamba2-7b-instruct\" \
@@ -997,6 +998,11 @@ $(eval $(call MAMBA_RULES,jamba,build/jamba-v0.1,-DGH_MODEL_JAMBA,$(SRC_GRANITE_
 
 test_granite_h_oracle: granite_h_all
 	python3 tests/test_greedy_oracle.py --engine granite-h
+
+test_codestral_history_reset: codestral_all
+	$(PYTHON) tests/test_mamba_history_reset.py
+
+.PHONY: test_codestral_history_reset
 
 test_zamba2_oracle: zamba2_all
 	python3 tests/test_greedy_oracle.py --engine zamba2
