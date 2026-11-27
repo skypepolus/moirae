@@ -164,6 +164,31 @@ def synthetic_sentencepiece(directory):
     return path
 
 
+def check_small_buffer(tokenizer_path, workdir):
+    """With a working buffer for about 400 bytes, longer text must fail cleanly and the rest must match."""
+    name = tokenizer_path.parent.name
+    vocab = workdir / f"{name}-small.bin"
+    subprocess.run(
+        [sys.executable, ROOT / "../ananke/tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
+         "--output", vocab, "--control-tokens-output", workdir / f"{name}_small_tokens.c"],
+        check=True, stdout=subprocess.DEVNULL)
+    reference = Tokenizer.from_file(str(tokenizer_path))
+    texts = ["word " * count for count in (1, 10, 40, 70, 100, 300, 2000)]
+    work = 400 * 130 + 4096
+    output = subprocess.run([CLI, vocab, str(work)], input="\0".join(texts).encode("utf-8"),
+                            capture_output=True)
+    good = output.returncode == 0
+    lines = output.stdout.decode().split("\n")
+    for text, line in zip(texts, lines):
+        expected = reference.encode(text, add_special_tokens=False).ids
+        if len(text) <= 400:
+            good &= line != "ERROR" and [int(v) for v in line.split()] == expected
+        elif len(text) > 450:
+            good &= line == "ERROR"
+    print(f"{'PASS' if good else 'FAIL'} {name}: small working buffer")
+    return good
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer", type=Path, action="append",
@@ -176,7 +201,9 @@ def main():
     texts = corpus()
     with tempfile.TemporaryDirectory() as workdir:
         # Always tested, so the SentencePiece path is covered on a machine without the models.
-        results = [check(path, texts, Path(workdir)) for path in [synthetic_sentencepiece(workdir)] + paths]
+        synthetic = synthetic_sentencepiece(workdir)
+        results = [check(path, texts, Path(workdir)) for path in [synthetic] + paths]
+        results.append(check_small_buffer(synthetic, Path(workdir)))
     sys.exit(0 if all(results) else 1)
 
 

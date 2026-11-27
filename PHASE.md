@@ -312,7 +312,11 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   over 16 KB, so a file a coding client reads failed with HTTP 502. The limit is now four bytes of
   text per token of the model's context window, 16 KB to 1 MB, and is a build setting of the
   tokenizer (`ANANKE_BPE_MAX_TEXT` from `MOIRAE_CONTEXT_LIMIT`); the frontends use static buffers
-  sized from the same rule (`INPUT_MAX_TEXT`) and take the smaller of that and `ananke_bpe_max_text()`. The tokenizer's merge step is now a heap, not a quadratic scan.
+  sized from the same rule (`INPUT_MAX_TEXT`) for text, and an anonymous mapping for the
+  tokenizer's working memory. The tokenizer allocates nothing: the caller passes a work buffer
+  (`ANANKE_BPE_WORK_SIZE`, 130 bytes per byte of text) and text that does not fit it fails. Its
+  merge step is a heap, not a quadratic scan. A frontend measured 6.5 MB resident for a 1 KB
+  message and 19 MB for a 300 KB one.
   Not done: when a message is over the limit the gateways still answer 502, not the
   `context_length_exceeded` error clients know.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2

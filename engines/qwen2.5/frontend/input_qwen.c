@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <stdatomic.h>
 #include <ctype.h>
+#include <sys/mman.h>
 #include "input_protocol.h"
 #include "qwen_tokens.h"
 #include "qwen_model_config.h"
@@ -26,6 +27,8 @@ void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 typedef struct {
     void* map;
     size_t size;
+    void* work;       /* the tokenizer's working memory: an anonymous mapping, untouched until used */
+    size_t work_size;
 } QwenVocabulary;
 
 uint32_t decimal_tokenize(const char* text, int text_len) {
@@ -139,7 +142,8 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 					{
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
-						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
+						                                QWEN_SESSION_CONTEXT_LIMIT - token_count,
+						                                vocabulary->work, vocabulary->work_size);
 						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;
 					}
@@ -172,7 +176,8 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 				{
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
-						                                QWEN_SESSION_CONTEXT_LIMIT - token_count);
+						                                QWEN_SESSION_CONTEXT_LIMIT - token_count,
+						                                vocabulary->work, vocabulary->work_size);
 						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;
 					}
@@ -210,7 +215,8 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 
 static int qwen_tokenize(const InputModel* model, const char* text, size_t n, uint32_t* out, size_t room) {
     const QwenVocabulary* vocabulary = model->data;
-    return moirae_bpe_tokenize(vocabulary->map, vocabulary->size, text, (int)n, out, (uint32_t)room);
+    return moirae_bpe_tokenize(vocabulary->map, vocabulary->size, text, (int)n, out, (uint32_t)room,
+                               vocabulary->work, vocabulary->work_size);
 }
 
 static int qwen_control(const InputModel* model, const char* name, size_t n, uint32_t* out, size_t room) {
@@ -249,9 +255,17 @@ static int qwen_open(InputModel* model) {
         fprintf(stderr, "[Input Frontend] Failed to map AOT vocab from %s.\n", vocab_path);
         return 1;
     }
+    /* Room for the longest text a message may hold; the pages cost nothing until a prompt uses them. */
+    vocabulary.work_size = ANANKE_BPE_WORK_SIZE(INPUT_MAX_TEXT);
+    vocabulary.work = mmap(NULL, vocabulary.work_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (vocabulary.work == MAP_FAILED) {
+        fprintf(stderr, "[Input Frontend] Cannot map %zu bytes of tokenizer memory.\n", vocabulary.work_size);
+        return 1;
+    }
     model->data = &vocabulary;
     model->vocab_size = ((const AOTVocabHeader*)vocabulary.map)->vocab_size;
-    model->max_text = (size_t)ananke_bpe_max_text();
+    model->max_text = INPUT_MAX_TEXT;
     return 0;
 }
 
