@@ -70,7 +70,7 @@ typedef struct InputModel {
     /* Writes the tokens of the control token `name` to out: their number, or 0 when there is none. */
     int (*control)(const struct InputModel*, const char* name, size_t n, uint32_t* out, size_t room);
     uint64_t vocab_size;  /* a token ID in a raw message must be below this */
-    size_t max_text;      /* bytes of text in a message or a segment; set by open */
+    size_t max_text;      /* bytes of text the model's tokenizer takes in one call; set by open */
     /* A message of user text: adds the chat template, tokenizes and calls submit_tokens. */
     SubmitResult (*submit_text)(const struct InputModel*, uint64_t session_id, const char* text, size_t n);
     /*
@@ -272,14 +272,19 @@ typedef struct {
 } Source;
 
 /*
- * A model's limit on one message's text, and on any one segment of it, is set by its tokenizer
- * (InputModel.max_text): about four bytes for each token of its context window, 16 KB to 1 MB.
- * The buffers are sized once the model is open.
+ * A model's limit on one message's text, and on any one segment of it, is about four bytes for
+ * each token of its context window, from 16 KB to 1 MB (ananke_tokenizer.h has the same rule for
+ * the tokenizer). The buffers are static, sized for that at build time; the limit in force is the
+ * smaller of this and what the model's tokenizer takes (InputModel.max_text), so the two can
+ * never disagree in a way that overruns a buffer.
  */
-static char* text;                                      /* the user's text */
+#define INPUT_MAX_TEXT \
+    ((size_t)(4u * QWEN_SESSION_CONTEXT_LIMIT < 16384u ? 16384u \
+              : 4u * QWEN_SESSION_CONTEXT_LIMIT > 1048576u ? 1048576u : 4u * QWEN_SESSION_CONTEXT_LIMIT))
+static char text[INPUT_MAX_TEXT + 1];                   /* the user's text */
 static size_t text_capacity;
 static uint32_t raw_ids[QWEN_SESSION_CONTEXT_LIMIT];    /* tokens of a raw message */
-static uint8_t* segment;                                /* the segment being read */
+static uint8_t segment[INPUT_MAX_TEXT + 1];             /* the segment being read */
 static char reason[96];
 
 static int source_get(Source* src) {
@@ -544,13 +549,7 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
         return 1;
     }
     if (model->open && model->open(model) != 0) return 1;
-    text_capacity = model->max_text;
-    text = malloc(text_capacity + 1);
-    segment = malloc(text_capacity + 1);
-    if (!text || !segment) {
-        fprintf(stderr, "[Input Frontend] Out of memory for a prompt of %zu bytes.\n", text_capacity);
-        return 1;
-    }
+    text_capacity = model->max_text < INPUT_MAX_TEXT ? model->max_text : INPUT_MAX_TEXT;
 
     if (!prompt) return read_standard_input(session_id, model, raw);
     Source src = {.bytes = (const unsigned char*)prompt, .peeked = -2};

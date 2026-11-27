@@ -49,9 +49,8 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     // the text, which may hold any byte, is spliced in afterwards.
     const char* prompt = "\x02";
     /* The template around the user's text takes less than 4 KB. */
-    static char* formatted_prompt;
-    const size_t formatted_capacity = model->max_text + 4096;
-    if (!formatted_prompt && !(formatted_prompt = malloc(formatted_capacity))) return SUBMIT_REJECTED;
+    static char formatted_prompt[INPUT_MAX_TEXT + 4096];
+    const size_t formatted_capacity = sizeof(formatted_prompt);
 #if MOIRAE_FALCON3_CHAT_TEMPLATE
     /* Falcon3's role markers are ordinary text, not control tokens, and it has no BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,

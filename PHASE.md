@@ -311,8 +311,8 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
 * [x] **Message length limit per model (done)**: the frontends refused any message or segment
   over 16 KB, so a file a coding client reads failed with HTTP 502. The limit is now four bytes of
   text per token of the model's context window, 16 KB to 1 MB, and is a build setting of the
-  tokenizer (`ANANKE_BPE_MAX_TEXT` from `MOIRAE_CONTEXT_LIMIT`); the frontends size their buffers
-  from `ananke_bpe_max_text()`. The tokenizer's merge step is now a heap, not a quadratic scan.
+  tokenizer (`ANANKE_BPE_MAX_TEXT` from `MOIRAE_CONTEXT_LIMIT`); the frontends use static buffers
+  sized from the same rule (`INPUT_MAX_TEXT`) and take the smaller of that and `ananke_bpe_max_text()`. The tokenizer's merge step is now a heap, not a quadratic scan.
   Not done: when a message is over the limit the gateways still answer 502, not the
   `context_length_exceeded` error clients know.
 * [x] **End-token leakage (fixed in Moirai; the engines were right)**: Granite 4.2

@@ -74,9 +74,8 @@ static SubmitResult rwkv_submit_text(const InputModel *model, uint64_t session_i
     qwen_session_close(&session);
 
     /* The previous reply's end-of-text token is not kept in history, so a later turn starts with a gap. */
-    static char* framed;
-    const size_t framed_capacity = (size_t)ananke_rwkv_max_text() + 1;
-    if (!framed && !(framed = malloc(framed_capacity))) return SUBMIT_REJECTED;
+    static char framed[INPUT_MAX_TEXT + ANANKE_RWKV_TEMPLATE_ROOM];  /* the template takes less */
+    const size_t framed_capacity = sizeof(framed);
     int length = snprintf(framed, framed_capacity, "%sUser: %.*s\n\nAssistant: <think></think",
                           fresh ? "" : "\n\n", (int)n, text);
     if (length < 0 || (size_t)length >= framed_capacity) {
