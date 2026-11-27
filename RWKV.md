@@ -444,6 +444,35 @@ Initially:
 - record per-tensor precision rules in the converter contract;
 - never silently apply a transformer quantization layout to RWKV tensors.
 
+## History reset
+
+The backend writes `rwkv.state` (about 13 MB for the 1.5B model) after every
+reply, so the state always covers every token in `history.tokens`; the tokens
+are a transcript, not an input. A context that never ends therefore needs no
+compaction. When the history holds at least half its capacity at the next
+prompt, `rwkv7_input` writes that prompt at offset 0 instead of appending and
+increments `history_epoch` in the session metadata. The backend compares it with
+the epoch in its state, moves `history_base` up to `seen_tokens` (every token it
+absorbed now precedes the history) and continues from offset 0.
+
+- The next history offset to process is `start_offset + seen_tokens -
+  history_base`; `rwkv7_session_position` computes and checks it at start-up and
+  before every prompt.
+- Only the input frontend resets, only when the backend is idle (status `READY`
+  or `HISTORY_FULL`), and the state is not touched, so a crash at any point
+  leaves a state that matches the tokens it covers. A state whose epoch is more
+  than one behind, or missing after a reset, stops the backend with an error.
+- `MOIRAE_RWKV7_HISTORY_RESET_TOKENS` sets the threshold for the input
+  frontend; the default is half the capacity. Tests use 40.
+- A single reply is not reset in the middle: one that outgrows the free history
+  still ends with `HISTORY_FULL`.
+- State files are version 3 (`RWKVST03`, adds `history_base`); version 2 files
+  load with a base of zero.
+- Verified: replies are byte-identical with and without resets, with a backend
+  restarted every turn and with one persistent backend
+  (`tests/test_rwkv7_session_e2e.sh`), and through the C gateway over seven
+  turns with three resets.
+
 ## Risks and non-goals
 
 - RWKV's 65,536-token trie is distinct from the current BPE-oriented runtime.

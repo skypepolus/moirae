@@ -26,6 +26,8 @@ static void state_equal(
     size_t matrices =
         vectors * config->head_dim;
     assert(left->seen_tokens == right->seen_tokens);
+    assert(left->history_base == right->history_base);
+    assert(left->history_epoch == right->history_epoch);
     assert(memcmp(left->channel, right->channel,
                   vectors * sizeof(float)) == 0);
     assert(memcmp(left->time, right->time,
@@ -91,6 +93,8 @@ static void test_aot_identity(Rwkv7Metal *metal, uint64_t session_id,
     Rwkv7ModelState *loaded = rwkv7_model_state_create(same);
     assert(state && loaded);
     state->seen_tokens = 7;
+    state->history_base = 5;
+    state->history_epoch = 2;
     state->channel[0] = 42.0f;
     assert(rwkv7_session_state_save(session_id, first, state) == 0);
     assert(rwkv7_session_state_load(session_id, same, loaded) == 0);
@@ -110,6 +114,82 @@ static void test_aot_identity(Rwkv7Metal *metal, uint64_t session_id,
     assert(unlink(first_path) == 0);
     assert(unlink(same_path) == 0);
     assert(unlink(different_path) == 0);
+}
+
+static void test_positions(void) {
+    Rwkv7ModelState state = {0};
+    uint64_t processed = 99;
+    /* A session without a state file starts at the beginning of its history. */
+    assert(rwkv7_session_position(&state, 0, 0, 0, 0, &processed) == RWKV7_POSITION_OK);
+    assert(processed == 0);
+    /* It cannot have been reset: the state a reset depends on would be missing. */
+    assert(rwkv7_session_position(&state, 0, 0, 0, 1, &processed) ==
+           RWKV7_POSITION_INCONSISTENT);
+
+    /* Normal restart: the state covers 10 of the 12 tokens in the history. */
+    state.seen_tokens = 10;
+    assert(rwkv7_session_position(&state, 1, 0, 12, 0, &processed) == RWKV7_POSITION_OK);
+    assert(processed == 10);
+    /* A state ahead of the history cannot be right. */
+    assert(rwkv7_session_position(&state, 1, 0, 9, 0, &processed) ==
+           RWKV7_POSITION_INCONSISTENT);
+
+    /* After one reset the history holds the 5 tokens since; the state absorbed 50 + 3 of them. */
+    state.seen_tokens = 53;
+    state.history_base = 50;
+    state.history_epoch = 1;
+    assert(rwkv7_session_position(&state, 1, 0, 5, 1, &processed) == RWKV7_POSITION_OK);
+    assert(processed == 3);
+
+    /* The frontend reset the history again and the state was not saved yet. */
+    assert(rwkv7_session_position(&state, 1, 0, 7, 2, &processed) ==
+           RWKV7_POSITION_RESET_ADOPTED);
+    assert(processed == 0 && state.history_base == 53 && state.history_epoch == 2);
+    assert(rwkv7_session_position(&state, 1, 0, 7, 2, &processed) == RWKV7_POSITION_OK);
+
+    /* An epoch two ahead, or behind, or a reset that left a start offset, is refused. */
+    state.history_epoch = 2;
+    assert(rwkv7_session_position(&state, 1, 0, 7, 4, &processed) ==
+           RWKV7_POSITION_INCONSISTENT);
+    assert(rwkv7_session_position(&state, 1, 0, 7, 1, &processed) ==
+           RWKV7_POSITION_INCONSISTENT);
+    assert(rwkv7_session_position(&state, 1, 2, 7, 3, &processed) ==
+           RWKV7_POSITION_INCONSISTENT);
+}
+
+static void test_version_2_state(
+    uint64_t session_id, const Rwkv7Model *model, const Rwkv7ModelState *saved,
+    Rwkv7ModelState *loaded, const Rwkv7ModelConfig *config
+) {
+    char path[4096];
+    assert(rwkv7_session_state_path(session_id, path, sizeof(path)) == 0);
+    assert(rwkv7_session_state_save(session_id, model, saved) == 0);
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    struct stat info;
+    assert(fstat(fileno(file), &info) == 0);
+    unsigned char *bytes = malloc((size_t)info.st_size);
+    assert(bytes && fread(bytes, 1, (size_t)info.st_size, file) == (size_t)info.st_size);
+    assert(fclose(file) == 0);
+    /* Version 2 had no history_base; its payload follows the 144-byte header. */
+    Rwkv7StateHeader header;
+    memcpy(&header, bytes, sizeof(header));
+    memcpy(header.magic, "RWKVST02", 8);
+    header.version = 2;
+    header.header_size = RWKV7_STATE_HEADER_V2_SIZE;
+    header.history_epoch = 0;
+    file = fopen(path, "wb");
+    assert(file);
+    assert(fwrite(&header, RWKV7_STATE_HEADER_V2_SIZE, 1, file) == 1);
+    assert(fwrite(bytes + sizeof(header), (size_t)info.st_size - sizeof(header), 1, file) == 1);
+    assert(fclose(file) == 0);
+    free(bytes);
+    assert(rwkv7_session_state_load(session_id, model, loaded) == 0);
+    assert(loaded->seen_tokens == saved->seen_tokens);
+    assert(loaded->history_base == 0 && loaded->history_epoch == 0);
+    assert(memcmp(loaded->channel, saved->channel,
+                  (size_t)config->num_layers * config->hidden_size * sizeof(float)) == 0);
+    assert(rwkv7_session_state_remove(session_id) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -141,6 +221,10 @@ int main(int argc, char **argv) {
     assert(rwkv7_session_state_save(session_id, model, continued) == 0);
     assert(rwkv7_session_state_load(session_id, model, restored) == 0);
     state_equal(continued, restored, config);
+    test_version_2_state(session_id, model, continued, restored, config);
+    assert(rwkv7_session_state_save(session_id, model, continued) == 0);
+    assert(rwkv7_session_state_load(session_id, model, restored) == 0);
+    test_positions();
 
     assert(rwkv7_model_step(model, continued, 45, logits) == 0);
     assert(argmax(logits, config->vocab_size) == 40213);

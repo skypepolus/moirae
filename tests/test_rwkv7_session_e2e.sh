@@ -172,3 +172,99 @@ output_pid=
 wait "$backend_pid"
 backend_pid=
 echo "RWKV-7 stop request ended a reply early and the session continued"
+
+# The history resets once it holds MOIRAE_RWKV7_HISTORY_RESET_TOKENS tokens at
+# the next prompt. The backend's saved state already covers every earlier token,
+# so a conversation that resets must answer byte for byte like one that never does.
+export MOIRAE_RWKV7_MAX_GEN_TOKENS=12
+questions="Name a color.|Name a fruit.|Name an animal.|Name a city.|Name a river.|Name a tree."
+
+history_line() {
+    "$root/build/rwkv7/rwkv7_session_status" --session-id "$1" | grep '^History:'
+}
+
+# Each turn starts a new backend, so every reset is followed by a state reload.
+restarting_conversation() {
+    label=$1
+    threshold=$2
+    session=$("$root/build/rwkv7/rwkv7_session_create")
+    eval "$label=\$session"
+    export MOIRAE_RWKV7_HISTORY_RESET_TOKENS=$threshold
+    n=0
+    old_ifs=$IFS
+    IFS='|'
+    for question in $questions; do
+        IFS=$old_ifs
+        n=$((n + 1))
+        turn "$question" "$label-$n"
+    done
+    IFS=$old_ifs
+    cat "$home"/reply-"$label"-? >"$home/conversation-$label"
+}
+
+restarting_conversation never 8192
+restarting_conversation reset 40
+test "$(wc -c <"$home/conversation-never")" -gt 12
+cmp "$home/conversation-never" "$home/conversation-reset" ||
+    { echo "a conversation that reset its history answered differently" >&2; exit 1; }
+history_line "$never" | grep -q 'reset 0 time' ||
+    { echo "the control conversation reset its history" >&2; exit 1; }
+history_line "$reset" | grep -Eq 'reset [2-9] time' ||
+    { echo "the history was not reset at least twice" >&2; exit 1; }
+echo "RWKV-7 restarts after history resets answered like the control: $(history_line "$reset")"
+
+# One backend serves every turn, so it must adopt each reset between replies.
+persistent_conversation() {
+    label=$1
+    threshold=$2
+    persistent=$("$root/build/rwkv7/rwkv7_session_create")
+    eval "$label=\$persistent"
+    export MOIRAE_RWKV7_HISTORY_RESET_TOKENS=$threshold
+    "$root/build/rwkv7/rwkv7_output" --session-id "$persistent" \
+        --tokenizer "$tokenizer" --stream >"$home/stream-$label" 2>"$home/stream-$label.log" &
+    output_pid=$!
+    "$root/build/rwkv7/rwkv7_backend" --session-id "$persistent" \
+        >"$home/stream-$label-backend.log" 2>&1 &
+    backend_pid=$!
+    attempts=0
+    while [ ! -S "$home/.moirae/session/$persistent/backend.sock" ] ||
+          [ ! -S "$home/.moirae/session/$persistent/output.sock" ]; do
+        kill -0 "$backend_pid" 2>/dev/null && kill -0 "$output_pid" 2>/dev/null ||
+            { echo "persistent RWKV-7 processes exited early" >&2; exit 1; }
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 120 ] || { echo "persistent RWKV-7 start timed out" >&2; exit 1; }
+        sleep 1
+    done
+    replies=0
+    old_ifs=$IFS
+    IFS='|'
+    for question in $questions; do
+        IFS=$old_ifs
+        submit "$question"
+        replies=$((replies + 1))
+        attempts=0
+        while [ "$(tr -cd '\003\027' <"$home/stream-$label" | wc -c)" -lt "$replies" ]; do
+            kill -0 "$backend_pid" 2>/dev/null ||
+                { echo "persistent RWKV-7 backend stopped mid-conversation" >&2; exit 1; }
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 600 ] || { echo "persistent reply timed out" >&2; exit 1; }
+            sleep 0.1
+        done
+    done
+    IFS=$old_ifs
+    "$root/build/rwkv7/rwkv7_shutdown" --session-id "$persistent" >/dev/null
+    wait "$output_pid"
+    output_pid=
+    wait "$backend_pid"
+    backend_pid=
+}
+
+persistent_conversation steady 8192
+persistent_conversation rewound 40
+cmp "$home/stream-steady" "$home/stream-rewound" ||
+    { echo "a persistent backend answered differently after resets" >&2; exit 1; }
+history_line "$steady" | grep -q 'reset 0 time' ||
+    { echo "the persistent control reset its history" >&2; exit 1; }
+history_line "$rewound" | grep -Eq 'reset [2-9] time' ||
+    { echo "the persistent history was not reset at least twice" >&2; exit 1; }
+echo "RWKV-7 persistent backend adopted history resets: $(history_line "$rewound")"

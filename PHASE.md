@@ -254,25 +254,22 @@ Goal: Enable massive agent concurrency and unbounded state retention by moving c
 These items come from live runs of the Moirai C gateway against real models and
 are not yet scheduled. They keep inference in Moirae and leave orchestration in Moirai.
 
-* [ ] **Recurrent models: state checkpoint instead of compaction (decided
-  direction, not started)**: transformers keep memory compaction. For the
-  recurrent engines (RWKV-7 and Mamba) the backend writes the model state when
-  the session history reaches half its capacity, then resets the history, instead
-  of compacting. This is exact, not lossy, because a recurrent state already
-  summarises every earlier token: state(checkpoint) plus the tokens after it
-  reproduces the state bit for bit. Requirements: write the state next to the
-  history with a temporary file and `rename`, after the turn that crossed half
-  capacity and before the next prompt is accepted; record the checkpoint's
-  token count in the session metadata (a version bump) and start the history
-  empty after it, because history offsets are absolute; load a checkpoint only
-  when its model fingerprint and precision match (`rwkv7_session_state_load`
-  already checks a fingerprint); keep the previous checkpoint until the new one
-  is complete. Replay after a crash is then checkpoint plus tail; if the
-  checkpoint is missing or mismatched, Moirai re-primes from its own transcript
-  (`conversation.json`), because the history no longer holds the whole
-  conversation. Granite-H is not pure: its 4 attention layers keep a KV cache that
-  grows, so it needs compaction or a KV dump too. This also bounds a runaway
-  reply, but does not fix end-token leakage itself.
+* [ ] **Recurrent models: history reset instead of compaction**: transformers
+  keep memory compaction. RWKV-7 is done: its backend already saves the whole
+  state after every reply, so the state covers every token in the history and
+  the tokens are only a transcript. When the history holds at least half its
+  capacity (`MOIRAE_RWKV7_HISTORY_RESET_TOKENS` overrides the threshold) the
+  input frontend writes the next prompt at offset 0 and bumps
+  `history_epoch` in the session metadata (the old padding word); the backend
+  sees the epoch one ahead of its state's, moves the state's `history_base` up
+  to `seen_tokens` and carries on. This is exact: replies match a session that
+  never resets (`tests/test_rwkv7_session_e2e.sh`, and 7 turns through the C
+  gateway). A crash anywhere leaves the old state valid, because the state only
+  ever covers tokens that existed. Version 3 state files add `history_base`;
+  version 2 files still load. Remaining: a single reply that outgrows the free
+  history still ends with `HISTORY_FULL` (the reset happens between replies);
+  Mamba-Codestral needs the same split, and Granite-H, which also keeps a
+  growing KV cache, needs compaction or a KV dump.
 * [ ] **End-token leakage**: Granite 4.2 and Mamba-Codestral keep generating
   past `<|im_end|>` / `</s>` into invented turns, including on single-turn
   prompts. Decide whether the engine stops on the template's end token or the

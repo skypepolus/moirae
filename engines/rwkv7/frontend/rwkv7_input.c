@@ -14,6 +14,16 @@ void *map_readonly_aot_file(const char *filepath, size_t *out_size);
 int connect_uds(const char *socket_path);
 int send_control_frame(int sock, const UDSControlFrame *frame);
 
+/* The history is reset when it holds this many tokens at the next prompt. */
+static uint64_t reset_threshold(uint64_t capacity) {
+    const char *configured = getenv("MOIRAE_RWKV7_HISTORY_RESET_TOKENS");
+    char *rest = NULL;
+    unsigned long long value = configured ? strtoull(configured, &rest, 10) : 0;
+    if (configured && rest != configured && *rest == '\0' && value > 0)
+        return value < capacity ? value : capacity;
+    return capacity / 2 ? capacity / 2 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *session_text = NULL;
     const char *tokenizer_path = NULL;
@@ -128,11 +138,35 @@ int main(int argc, char **argv) {
         tokenizer, tokenizer_size, text, length,
         tokens, QWEN_SESSION_CONTEXT_LIMIT
     );
-    if (count <= 0 || prefix + (uint64_t)count > capacity - end) goto reject;
+    if (count <= 0) goto reject;
+    /*
+     * The backend saves its state after every reply, so once the history is
+     * half full its tokens are only a transcript: the state already covers all
+     * of them. Start the history over with this prompt instead of letting it
+     * fill up; the backend sees the new epoch and keeps the state it has.
+     */
+    uint32_t status = atomic_load(&session.metadata->status);
+    uint64_t old_end = end;
+    int reset = old_end >= reset_threshold(capacity) &&
+                atomic_load(&session.metadata->start_offset) == 0 &&
+                (status == QWEN_SESSION_READY || status == QWEN_SESSION_HISTORY_FULL) &&
+                prefix + (uint64_t)count <= capacity;
+    if (reset) {
+        start = end = 0;
+    } else if (prefix + (uint64_t)count > capacity - end) {
+        goto reject;
+    }
     if (prefix) session.tokens[end++] = 0;
     for (int index = 0; index < count; ++index)
         session.tokens[end++] = tokens[index];
+    if (reset) {
+        atomic_store(&session.metadata->history_epoch,
+                     atomic_load(&session.metadata->history_epoch) + 1u);
+    }
     atomic_store(&session.metadata->end_offset, end);
+    if (reset) {
+        memset(session.tokens + end, 0, (size_t)(old_end > end ? old_end - end : 0) * sizeof(uint32_t));
+    }
     atomic_store(&session.metadata->status, QWEN_SESSION_PROMPT_READY);
     char socket[4096];
     if (qwen_session_backend_socket_path(

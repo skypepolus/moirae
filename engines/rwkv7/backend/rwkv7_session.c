@@ -1,6 +1,7 @@
 #include "rwkv7_session.h"
 
 #include <errno.h>
+#include <stddef.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,9 @@
 #include <unistd.h>
 
 #define SESSION_DIR_SIZE 4096
+
+_Static_assert(offsetof(Rwkv7StateHeader, history_base) == RWKV7_STATE_HEADER_V2_SIZE,
+               "version 2 header size");
 
 int rwkv7_session_state_path(
     uint64_t session_id, char *path, size_t path_size
@@ -33,10 +37,12 @@ static int state_header(
         return -1;
     }
     memset(header, 0, sizeof(*header));
-    memcpy(header->magic, "RWKVST02", 8);
+    memcpy(header->magic, "RWKVST03", 8);
     header->version = RWKV7_SESSION_STATE_VERSION;
     header->header_size = sizeof(*header);
     header->seen_tokens = state->seen_tokens;
+    header->history_epoch = state->history_epoch;
+    header->history_base = state->history_base;
     header->hidden_size = config->hidden_size;
     header->num_heads = config->num_heads;
     header->head_dim = config->head_dim;
@@ -131,7 +137,8 @@ int rwkv7_session_state_load(
         return -1;
     }
     Rwkv7StateHeader expected, actual;
-    if (read_all(descriptor, &actual, sizeof(actual)) != 0) {
+    memset(&actual, 0, sizeof(actual));
+    if (read_all(descriptor, &actual, RWKV7_STATE_HEADER_V2_SIZE) != 0) {
         close(descriptor);
         return -1;
     }
@@ -141,14 +148,28 @@ int rwkv7_session_state_load(
                 "start a new session.\n");
         return -1;
     }
+    /* Version 2 ends before history_base; it never reset a history, so the base is zero. */
+    int version2 = memcmp(actual.magic, "RWKVST02", 8) == 0 &&
+                   actual.version == 2 &&
+                   actual.header_size == RWKV7_STATE_HEADER_V2_SIZE;
+    if (!version2 &&
+        !(memcmp(actual.magic, "RWKVST03", 8) == 0 && actual.version == 3 &&
+          actual.header_size == sizeof(actual) &&
+          read_all(descriptor, &actual.history_base,
+                   sizeof(actual) - RWKV7_STATE_HEADER_V2_SIZE) == 0)) {
+        close(descriptor);
+        fprintf(stderr, "[RWKV7] Session state has an unknown format.\n");
+        return -1;
+    }
+    if (version2 && actual.history_epoch != 0) {
+        close(descriptor);
+        return -1;
+    }
     if (state_header(model, state, &expected) != 0) {
         close(descriptor);
         return -1;
     }
-    if (memcmp(actual.magic, expected.magic, 8) != 0 ||
-        actual.version != expected.version ||
-        actual.header_size != sizeof(actual) ||
-        actual.hidden_size != expected.hidden_size ||
+    if (actual.hidden_size != expected.hidden_size ||
         actual.num_heads != expected.num_heads ||
         actual.head_dim != expected.head_dim ||
         actual.num_layers != expected.num_layers ||
@@ -157,6 +178,7 @@ int rwkv7_session_state_load(
         actual.time_bytes != expected.time_bytes ||
         actual.wkv_bytes != expected.wkv_bytes ||
         actual.first_value_bytes != expected.first_value_bytes ||
+        actual.history_base > actual.seen_tokens ||
         memcmp(actual.aot_fingerprint, expected.aot_fingerprint,
                RWKV7_FINGERPRINT_SIZE) != 0) {
         close(descriptor);
@@ -198,6 +220,8 @@ int rwkv7_session_state_load(
         cursor += expected.wkv_bytes;
         memcpy(state->first_value, cursor, (size_t)expected.first_value_bytes);
         state->seen_tokens = actual.seen_tokens;
+        state->history_base = actual.history_base;
+        state->history_epoch = actual.history_epoch;
     } else {
         fprintf(stderr, "[RWKV7] Cannot read complete session state.\n");
     }
@@ -211,4 +235,33 @@ int rwkv7_session_state_remove(uint64_t session_id) {
             session_id, path, sizeof(path)
         ) != 0) return -1;
     return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+Rwkv7PositionResult rwkv7_session_position(
+    Rwkv7ModelState *state, int has_state,
+    uint64_t start_offset, uint64_t end_offset, uint32_t metadata_epoch,
+    uint64_t *processed
+) {
+    if (!state || !processed || start_offset > end_offset)
+        return RWKV7_POSITION_INCONSISTENT;
+    Rwkv7PositionResult result = RWKV7_POSITION_OK;
+    if (!has_state) {
+        /* A reset needs the state it was made from; a new session has neither. */
+        if (metadata_epoch != 0 || state->seen_tokens != 0)
+            return RWKV7_POSITION_INCONSISTENT;
+    } else if (state->history_epoch + 1u == metadata_epoch &&
+               state->history_epoch != UINT32_MAX) {
+        /* The frontend rewound the history; the state covered all of the old one. */
+        if (start_offset != 0) return RWKV7_POSITION_INCONSISTENT;
+        state->history_base = state->seen_tokens;
+        state->history_epoch = metadata_epoch;
+        result = RWKV7_POSITION_RESET_ADOPTED;
+    } else if (state->history_epoch != metadata_epoch) {
+        return RWKV7_POSITION_INCONSISTENT;
+    }
+    if (state->seen_tokens < state->history_base ||
+        state->seen_tokens - state->history_base > end_offset - start_offset)
+        return RWKV7_POSITION_INCONSISTENT;
+    *processed = start_offset + (state->seen_tokens - state->history_base);
+    return result;
 }

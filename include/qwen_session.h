@@ -60,8 +60,13 @@ typedef struct {
     /* Access these fields through session helpers, under metadata flock. */
     uint32_t backend_pid;
     char backend_kv_path[QWEN_SESSION_KV_PATH_SIZE];
-    /* Preserve the trailing padding in the version 3 layout. */
-    uint32_t reserved;
+    /*
+     * Counts history resets of a recurrent session. A reset rewinds the history
+     * to the new prompt once the engine's saved state already covers everything
+     * before it. It occupies the padding of the version 3 layout, which older
+     * writers leave zero, so the metadata version is unchanged.
+     */
+    _Atomic uint32_t history_epoch;
     char model[QWEN_SESSION_MODEL_SIZE];
     char precision[QWEN_SESSION_PRECISION_SIZE];
 } QwenSessionMetadata;

@@ -37,6 +37,9 @@ typedef struct Rwkv7ModelState {
     float *wkv;
     float *first_value;
     uint64_t seen_tokens;
+    /* Tokens the state absorbed before history offset 0; see rwkv7_session.h. */
+    uint64_t history_base;
+    uint32_t history_epoch;
 } Rwkv7ModelState;
 
 typedef struct Rwkv7TimeMixWeights {

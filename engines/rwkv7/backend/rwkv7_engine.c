@@ -132,14 +132,18 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[RWKV7] Ready for session %016llX.\n",
             (unsigned long long)session_id);
 
-    uint64_t processed = atomic_load_explicit(
-        &session.metadata->start_offset, memory_order_acquire
-    ) + state->seen_tokens;
-    uint64_t persisted_end = atomic_load_explicit(
-        &session.metadata->end_offset, memory_order_acquire
-    );
-    if (processed > persisted_end) {
-        fprintf(stderr, "[RWKV7] Persisted recurrent state is ahead of history.\n");
+    uint64_t processed = 0;
+    if (rwkv7_session_position(
+            state, loaded == 0,
+            atomic_load_explicit(&session.metadata->start_offset,
+                                 memory_order_acquire),
+            atomic_load_explicit(&session.metadata->end_offset,
+                                 memory_order_acquire),
+            atomic_load_explicit(&session.metadata->history_epoch,
+                                 memory_order_acquire),
+            &processed
+        ) == RWKV7_POSITION_INCONSISTENT) {
+        fprintf(stderr, "[RWKV7] Saved state does not match the session history.\n");
         return 1;
     }
     int result = 0;
@@ -176,6 +180,20 @@ int main(int argc, char **argv) {
         uint64_t end = atomic_load_explicit(
             &session.metadata->end_offset, memory_order_acquire
         );
+        /* The input frontend may have reset the history to this prompt. */
+        if (rwkv7_session_position(
+                state, 1,
+                atomic_load_explicit(&session.metadata->start_offset,
+                                     memory_order_acquire),
+                end,
+                atomic_load_explicit(&session.metadata->history_epoch,
+                                     memory_order_acquire),
+                &processed
+            ) == RWKV7_POSITION_INCONSISTENT) {
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            release_owner(&session, backend_owner);
+            continue;
+        }
         if (frame.history_offset != processed ||
             frame.history_offset > UINT64_MAX - frame.token_count ||
             frame.history_offset + frame.token_count != end ||
