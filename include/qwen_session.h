@@ -12,6 +12,8 @@
 #define QWEN_SESSION_DEFAULT_ID UINT64_C(1001)
 #define QWEN_SESSION_METADATA_VERSION 4u
 #define QWEN_SESSION_KV_PATH_SIZE 128
+/* A key/value cache with this file name is kept after a backend exits; see mamba_checkpoint.h. */
+#define QWEN_SESSION_PERSISTENT_KV_NAME "attention.kv"
 #define QWEN_SESSION_MODEL_SIZE 64
 #define QWEN_SESSION_PRECISION_SIZE 32
 #define QWEN_SESSION_MODEL MOIRAE_MODEL_ID

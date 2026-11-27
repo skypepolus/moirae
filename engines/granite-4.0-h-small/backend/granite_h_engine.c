@@ -20,8 +20,20 @@
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
 
+/*
+ * MOIRAE_HISTORY_CHECKPOINT: a pure Mamba model that lets its history start over.
+ * MOIRAE_STATE_CHECKPOINT: a hybrid that only resumes from a checkpoint after a restart.
+ */
+#if defined(MOIRAE_HISTORY_CHECKPOINT) && defined(MOIRAE_STATE_CHECKPOINT)
+#error "A build either resets its history or only resumes from a checkpoint"
+#endif
+#if defined(MOIRAE_HISTORY_CHECKPOINT) || defined(MOIRAE_STATE_CHECKPOINT)
+#define GH_CHECKPOINT 1
+#endif
+
 int prepare_temp_kv_cache_path(uint64_t, char *, size_t);
 void *create_temp_kv_cache(const char *, size_t, int *);
+void *map_persistent_kv_cache(const char *, size_t, int *);
 int setup_uds_server(const char *);
 int server_receive_frame(int, UDSControlFrame *);
 int connect_uds(const char *);
@@ -474,7 +486,7 @@ static uint32_t next_token(State *s) {
     return *(uint32_t *)gh_metal_contents(s->token);
 }
 
-#ifdef MOIRAE_HISTORY_CHECKPOINT
+#ifdef GH_CHECKPOINT
 /* A pure Mamba2 model has only its recurrent state; see include/mamba_checkpoint.h. */
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -516,14 +528,14 @@ static int write_all(int descriptor, const void *data, size_t size) {
 }
 
 /* Replaces <session>/mamba.state atomically, so a reader sees a whole checkpoint or the old one. */
-static int checkpoint_save(uint64_t id, uint32_t epoch, uint64_t covers_end,
+static int checkpoint_save(uint64_t id, uint32_t epoch, uint64_t covers_end, uint32_t flags,
                            const uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE],
                            const void *ssm, size_t ssm_bytes, const void *conv, size_t conv_bytes) {
     char path[4096], temporary[4112];
     if (mamba_checkpoint_path(id, path, sizeof(path)) != 0 ||
         snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", path, (long)getpid()) >= (int)sizeof(temporary)) return -1;
     MambaCheckpointHeader header = {.version = MAMBA_CHECKPOINT_VERSION, .header_size = sizeof(header),
-                                    .epoch = epoch, .covers_end = covers_end,
+                                    .epoch = epoch, .flags = flags, .covers_end = covers_end,
                                     .ssm_bytes = ssm_bytes, .conv_bytes = conv_bytes};
     memcpy(header.magic, "MAMBAST1", 8);
     memcpy(header.fingerprint, fingerprint, sizeof(header.fingerprint));
@@ -565,15 +577,22 @@ static int checkpoint_load(uint64_t id, const MambaCheckpointHeader *header,
     return result ? -1 : 0;
 }
 
-/* The history is checkpointed once it holds this many tokens. */
+/* How much history may pass between checkpoints. */
 static uint64_t checkpoint_threshold(const QwenSession *session) {
     const char *configured = getenv("MOIRAE_HISTORY_CHECKPOINT_TOKENS");
     char *rest = NULL;
     unsigned long long value = configured ? strtoull(configured, &rest, 10) : 0;
     if (configured && rest != configured && !*rest && value > 0) return value;
+#ifdef MOIRAE_STATE_CHECKPOINT
+    /* A restart replays at most this much: seconds of prefill, against a few hundred MB of state to write. */
+    (void)session;
+    uint64_t interval = GH_CONTEXT / 4;
+    return interval > 8192 ? 8192 : interval < 512 ? 512 : interval;
+#else
     uint64_t capacity = atomic_load(&session->metadata->history_capacity);
     uint64_t limit = session->metadata->context_limit;
     return (capacity < limit ? capacity : limit) / 2;
+#endif
 }
 #endif
 
@@ -621,9 +640,22 @@ int main(int argc, char **argv) {
     /* Only attention layers keep a per-token cache; a model without any gets a token one. */
     size_t cache_bytes = (size_t)GH_ATTENTION_LAYERS * GH_CONTEXT * GH_KV_CACHE_VALUES * sizeof(uint16_t);
     if (!cache_bytes) cache_bytes = PAGE_SIZE_BYTES;
-    if (prepare_temp_kv_cache_path(id, cache_path, sizeof(cache_path)) ||
-        qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
-    void *cache_map = create_temp_kv_cache(cache_path, cache_bytes, &created);
+    /* A hybrid that checkpoints keeps its cache in the session directory, so a checkpoint can name it. */
+    int kv_persistent = 0, kv_reused = 0;
+#ifdef MOIRAE_STATE_CHECKPOINT
+    kv_persistent = GH_ATTENTION_LAYERS > 0 && mamba_checkpoint_kv_path(id, cache_path, sizeof(cache_path)) == 0;
+    if (GH_ATTENTION_LAYERS > 0 && !kv_persistent)
+        fprintf(stderr, TAG " The session path is too long to keep the cache there; restarts will replay the history.\n");
+#endif
+    void *cache_map = NULL;
+    if (kv_persistent) {
+        if (qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
+        cache_map = map_persistent_kv_cache(cache_path, cache_bytes, &kv_reused);
+    } else {
+        if (prepare_temp_kv_cache_path(id, cache_path, sizeof(cache_path)) ||
+            qwen_session_set_backend_info(&session, (uint32_t)getpid(), cache_path)) return 1;
+        cache_map = create_temp_kv_cache(cache_path, cache_bytes, &created);
+    }
     if (!cache_map) return 1;
     State s = {.weights = gh_metal_bind(weight_map, weight_size), .cache = gh_metal_bind(cache_map, cache_bytes),
                .model = &model};
@@ -688,30 +720,41 @@ int main(int argc, char **argv) {
     fflush(stdout);
     uint64_t processed = atomic_load(&session.metadata->start_offset), start = processed;
     uint32_t sequence = 0; int result = 0;
-#ifdef MOIRAE_HISTORY_CHECKPOINT
+#ifdef GH_CHECKPOINT
     uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
     checkpoint_fingerprint(weight_map, weight_size, precision, fingerprint);
     const size_t conv_bytes = (size_t)GH_MAMBA_LAYERS * GH_MAMBA_CONV_DIM * (GH_MAMBA_TAPS - 1) * h;
     uint32_t epoch = atomic_load(&session.metadata->history_epoch);
     const uint64_t threshold = checkpoint_threshold(&session);
+    /* Where the checkpoint on disk ends, and whether there is one worth keeping when this backend exits. */
+    uint64_t saved_end __attribute__((unused)) = 0;  /* read by the hybrids' interval only */
+    int checkpoint_kept = 0;
     {
         /* Resume from the saved state instead of replaying the history; after a reset it is the only way. */
         MambaCheckpointHeader saved;
         uint64_t end = atomic_load(&session.metadata->end_offset);
         int found = mamba_checkpoint_read_header(id, &saved) == 0 &&
                     !memcmp(saved.fingerprint, fingerprint, sizeof(fingerprint));
-        int usable = found && start == 0 && (saved.epoch + 1 == epoch || (saved.epoch == epoch && saved.covers_end <= end));
+        /* A hybrid's state is only usable together with the cache file it was written beside. */
+        int usable = found && start == 0 && (saved.epoch + 1 == epoch || (saved.epoch == epoch && saved.covers_end <= end)) &&
+                     (GH_ATTENTION_LAYERS == 0 || (kv_persistent && kv_reused && (saved.flags & MAMBA_CHECKPOINT_HAS_KV)));
         int loaded = usable && checkpoint_load(id, &saved, gh_metal_contents(s.ssm_state), ssm_bytes,
                                                gh_metal_contents(s.conv_state), conv_bytes) == 0;
         if (loaded) {
             processed = saved.epoch == epoch ? saved.covers_end : 0;
             sequence = (uint32_t)processed;
+            saved_end = saved.covers_end;
+            checkpoint_kept = 1;
             printf(TAG " Resumed from a saved state covering %llu tokens (history epoch %u).\n",
                    (unsigned long long)processed, epoch);
-        } else if (epoch > 0 || (found && saved.epoch == epoch && saved.covers_end > end)) {
+        }
+#ifdef MOIRAE_HISTORY_CHECKPOINT
+        else if (epoch > 0 || (found && saved.epoch == epoch && saved.covers_end > end)) {
             fprintf(stderr, TAG " The history was reset but its saved state is missing or does not match.\n");
             return 1;
-        } else if (usable) {
+        }
+#endif
+        else if (usable) {
             /* A load that failed may have written part of the state; replaying the history needs it zero.
              * Without a load attempt the buffers are untouched and still zero. */
             memset(gh_metal_contents(s.ssm_state), 0, ssm_bytes);
@@ -821,13 +864,26 @@ int main(int argc, char **argv) {
         }
         if (out >= 0) close(out);
         clock_gettime(CLOCK_MONOTONIC, &generation_end);
-#ifdef MOIRAE_HISTORY_CHECKPOINT
+#ifdef GH_CHECKPOINT
         /* Before the session is released, so a prompt that finds the checkpoint may rely on it. */
-        if (!result && processed == atomic_load(&session.metadata->end_offset) && processed - start >= threshold) {
+#ifdef MOIRAE_STATE_CHECKPOINT
+        int checkpoint_due = processed >= saved_end + threshold && (GH_ATTENTION_LAYERS == 0 || kv_persistent);
+#else
+        int checkpoint_due = processed - start >= threshold;
+#endif
+        if (!result && processed == atomic_load(&session.metadata->end_offset) && checkpoint_due) {
             gh_metal_wait();
-            if (checkpoint_save(id, epoch, processed, fingerprint, gh_metal_contents(s.ssm_state), ssm_bytes,
-                                gh_metal_contents(s.conv_state), conv_bytes) != 0)
-                fprintf(stderr, TAG " Cannot save the recurrent state; the history will keep growing.\n");
+            /* The cache reaches the disk before the state that names it. */
+            int cache_written = !kv_persistent || msync(cache_map, cache_bytes, MS_SYNC) == 0;
+            if (cache_written &&
+                checkpoint_save(id, epoch, processed, kv_persistent ? MAMBA_CHECKPOINT_HAS_KV : 0, fingerprint,
+                                gh_metal_contents(s.ssm_state), ssm_bytes,
+                                gh_metal_contents(s.conv_state), conv_bytes) == 0) {
+                saved_end = processed;
+                checkpoint_kept = 1;
+            } else {
+                fprintf(stderr, TAG " Cannot save the recurrent state; the history is kept and a restart replays it.\n");
+            }
         }
 #endif
         atomic_store(&session.metadata->status, sequence >= GH_CONTEXT ? QWEN_SESSION_CONTEXT_FULL : QWEN_SESSION_READY);
@@ -856,6 +912,10 @@ int main(int argc, char **argv) {
     }
     close(server); unlink(backend_path); qwen_session_set_backend_info(&session, 0, ""); qwen_session_close(&session); close(lock);
     if (created) unlink(cache_path);
+#ifdef GH_CHECKPOINT
+    /* Without a checkpoint the file is useless to a restart, and it may be gigabytes. */
+    if (kv_persistent && !checkpoint_kept) unlink(cache_path);
+#endif
     munmap(weight_map, weight_size);
     if (s.dump) fclose(s.dump);
     return result;

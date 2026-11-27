@@ -257,8 +257,40 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
 * [x] **Recurrent models: history reset instead of compaction**: transformers
   keep memory compaction; recurrent models rewind their history once a saved
   state covers it. Both are done for **RWKV-7** and **Mamba-Codestral**
-  (pure Mamba2). Granite-H, Zamba2 and Jamba also keep a growing attention
-  cache, so they still need compaction or a KV dump.
+  (pure Mamba2). Granite-H, Zamba2 and Jamba also keep an attention cache the
+  size of the context window, so a reset would gain nothing for them; they get
+  compaction and a restart checkpoint instead (next item).
+* [x] **Hybrids (Granite-H, Zamba2, Jamba): compaction and a restart checkpoint**: their few
+  attention layers keep a key/value cache as large as the context window (about 16 KB a token
+  for Granite-H and Jamba, about 370 KB for Zamba2, whose window is only 4,096 tokens), and the
+  session history is created at that same size, so starting the history over cannot extend
+  a chat. What they get instead:
+  - *Compaction* is the gateway's, as for transformers. It already covered ChatML and
+    Granite-H templates; Zamba2's template (`chatml_no_system`, which renders a system message
+    like ChatML) now qualifies too, and so does Kanana's. Jamba is a base model with no chat
+    turns, and Codestral's template folds a system message into the user turn, so neither
+    qualifies. A live Zamba2 chat with a 512-token budget compacted at turn 6 and still
+    answered a question about turn 1 from the summary.
+  - *A restart checkpoint*, built with `-DMOIRAE_STATE_CHECKPOINT=1` (backends of the three
+    hybrids only; their frontends never reset a history). The backend keeps its cache in
+    `<session>/attention.kv` and, once the history has grown by an interval since the last
+    checkpoint (`MOIRAE_HISTORY_CHECKPOINT_TOKENS`; by default a quarter of the context
+    window, clamped to 512–8,192 tokens), flushes that file and then writes `mamba.state`
+    (`MAMBA_CHECKPOINT_HAS_KV` in its `flags`). A restarted backend that finds both, with a
+    matching fingerprint and a cache of the right size, resumes at `covers_end` and prefills
+    only what came after; otherwise it replays the history as before. The cache only grows,
+    so positions below `covers_end` stay valid, and the order (cache first, state second)
+    makes a crash between them harmless. The file is removed when a backend exits with no
+    checkpoint, and a leftover one after a crash is accepted by the session layer (it still
+    refuses any other stale cache).
+  - Exact: `tests/test_hybrid_checkpoint.py` gives each hybrid a restart before every turn,
+    with a graceful exit and with `SIGKILL`, and the token history equals that of one backend
+    that never restarts. A replay is deliberately not the reference: it batches the earlier
+    tokens differently, and on Granite-H a near-tied logit then changes a greedy token.
+  - Cost: a checkpoint writes the Mamba state (151 MB for Granite-H, 148 MB for Zamba2, 15 MB
+    for Jamba) plus the cache pages written since the last one, a fraction of a second every
+    interval.
+* [x] **Recurrent models: details of the reset**
   - *RWKV-7* saves its state (about 13 MB) after every reply. When the history
     holds at least half its capacity (`MOIRAE_RWKV7_HISTORY_RESET_TOKENS`
     overrides the threshold) the input frontend writes the next prompt at

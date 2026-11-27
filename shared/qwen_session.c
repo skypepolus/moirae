@@ -492,13 +492,18 @@ int qwen_session_claim_backend(uint64_t session_id, QwenSession* session, uint32
     if (old_path[0]) {
         struct stat st;
         if (lstat(old_path, &st) == 0) {
-            fprintf(stderr, "[Backend] Previous KV cache remains at %s; remove it before restarting.\n",
-                    old_path);
-            close(fd);
-            flock(session->metadata_fd, LOCK_UN);
-            return -1;
-        }
-        if (errno != ENOENT) {
+            /* A backend that died left a persistent cache on purpose; a checkpoint may still name it. */
+            const char* name = strrchr(old_path, '/');
+            if (name && strcmp(name + 1, QWEN_SESSION_PERSISTENT_KV_NAME) == 0) {
+                fprintf(stderr, "[Session] Keeping the key/value cache of a backend that did not exit cleanly.\n");
+            } else {
+                fprintf(stderr, "[Backend] Previous KV cache remains at %s; remove it before restarting.\n",
+                        old_path);
+                close(fd);
+                flock(session->metadata_fd, LOCK_UN);
+                return -1;
+            }
+        } else if (errno != ENOENT) {
             perror("[Session] Failed to inspect previous KV cache");
             close(fd);
             flock(session->metadata_fd, LOCK_UN);

@@ -931,21 +931,21 @@ $$($(1)_FP16)/granite_h_kernels_metal4.metallib: $$(GRANITE_H_KERNEL_DEPS) | $$(
 	xcrun -sdk macosx metal -std=metal4.0 -DGH_METAL4 -O3 $(3) -I./include -I./shared/kernels -c $$< -o $$($(1)_FP16)/granite_h_metal4.air
 	xcrun -sdk macosx metallib $$($(1)_FP16)/granite_h_metal4.air -o $$@
 
-$$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) \
+$$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) include/mamba_checkpoint.h \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
 		$$($(1)_FP16)/granite_h_kernels.metallib \
 		$$($(1)_FP16)/granite_h_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
-	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
 
 # The Q8_0 and Q4_K_M backends are the same program with another default weight
 # directory; they load the kernels built for FP16, which include the others.
 $$($(1)_DIR)/q8_0/$(1)_backend: $$($(1)_FP16)/$(1)_backend
 	mkdir -p $$($(1)_DIR)/q8_0
-	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -DGH_PRECISION=\"q8_0\" $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) -DGH_PRECISION=\"q8_0\" $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
 
 $$($(1)_DIR)/q4_k_m/$(1)_backend: $$($(1)_FP16)/$(1)_backend
 	mkdir -p $$($(1)_DIR)/q4_k_m
-	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) -DGH_PRECISION=\"q4_k_m\" $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) -DGH_PRECISION=\"q4_k_m\" $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
 
 $(1)_backend: $$($(1)_FP16)/$(1)_backend $$($(1)_DIR)/q8_0/$(1)_backend $$($(1)_DIR)/q4_k_m/$(1)_backend
 
@@ -995,6 +995,12 @@ $(eval $(call MAMBA_RULES,jamba,build/jamba-v0.1,-DGH_MODEL_JAMBA,$(SRC_GRANITE_
 	-DMOIRAE_MODEL_ID=\"jamba-v0.1\" -DMOIRAE_MODEL_AOT_ROOT=\"jamba-v0.1\" \
 	-DMOIRAE_CONTEXT_LIMIT=262144u -DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_JAMBA_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"jamba-v0.1\"))
+
+# Hybrids (with attention layers) resume from a checkpoint after a restart; only the backend
+# knows, because their frontends must not start the history over. See include/mamba_checkpoint.h.
+granite_h_BACKEND_FLAGS = -DMOIRAE_STATE_CHECKPOINT=1
+zamba2_BACKEND_FLAGS = -DMOIRAE_STATE_CHECKPOINT=1
+jamba_BACKEND_FLAGS = -DMOIRAE_STATE_CHECKPOINT=1
 
 test_granite_h_oracle: granite_h_all
 	python3 tests/test_greedy_oracle.py --engine granite-h

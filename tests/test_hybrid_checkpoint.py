@@ -1,0 +1,201 @@
+"""Hybrid models (Mamba and attention layers) resume from a checkpoint after a restart.
+
+The backend keeps its key/value cache in <session>/attention.kv and, every few
+thousand tokens, writes the recurrent state to <session>/mamba.state once the cache
+is on disk. A restarted backend resumes at that point instead of replaying the whole
+history. Resuming must change nothing: a conversation whose backend is restarted (or
+killed) before every turn must produce exactly the history of one backend that serves
+all of it. (A replay is not that reference: it batches the earlier tokens differently,
+and a near-tied logit can then change a greedy token.)
+
+Needs the built binaries (`make zamba2_all granite_h_all`) and Q4_K_M weights under
+~/.moirae; models that are not installed are skipped. Run from the moirae directory:
+
+    python3 tests/test_hybrid_checkpoint.py
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+MODELS = Path.home() / ".moirae" / "bin"
+ENGINES = {
+    "zamba2": dict(build="zamba2-7b-instruct", prefix="zamba2", weights="zamba2-7b-instruct"),
+    "granite-h": dict(build="granite-4.0-h-small", prefix="granite_h", weights="granite-4.0-h-small"),
+    "jamba": dict(build="jamba-v0.1", prefix="jamba", weights="jamba-v0.1"),
+}
+# Later turns depend on earlier ones, so a state or cache that lost its past answers differently.
+QUESTIONS = ["My name is Ada and my favorite color is green.", "I live in Paris.", "What is my name?",
+             "Where do I live?", "What is my favorite color?", "Say my name and my city."]
+INTERVAL = 40  # tokens between checkpoints; every prompt and reply is shorter, so most turns checkpoint
+END_OFFSET = 32  # byte offset of end_offset in context.meta
+
+
+def wait_until(condition, process, description, seconds=600, detail=None):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if process.poll() is not None and not condition():
+            raise AssertionError("%s exited before %s\n%s" % (Path(process.args[0]).name, description,
+                                                              detail() if detail else ""))
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for " + description)
+        time.sleep(0.05)
+
+
+class HybridCheckpointTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.home = Path(tempfile.mkdtemp(prefix="hc-", dir="/tmp"))  # Unix socket paths are short
+        (cls.home / ".moirae").mkdir()
+        for name in ("bin", "models", "weights"):
+            source = Path.home() / ".moirae" / name
+            if source.exists():
+                (cls.home / ".moirae" / name).symlink_to(source)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.home, ignore_errors=True)
+
+    def build(self, engine):
+        return ROOT / "build" / engine["build"]
+
+    def backend(self, engine):
+        return self.build(engine) / "q4_k_m" / (engine["prefix"] + "_backend")
+
+    def weights(self, engine):
+        return MODELS / engine["weights"] / "q4_k_m" / "granite_h_weights_aot.bin"
+
+    def environment(self, engine, interval):
+        env = dict(os.environ, HOME=str(self.home), MOIRAE_GRANITE_H_WEIGHTS=str(self.weights(engine)),
+                   MOIRAE_QWEN_MAX_GEN_TOKENS="16")
+        env.pop("MOIRAE_HISTORY_CHECKPOINT_TOKENS", None)
+        if interval:
+            env["MOIRAE_HISTORY_CHECKPOINT_TOKENS"] = str(interval)
+        return env
+
+    def tool(self, engine, name, *args, interval=0):
+        run = subprocess.run([str(self.build(engine) / (engine["prefix"] + "_" + name)), *args], cwd=ROOT,
+                             env=self.environment(engine, interval), capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, "%s failed:\n%s%s" % (name, run.stdout, run.stderr))
+        return run
+
+    def history(self, directory):
+        meta = (directory / "context.meta").read_bytes()
+        end = struct.unpack_from("<Q", meta, END_OFFSET)[0]
+        data = (directory / "history.tokens").read_bytes()[:end * 4]
+        return list(struct.unpack("<%dI" % end, data))
+
+    def turn(self, engine, identifier, directory, question, interval, crash, log):
+        env = self.environment(engine, interval)
+        output = subprocess.Popen(
+            [str(self.build(engine) / (engine["prefix"] + "_output_frontend")), "--session-id", identifier,
+             "--no-color"], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: output.poll() is None and output.kill())
+        deadline = time.monotonic() + 60
+        while not (directory / "output.sock").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        flags = [] if crash else ["--shutdown-on-complete"]
+        with open(log, "wb") as handle:
+            backend = subprocess.Popen([str(self.backend(engine)), "--session-id", identifier, *flags], cwd=ROOT,
+                                       env=env, stdout=handle, stderr=subprocess.STDOUT)
+            self.addCleanup(lambda: backend.poll() is None and backend.kill())
+            text = lambda: Path(log).read_text(errors="replace")  # noqa: E731
+            wait_until(lambda: "Ready: session" in text(), backend, "the backend to be ready", detail=text)
+            self.tool(engine, "input_frontend", "--session-id", identifier, "--prompt", question, interval=interval)
+            if crash:
+                wait_until(lambda: "Generation complete" in text(), backend, "the reply")
+                backend.kill()  # the reply and its checkpoint are done; nothing runs after this
+                backend.wait(timeout=60)
+                (directory / "backend.sock").unlink(missing_ok=True)
+            else:
+                self.assertEqual(backend.wait(timeout=600), 0, text())
+        output.terminate()
+        output.wait(timeout=60)
+        for name in ("backend.sock", "output.sock"):  # a killed process cannot remove its own socket
+            (directory / name).unlink(missing_ok=True)
+        return text()
+
+    def conversation(self, engine, interval, crash):
+        identifier = self.tool(engine, "session_create").stdout.strip()
+        directory = self.home / ".moirae" / "session" / identifier
+        logs = [self.turn(engine, identifier, directory, question, interval, crash,
+                          str(self.home / ("%s-%d-%d-%s" % (engine["prefix"], interval, crash, number))))
+                for number, question in enumerate(QUESTIONS)]
+        return directory, self.history(directory), logs
+
+    def persistent(self, engine):
+        """The history of one backend that serves the whole conversation: nothing is replayed or reloaded.
+
+        It is the right reference for a resume. A replay batches the earlier tokens differently, and on a
+        model with near-tied logits (Granite-H) that alone can change a greedy token.
+        """
+        identifier = self.tool(engine, "session_create").stdout.strip()
+        directory = self.home / ".moirae" / "session" / identifier
+        env = self.environment(engine, 0)
+        output = subprocess.Popen(
+            [str(self.build(engine) / (engine["prefix"] + "_output_frontend")), "--session-id", identifier,
+             "--no-color"], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: output.poll() is None and output.kill())
+        log = self.home / ("%s-persistent.log" % engine["prefix"])
+        with open(log, "wb") as handle:
+            backend = subprocess.Popen([str(self.backend(engine)), "--session-id", identifier], cwd=ROOT, env=env,
+                                       stdout=handle, stderr=subprocess.STDOUT)
+            self.addCleanup(lambda: backend.poll() is None and backend.kill())
+            text = lambda: log.read_text(errors="replace")  # noqa: E731
+            wait_until(lambda: "Ready: session" in text(), backend, "the backend to be ready", detail=text)
+            for number, question in enumerate(QUESTIONS, 1):
+                self.tool(engine, "input_frontend", "--session-id", identifier, "--prompt", question)
+                wait_until(lambda: text().count("Generation complete") >= number, backend, "the reply", detail=text)
+            history = self.history(directory)
+            backend.kill()
+            backend.wait(timeout=60)
+        output.kill()
+        output.wait(timeout=60)
+        return history
+
+    @staticmethod
+    def prefilled(log):
+        match = re.search(r"Prefill: (\d+) tokens", log)
+        return int(match.group(1)) if match else None
+
+    def check(self, name):
+        engine = ENGINES[name]
+        if not (self.backend(engine).exists() and self.weights(engine).exists()):
+            self.skipTest("needs the built %s backend and Q4_K_M weights" % name)
+        expected = self.persistent(engine)
+        self.assertGreater(len(expected), 100)
+        # Without checkpoints every restart replays the history and leaves no cache behind.
+        control_directory, _, control_logs = self.conversation(engine, 0, False)
+        self.assertFalse((control_directory / "attention.kv").exists(), "a cache with no checkpoint is removed")
+        self.assertFalse(any("Resumed" in log for log in control_logs))
+        for crash in (False, True):
+            with self.subTest(model=name, killed=crash):
+                directory, actual, logs = self.conversation(engine, INTERVAL, crash)
+                self.assertEqual(actual, expected)
+                self.assertTrue((directory / "mamba.state").exists())
+                self.assertTrue((directory / "attention.kv").exists())
+                resumed = [log for log in logs if "Resumed from a saved state" in log]
+                self.assertGreaterEqual(len(resumed), 3, logs)
+                # The last turn replays nothing but its own prompt, where the control replays all of it.
+                self.assertLess(self.prefilled(logs[-1]), self.prefilled(control_logs[-1]) // 2, logs[-1])
+
+    def test_zamba2_resumes_with_the_same_history(self):
+        self.check("zamba2")
+
+    def test_granite_h_resumes_with_the_same_history(self):
+        self.check("granite-h")
+
+    def test_jamba_resumes_with_the_same_history(self):
+        self.check("jamba")
+
+
+if __name__ == "__main__":
+    unittest.main()

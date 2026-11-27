@@ -43,6 +43,44 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
     return ptr;
 }
 
+/*
+ * Maps a key/value cache that outlives the backend. An existing file of exactly
+ * `size` bytes is kept and *reused is set; anything else is replaced by a fresh
+ * zero-filled one. Only the pages a session writes take disk space.
+ */
+void* map_persistent_kv_cache(const char* path, size_t size, int* reused) {
+    if (!path || !reused || size == 0) {
+        fprintf(stderr, "[KV] Invalid persistent cache path or size.\n");
+        return NULL;
+    }
+    *reused = 0;
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        perror("[KV] Failed to open persistent cache");
+        return NULL;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0) {
+        perror("[KV] Failed to inspect persistent cache");
+        close(fd);
+        return NULL;
+    }
+    if ((size_t)info.st_size == size) {
+        *reused = 1;
+    } else if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t)size) != 0) {
+        perror("[KV] Failed to size persistent cache");
+        close(fd);
+        return NULL;
+    }
+    void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) {
+        perror("[KV] Failed to map persistent cache");
+        return NULL;
+    }
+    return ptr;
+}
+
 void* create_shared_memory(const char* name, size_t size, int* fd_out) {
     int fd = shm_open(name, O_CREAT | O_RDWR, 0666);
     if (fd < 0) {

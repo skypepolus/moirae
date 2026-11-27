@@ -9,11 +9,21 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "qwen_session.h"
+
 /*
  * A pure Mamba2 session (no attention layers, so no key/value cache) keeps only
  * a fixed-size recurrent state. Once that state is saved, the tokens it absorbed
  * are a transcript and the history may start over; compaction is for models
  * whose cache grows with the context.
+ *
+ * A hybrid (Mamba and attention layers) also keeps a key/value cache that grows
+ * with the context, so the history cannot start over: the cache is as large as
+ * the context window. What a checkpoint can still give it is a fast restart. The
+ * backend keeps the cache in <session>/attention.kv, writes the file out, and
+ * only then writes mamba.state with MAMBA_CHECKPOINT_HAS_KV set; a restarted
+ * backend that finds both resumes at covers_end instead of replaying the whole
+ * history. The cache only ever grows, so positions below covers_end stay valid.
  *
  * The backend writes <session>/mamba.state when the history is half full. The
  * input frontend starts the history over at offset 0 only while that file covers
@@ -26,13 +36,14 @@
  */
 #define MAMBA_CHECKPOINT_VERSION 1u
 #define MAMBA_CHECKPOINT_FINGERPRINT_SIZE 32
+#define MAMBA_CHECKPOINT_HAS_KV 1u   /* flags: <session>/attention.kv holds the cache up to covers_end */
 
 typedef struct __attribute__((packed)) {
     char magic[8];             /* "MAMBAST1" */
     uint32_t version;
     uint32_t header_size;
     uint32_t epoch;
-    uint32_t reserved;
+    uint32_t flags;            /* MAMBA_CHECKPOINT_*; zero before hybrids were supported */
     uint64_t covers_end;       /* history offset the state has absorbed up to */
     uint64_t ssm_bytes;
     uint64_t conv_bytes;
@@ -43,6 +54,14 @@ static inline int mamba_checkpoint_path(uint64_t session_id, char *path, size_t 
     const char *home = getenv("HOME");
     if (!home || !home[0] || !path) return -1;
     int length = snprintf(path, size, "%s/.moirae/session/%016llX/mamba.state",
+                          home, (unsigned long long)session_id);
+    return length >= 0 && (size_t)length < size ? 0 : -1;
+}
+
+static inline int mamba_checkpoint_kv_path(uint64_t session_id, char *path, size_t size) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0] || !path) return -1;
+    int length = snprintf(path, size, "%s/.moirae/session/%016llX/" QWEN_SESSION_PERSISTENT_KV_NAME,
                           home, (unsigned long long)session_id);
     return length >= 0 && (size_t)length < size ? 0 : -1;
 }
