@@ -605,7 +605,7 @@ int main(int argc, char** argv) {
                 }
 
                 metal_dispatch_embed_batched(fstate.batched_hidden, fstate.mtl_weights_buffer,
-                                             model_weights.token_embd.offset, fstate.prompt_ids_buf,
+                                             model_weights.token_embd.offset, fstate.prompt_ids_buf, 0,
                                              chunk_tokens, 5120, model_weights.token_embd.ggml_type);
                 metal_barrier();
                 forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,

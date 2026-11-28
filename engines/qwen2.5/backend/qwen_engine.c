@@ -440,6 +440,16 @@ int main(int argc, char** argv) {
     }
     printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
 
+    /* A prompt's token IDs are read where they are, in the session's history file, when it can be bound
+     * as a Metal buffer (whole pages, which a context limit of any normal size gives). Otherwise each
+     * chunk is copied into prompt_ids_buf. */
+    void* history_buffer = NULL;
+    if (session.history_size % (size_t)getpagesize() == 0) {
+        history_buffer = metal_bind_buffer_no_copy(session.tokens, session.history_size);
+    }
+    printf("[Backend] Prompt token IDs are %s.\n",
+           history_buffer ? "read from the session history in place" : "copied for each pre-fill chunk");
+
 	// 5. Allocate Dynamic Activation Buffers in Metal Device Memory
 	fstate.hidden_state     = metal_allocate_buffer(5120 * sizeof(uint16_t));
 	fstate.norm_out         = metal_allocate_buffer(5120 * sizeof(uint16_t));
@@ -456,7 +466,7 @@ int main(int argc, char** argv) {
 	void* out_token_id      = metal_allocate_buffer(sizeof(uint32_t));
 
 	// Batched pre-fill buffers
-	fstate.prompt_ids_buf   = metal_allocate_buffer(MAX_PREFILL_TOKENS * sizeof(uint32_t));
+	fstate.prompt_ids_buf   = history_buffer ? NULL : metal_allocate_buffer(MAX_PREFILL_TOKENS * sizeof(uint32_t));
 	fstate.batched_hidden   = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
 	fstate.batched_norm     = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
 	fstate.batched_q        = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
@@ -472,7 +482,7 @@ int main(int argc, char** argv) {
     if (!fstate.hidden_state || !fstate.norm_out || !fstate.q_buf || !fstate.k_buf ||
         !fstate.v_buf || !fstate.attn_out || !fstate.proj_out || !fstate.gate_buf ||
         !fstate.up_buf || !fstate.mlp_inter || !fstate.down_buf || !logits ||
-        !out_token_id || !fstate.prompt_ids_buf || !fstate.batched_hidden ||
+        !out_token_id || (!history_buffer && !fstate.prompt_ids_buf) || !fstate.batched_hidden ||
         !fstate.batched_norm || !fstate.batched_q || !fstate.batched_k ||
         !fstate.batched_v || !fstate.batched_attn_out || !fstate.batched_proj_out ||
         !fstate.batched_gate || !fstate.batched_up || !fstate.batched_mlp_inter ||
@@ -601,14 +611,20 @@ int main(int argc, char** argv) {
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
                 metal_enable_cpu_weight_pipeline(chunk_tokens);
 #endif
-                uint32_t* prompt_ids =
-                    (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
-                for (uint32_t i = 0; i < chunk_tokens; i++) {
-                    prompt_ids[i] = session.tokens[processed_history_end + i];
+                void* ids_buffer = history_buffer;
+                uint64_t ids_offset = processed_history_end * sizeof(uint32_t);
+                if (!history_buffer) {
+                    uint32_t* prompt_ids =
+                        (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
+                    for (uint32_t i = 0; i < chunk_tokens; i++) {
+                        prompt_ids[i] = session.tokens[processed_history_end + i];
+                    }
+                    ids_buffer = fstate.prompt_ids_buf;
+                    ids_offset = 0;
                 }
 
                 metal_dispatch_embed_batched(fstate.batched_hidden, fstate.mtl_weights_buffer,
-                                             model_weights.token_embd.offset, fstate.prompt_ids_buf,
+                                             model_weights.token_embd.offset, ids_buffer, ids_offset,
                                              chunk_tokens, 5120, model_weights.token_embd.ggml_type);
                 metal_barrier();
                 forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,

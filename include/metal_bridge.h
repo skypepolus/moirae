@@ -62,6 +62,7 @@ void metal_dispatch_embed_batched(
     void* weights_metal_buf, 
     uint64_t w_offset, 
     void* prompt_ids_buf, 
+    uint64_t ids_offset,
     uint32_t prompt_tokens, 
     uint32_t dim,
     uint32_t weight_type

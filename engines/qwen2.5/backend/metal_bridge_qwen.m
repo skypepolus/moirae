@@ -240,6 +240,7 @@ void metal_dispatch_embed_batched(
     void* weights_metal_buf, 
     uint64_t w_offset, 
     void* prompt_ids_buf, 
+    uint64_t ids_offset,
     uint32_t prompt_tokens, 
     uint32_t dim,
     uint32_t weight_type
@@ -248,7 +249,7 @@ void metal_dispatch_embed_batched(
     [active_encoder setComputePipelineState:pso_embed_batched];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids_buf offset:ids_offset atIndex:2];
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&prompt_tokens length:sizeof(uint32_t) atIndex:4];
     if (qwen_weight_uses_type_arg) {
