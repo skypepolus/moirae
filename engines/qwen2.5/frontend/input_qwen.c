@@ -83,6 +83,10 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_ZAMBA2, prompt);
+#elif MOIRAE_QWEN3_5_CHAT_TEMPLATE
+    /* Qwen3.8: the reasoning-effort system turn, then the user turn and an opened <think> block. */
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
+            MOIRAE_CHAT_TEMPLATE_QWEN3_5, prompt);
 #elif MOIRAE_DEVSTRAL_CHAT_TEMPLATE
     /* Devstral 2 (Tekken): the chat template's default system prompt, then [INST] user text [/INST]. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
