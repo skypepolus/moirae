@@ -36,11 +36,37 @@ static const ControlToken control_tokens[] = {
     {NULL, 0},
 };
 
+/* control_token_lengths[i] is strlen(control_tokens[i].text). */
+static const size_t control_token_lengths[] = {
+    13u,
+    12u,
+    10u,
+    20u,
+    18u,
+    13u,
+    11u,
+    14u,
+    12u,
+    16u,
+    14u,
+    14u,
+    13u,
+    13u,
+    11u,
+    12u,
+    14u,
+    14u,
+    14u,
+    11u,
+    13u,
+    12u,
+};
+
 uint32_t control_tokenize(const char* text, int text_len) {
-    for (const ControlToken* token = control_tokens; token->text; token++) {
-        if ((int)strlen(token->text) == text_len &&
-            memcmp(text, token->text, (size_t)text_len) == 0) {
-            return token->token_id;
+    for (size_t i = 0; control_tokens[i].text; i++) {
+        if (control_token_lengths[i] == (size_t)text_len &&
+            memcmp(text, control_tokens[i].text, (size_t)text_len) == 0) {
+            return control_tokens[i].token_id;
         }
     }
     return 0;
