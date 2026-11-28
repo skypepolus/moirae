@@ -899,6 +899,15 @@ $(eval $(call DENSE_RULES,qwen_72b,GRANITE_QWEN_72B,build/qwen2.5/72b,qwen72,$(S
 	-DMOIRAE_CONTEXT_LIMIT=32768u -DMOIRAE_RMS_NORM_EPS=1e-6f \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"qwen\" -DMOIRAE_SESSION_LINK_SIZE=\"72b\"))
 
+# Devstral 2 (123B). Its Q4_K_M weights are about 71 GiB and the KV cache, reserved up front, is
+# 0.34 MiB per token, so 65536 tokens (22 GiB) fit in the 107 GiB the GPU can bind on a 128 GB Mac and
+# 131072 (44 GiB) do not. -B is needed to rebuild after changing the variable.
+DEVSTRAL_123B_CONTEXT ?= 65536
+$(eval $(call DENSE_RULES,devstral_123b,GRANITE_DEVSTRAL_123B,build/devstral-2-123b-instruct-2512,devstral,$(SRC_GRANITE)/frontend/devstral_tokens.c,\
+	-DMOIRAE_MODEL_ID=\"devstral-2-123b-instruct-2512\" -DMOIRAE_MODEL_AOT_ROOT=\"devstral-2-123b-instruct-2512\" \
+	-DMOIRAE_CONTEXT_LIMIT=$(DEVSTRAL_123B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX -DMOIRAE_DEVSTRAL_CHAT_TEMPLATE=1 \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"devstral-2-123b-instruct-2512\"))
 .PHONY: test_granite_8b_oracle test_granite_30b_oracle
 
 granite_all: granite_8b_all granite_30b_all
@@ -1098,7 +1107,7 @@ $(eval $(call BITNET_RULES,falcon3,falcon3-10b-instruct-1.58bit,BN_MODEL_FALCON3
 # Requantizes an FP16 AOT weight file as a Q4_K_M-style mix of Q4_K and Q6_K.
 build/moirae_quantize: tools/moirae_quantize.c include/shm_ipc_protocol.h
 	mkdir -p build
-	$(CC) -Wall -O3 -I./include -isysroot $(SDKROOT) $< -o $@
+	$(CC) -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) $< -o $@
 
 moirae_quantize: build/moirae_quantize
 .PHONY: moirae_quantize
@@ -1116,7 +1125,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 # and precision. Needs each model's weights and oracles; whatever is missing is
 # reported as skipped.
 models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
-	granite_all r1_llama_70b_all qwen_72b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
+	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
 	rwkv7_all
 
 .PHONY: rwkv7_weights

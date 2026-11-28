@@ -6,6 +6,8 @@
 #include "granite_config.h"
 #include "qwen_precision.h"
 
+_Static_assert(GRANITE_LAYERS <= QWEN_MAX_LAYERS, "QwenModelWeights has no room for every layer");
+
 static int is_matrix_weight(const char* name) {
     static const char* const layer_weights[] = {
         "attn_q.weight",

@@ -120,6 +120,7 @@ all five native greedy oracle cases.
 | Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
 | Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
+| Devstral 2 123B | dense GQA, YaRN | `granite-4.2` | `devstral_123b_all` | Q4_K_M | 64K (build option) |
 | DeepSeek-V2-Lite-Chat | latent attention (MLA), experts | `deepseek-v2-lite-chat` | `deepseek_v2_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Kanana-2 30B | MLA, experts | `kanana-2-30b-a3b` | `kanana_all` | FP16, Q8_0, Q4_K_M | 32K |
 | Granite 4.0 H Small | Mamba 2 + attention, experts | `granite-4.0-h-small` | `granite_h_all` | FP16, Q8_0, Q4_K_M | 131K |
@@ -177,7 +178,7 @@ Ananke is checked out beside it as `../ananke`.
          backend/             # Engine and Objective-C Metal bridge
          kernels/             # common/, fp16/, q8_0/, q4_k_m/
      deepseek-r1-distill-qwen-32b/   # DeepSeek-R1-Distill-Qwen-32B
-     granite-4.2/             # Dense GQA: Granite 4.2, R1-Distill-Llama-70B, Qwen 2.5 72B
+     granite-4.2/             # Dense GQA: Granite 4.2, R1-Distill-Llama-70B, Qwen 2.5 72B, Devstral 2 123B
      deepseek-v2-lite-chat/   # MLA + experts
      kanana-2-30b-a3b/        # MLA + experts
      granite-4.0-h-small/     # Mamba: Granite 4.0 H, Codestral, Zamba2, Jamba
@@ -863,6 +864,53 @@ Checked against Hugging Face FP16 greedy decoding (`--engine qwen
 full (9 tokens through EOS, 24 and 24); Q4_K_M matches two in full and 23 of
 24 tokens on the third, where the reference's margin is 0.25. As for the
 70B, there is no long-prompt reference and no FP16 run of the engine.
+
+## Devstral 2 123B (Q4_K_M, 64K)
+
+`mistralai/Devstral-2-123B-Instruct-2512` (Mistral's "Modified MIT" licence, which withholds the
+rights from companies with over $20 million in monthly revenue) runs on the same dense engine: 88 layers, hidden size 12,288, 96 query heads sharing 8
+key/value heads, MLP width 28,672 and a 131,072-token Tekken vocabulary. It needs two things the
+engine did not have:
+
+- **YaRN RoPE** (factor 64, original context 4,096, beta 4 and 1): pairs 23 and below keep their
+  frequency, pairs 31 and above are divided by 64, those between are blended, and cos and sin are
+  multiplied by 0.1 ln 64 + 1 = 1.4159. The frequencies agree with Transformers'
+  `Ministral3RotaryEmbedding` to 1e-7.
+- **FP8 weights.** The checkpoint stores `F8_E4M3` matrices with one BF16 `weight_scale_inv` each
+  (despite the name it multiplies: weight = FP8 value × scale). The converter dequantizes with it.
+
+```bash
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/devstral-2-123b-instruct-2512/tokenizer.json \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.2/frontend/devstral_tokens.c
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model devstral-123b \
+  --input-dir ~/.moirae/models/devstral-2-123b-instruct-2512 \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/fp16/qwen_weights_aot.bin
+make moirae_quantize devstral_123b_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/devstral-2-123b-instruct-2512/fp16/qwen_weights_aot.bin \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/q4_k_m/qwen_weights_aot.bin
+```
+
+Download the Hugging Face `model-*.safetensors` files (about 125 GB; the `consolidated-*` copy is not
+needed). Conversion takes about four minutes and needs 250 GB of disk for the FP16 intermediate, which
+can be deleted after quantizing (about six minutes). The Q4_K_M file is 74.9 GB (71.4 GiB mapped).
+
+The KV cache is reserved up front and costs 0.34 MiB per token, so the context is a build option:
+the default `DEVSTRAL_123B_CONTEXT=65536` reserves 22 GB, for 94.6 GiB in all on a 128 GB Mac. The
+full 262,144 tokens would need 88 GB of KV cache and does not fit; use
+`make -B devstral_123b_all DEVSTRAL_123B_CONTEXT=...` to change it.
+
+The prompt is `<s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT][INST]user[/INST]` with the chat template's long
+default system prompt (a coding-agent prompt) unless a system message replaces it. Generation stops
+at `</s>` (2), and the sampling default is the model's temperature 0.15.
+
+Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on
+the GPU and the rest read from disk, about two minutes per token): the 408 prompt tokens and the
+first three generated tokens match. That is all the reference evidence there is: three tokens, one
+prompt, and no long-context reference. The tokenizer (`make test_bpe_tokenizer`, 8,622 texts) and the
+chat template (against the model's own Jinja template) are checked separately.
 
 ## Granite 4.0 H Small (Mamba2 hybrid; FP16, Q8_0, Q4_K_M; 131K)
 

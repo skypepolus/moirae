@@ -83,6 +83,10 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     /* ChatML without a system turn; <|im_start|> is also the model's BOS. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_ZAMBA2, prompt);
+#elif MOIRAE_DEVSTRAL_CHAT_TEMPLATE
+    /* Devstral 2 (Tekken): the chat template's default system prompt, then [INST] user text [/INST]. */
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
+            MOIRAE_CHAT_TEMPLATE_DEVSTRAL, prompt);
 #elif MOIRAE_MISTRAL_CHAT_TEMPLATE
     /* Mistral v3 instruct layout: <s>[INST] user text [/INST]. The tokenizer puts
      * the space before the text; none follows it. */

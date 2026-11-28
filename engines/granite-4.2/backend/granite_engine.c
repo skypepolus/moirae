@@ -17,6 +17,11 @@
 #define DEFAULT_TEMPERATURE 0.6
 #define DEFAULT_TOP_P 0.95
 #define DEFAULT_TOP_K 0
+#elif defined(GRANITE_DEVSTRAL_123B)
+/* generation_config.json: temperature 0.15, no truncation. */
+#define DEFAULT_TEMPERATURE 0.15
+#define DEFAULT_TOP_P 1.0
+#define DEFAULT_TOP_K 0
 #elif defined(GRANITE_QWEN_72B)
 #define DEFAULT_TEMPERATURE 0.7
 #define DEFAULT_TOP_P 0.8

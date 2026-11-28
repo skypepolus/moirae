@@ -19,6 +19,10 @@ static inline float rope_frequency(float theta_base, uint d) {
     if (wavelength < context / high) return freq;
     float smooth = (context / wavelength - low) / (high - low);
     return (1.0f - smooth) * freq / factor + smooth * freq;
+#elif GRANITE_ROPE_YARN
+    /* YaRN: pairs up to LOW keep their frequency, pairs from HIGH on are divided by the factor. */
+    float keep = 1.0f - clamp((float(d) - GRANITE_YARN_LOW) / (GRANITE_YARN_HIGH - GRANITE_YARN_LOW), 0.0f, 1.0f);
+    return freq / GRANITE_YARN_FACTOR * (1.0f - keep) + freq * keep;
 #else
     return freq;
 #endif
@@ -89,8 +93,8 @@ kernel void qwen_rope(
 
     float freq = rope_frequency(theta_base, d);
     float angle = float(pos) * freq;
-    float cos_val = cos(angle);
-    float sin_val = sin(angle);
+    float cos_val = cos(angle) * GRANITE_ROPE_MSCALE;
+    float sin_val = sin(angle) * GRANITE_ROPE_MSCALE;
 
     if (gid.x < H_q) {
         uint base = gid.x * 128;
@@ -349,8 +353,8 @@ kernel void qwen_rope_batched(
 
     float freq = rope_frequency(theta_base, d);
     float angle = float(base_pos + ulong(t)) * freq;
-    float cos_val = cos(angle);
-    float sin_val = sin(angle);
+    float cos_val = cos(angle) * GRANITE_ROPE_MSCALE;
+    float sin_val = sin(angle) * GRANITE_ROPE_MSCALE;
 
     if (gid.x < H_q) {
         uint base = t * (H_q * 128) + gid.x * 128;

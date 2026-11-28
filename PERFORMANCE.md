@@ -492,6 +492,19 @@ all three in full; Q4_K_M matched two in full and 23 of 24 tokens on the
 third. Before the MLP was padded to a whole number of K-quant blocks (see the
 README), Q4_K_M produced one constant wrong token while Q8_0 was correct.
 
+### Devstral 2 123B (dense, Q4_K_M)
+
+Same engine, 64K context (22 GB of KV cache; 71.4 GiB of weights, 94.6 GiB in all). One run each on
+an M5 Max, sampling at the model's temperature of 0.15.
+
+| Prompt (tokens) | Prefill (tok/s) | Decode (tok/s) | Decode bandwidth |
+| ---: | ---: | ---: | ---: |
+| 408 | 29.7-38.3 (cold) | 5.1 | ~359 GB/s |
+| 1,422 new, 1,872 in context | 67.9 | 4.5 | ~316 GB/s |
+
+Decode is memory-bound at about 70 GB per token, as expected; the 408-token figure includes the
+first run's page-in of the weights.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted

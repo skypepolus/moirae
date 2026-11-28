@@ -30,11 +30,12 @@ typedef struct {
 } QwenLayerWeights;
 
 // Complete model weight registry
+#define QWEN_MAX_LAYERS 96
 typedef struct {
     TensorRef        token_embd;   // token_embd.weight
     TensorRef        output_norm;  // output_norm.weight
     TensorRef        lm_head;      // output.weight (or fallback to token_embd)
-    QwenLayerWeights layers[80];  /* the largest model on these engines; most use 64 or fewer */
+    QwenLayerWeights layers[QWEN_MAX_LAYERS];  /* the largest model on these engines (Devstral 2: 88) */
 } QwenModelWeights;
 
 // Metadata parser and offset resolver

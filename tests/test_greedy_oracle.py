@@ -60,6 +60,9 @@ ENGINES = {
     "qwen-72b": dict(build="build/qwen2.5/72b", prefix="qwen72",
                      backend="build/qwen2.5/72b/{precision}/qwen72_backend",
                      aot="qwen2.5/72b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "devstral-123b": dict(build="build/devstral-2-123b-instruct-2512", prefix="devstral",
+                          backend="build/devstral-2-123b-instruct-2512/{precision}/devstral_backend",
+                          aot="devstral-2-123b-instruct-2512", weights_env="MOIRAE_GRANITE_WEIGHTS"),
 }
 NEAR_TIE = 0.25
 # --all: every engine with the precisions it is built for. The first is the one
@@ -80,6 +83,7 @@ SUITE = {
     "jamba": ("q8_0", "q4_k_m"),
     "r1-llama-70b": ("q4_k_m",),
     "qwen-72b": ("q8_0", "q4_k_m"),
+    "devstral-123b": ("q4_k_m",),
     "bitnet": ("fp16",),
     "falcon3": ("fp16",),
 }
