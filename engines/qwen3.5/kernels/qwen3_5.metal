@@ -72,79 +72,120 @@ struct DeltaParams {
     float eps;    /* of the gated RMSNorm */
 };
 
-#define Q35_MAX_DIM 256
-
 /*
- * The gated delta rule for one value head per threadgroup, over `tokens` tokens in order, followed by the
- * gated RMSNorm of its output. The threadgroup has one thread per value column j (at least v_dim, a
- * multiple of 32, at most 256). Per token, with the head's key head kh = h / (v_heads / k_heads):
+ * The gated delta rule, in three kernels. Per token, with the value head h and its key head kh = h / (v_heads /
+ * k_heads), over the convolution output [tokens][q (k_heads * k_dim) | k | v (v_heads * v_dim)]:
  *
  *   q, k   = L2-normalized head of the convolution output (q also divided by sqrt(k_dim))
  *   g      = decay[h] * softplus(alpha + dt_bias[h]);  beta = sigmoid(beta_in)
- *   S      = S * exp(g)                     S is [k_dim, v_dim]; thread j owns column j
+ *   S      = S * exp(g)                     S is [k_dim, v_dim]
  *   delta  = (v - S^T k) * beta
  *   S      = S + k delta^T
  *   o      = S^T q
  *   out    = RMSNorm(o) * norm_weight * silu(z)
  *
- * `state` is stored column-major, [v_heads][v_dim][k_dim], so each thread streams one contiguous row.
- * The convolution output is [tokens][q (k_heads * k_dim) | k | v (v_heads * v_dim)].
+ * Only the update of S is a recurrence over the tokens. The normalizations of q and k and of o need nothing
+ * from the other tokens, so they run in kernels of their own with a threadgroup for every token and head,
+ * and the scan itself has no reduction to wait for.
  */
-kernel void q35_delta_rule(device half *out [[buffer(0)]], device float *state [[buffer(1)]],
-                           device const float *conv [[buffer(2)]], device const half *alpha [[buffer(3)]],
-                           device const half *beta_in [[buffer(4)]], device const half *z [[buffer(5)]],
-                           device const float *decay [[buffer(6)]], device const float *dt_bias [[buffer(7)]],
-                           device const float *norm_weight [[buffer(8)]], constant DeltaParams &p [[buffer(9)]],
-                           uint head [[threadgroup_position_in_grid]], uint j [[thread_position_in_threadgroup]],
-                           uint width [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                           uint simd_index [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float query[Q35_MAX_DIM], key[Q35_MAX_DIM], partial[8];
+
+/* q and k of every token and key head, normalized in place. */
+kernel void q35_delta_normalize(device float *conv [[buffer(0)]], constant DeltaParams &p [[buffer(1)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint2 local [[thread_position_in_threadgroup]],
+                                uint2 sizes [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                                uint simd_index [[simdgroup_index_in_threadgroup]]) {
+    const uint j = local.x, width = sizes.x;
+    threadgroup float partial[8];
+    const uint key_total = p.k_heads * p.k_dim, channels = 2 * key_total + p.v_heads * p.v_dim;
+    device float *frame = conv + (ulong)group.x * channels;
+    const uint query_at = group.y * p.k_dim + j, key_at = key_total + query_at;
+    const float q = j < p.k_dim ? frame[query_at] : 0.0f, k = j < p.k_dim ? frame[key_at] : 0.0f;
     const uint simd_count = (width + 31) / 32;
+    const float q_sum = group_sum(q * q, lane, simd_index, simd_count, partial);
+    const float k_sum = group_sum(k * k, lane, simd_index, simd_count, partial);
+    if (j < p.k_dim) {
+        frame[query_at] = q / sqrt(q_sum + 1e-6f) / sqrt(float(p.k_dim));
+        frame[key_at] = k / sqrt(k_sum + 1e-6f);
+    }
+}
+
+/*
+ * The recurrence for one value head per threadgroup, over `tokens` tokens in order, on normalized q and k.
+ * Two threads share each column j of the state (S^T row j: k_dim values, contiguous in `state`, stored
+ * [v_heads][v_dim][k_dim]) and keep their half of it in registers for all the tokens, trading their partial
+ * sums through a shuffle; the state is read once at the start and written once at the end. The result before
+ * its normalization, o, goes to raw[token][v_heads * v_dim]. QH, the float4s of a thread's half
+ * (k_dim / 8), is a template parameter: the instances are named q35_delta_scan_<QH>.
+ */
+template <uint QH>
+static inline void delta_scan_body(device float *raw, device float *state, device const float *conv,
+                                   device const half *alpha, device const half *beta_in, device const float *decay,
+                                   device const float *dt_bias, constant DeltaParams &p, uint head, uint tid) {
+    const uint j = tid / 2, offset = (tid % 2) * (4 * QH);
+    const bool live = j < p.v_dim;
     const uint key_total = p.k_heads * p.k_dim, value_total = p.v_heads * p.v_dim;
     const uint channels = 2 * key_total + value_total;
     const uint kh = head / (p.v_heads / p.k_heads);
-    const bool live = j < p.v_dim;
-    device float4 *row = (device float4 *)(state + ((ulong)head * p.v_dim + (live ? j : 0)) * p.k_dim);
-    const uint quads = p.k_dim / 4;
+    device float4 *row = (device float4 *)(state + ((ulong)head * p.v_dim + (live ? j : 0)) * p.k_dim + offset);
+    float4 s[QH];
+    for (uint i = 0; i < QH; i++) s[i] = row[i];
+    const float decay_head = decay[head], bias = dt_bias[head];
 
     for (uint t = 0; t < p.tokens; t++) {
         device const float *frame = conv + (ulong)t * channels;
-        float q = j < p.k_dim ? frame[kh * p.k_dim + j] : 0.0f;
-        float k = j < p.k_dim ? frame[key_total + kh * p.k_dim + j] : 0.0f;
-        float q_sum = group_sum(q * q, lane, simd_index, simd_count, partial);
-        float k_sum = group_sum(k * k, lane, simd_index, simd_count, partial);
-        if (j < p.k_dim) {
-            query[j] = q / sqrt(q_sum + 1e-6f) / sqrt(float(p.k_dim));
-            key[j] = k / sqrt(k_sum + 1e-6f);
+        device const float4 *query = (device const float4 *)(frame + kh * p.k_dim + offset);
+        device const float4 *key = (device const float4 *)(frame + key_total + kh * p.k_dim + offset);
+        const float forget = exp(decay_head * softplus(float(alpha[t * p.v_heads + head]) + bias));
+        const float beta = sigmoid(float(beta_in[t * p.v_heads + head]));
+        const float v = live ? frame[2 * key_total + head * p.v_dim + j] : 0.0f;
+        float memory = 0.0f;
+        for (uint i = 0; i < QH; i++) {
+            s[i] *= forget;
+            memory += dot(s[i], key[i]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+        memory += simd_shuffle_xor(memory, 1);
+        const float delta = (v - memory) * beta;
         float o = 0.0f;
-        if (live) {
-            float g = decay[head] * softplus(float(alpha[t * p.v_heads + head]) + dt_bias[head]);
-            float forget = exp(g);
-            float beta = sigmoid(float(beta_in[t * p.v_heads + head]));
-            float v = frame[2 * key_total + head * p.v_dim + j];
-            float memory = 0.0f;
-            for (uint i = 0; i < quads; i++) {
-                float4 s = row[i] * forget;
-                row[i] = s;
-                memory += dot(s, float4(key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]));
-            }
-            float delta = (v - memory) * beta;
-            for (uint i = 0; i < quads; i++) {
-                float4 s = row[i] + float4(key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]) * delta;
-                row[i] = s;
-                o += dot(s, float4(query[4 * i], query[4 * i + 1], query[4 * i + 2], query[4 * i + 3]));
-            }
+        for (uint i = 0; i < QH; i++) {
+            s[i] += key[i] * delta;
+            o += dot(s[i], query[i]);
         }
-        float o_sum = group_sum(o * o, lane, simd_index, simd_count, partial);
-        if (live) {
-            float scale = 1.0f / sqrt(o_sum / float(p.v_dim) + p.eps);
-            float gate = float(z[(ulong)t * value_total + head * p.v_dim + j]);
-            out[(ulong)t * value_total + head * p.v_dim + j] = half(o * scale * norm_weight[j] * silu(gate));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o += simd_shuffle_xor(o, 1);
+        if (live && offset == 0) raw[(ulong)t * value_total + head * p.v_dim + j] = o;
+    }
+    if (live)
+        for (uint i = 0; i < QH; i++) row[i] = s[i];
+}
+
+#define DELTA_SCAN_KERNEL(QH)                                                                                    \
+    kernel void q35_delta_scan_##QH(                                                                             \
+        device float *raw [[buffer(0)]], device float *state [[buffer(1)]], device const float *conv [[buffer(2)]], \
+        device const half *alpha [[buffer(3)]], device const half *beta_in [[buffer(4)]],                        \
+        device const float *decay [[buffer(5)]], device const float *dt_bias [[buffer(6)]],                      \
+        constant DeltaParams &p [[buffer(7)]], uint head [[threadgroup_position_in_grid]],                      \
+        uint tid [[thread_position_in_threadgroup]]) {                                                           \
+        delta_scan_body<QH>(raw, state, conv, alpha, beta_in, decay, dt_bias, p, head, tid);                     \
+    }
+
+DELTA_SCAN_KERNEL(16) /* Qwen3.8-27B: k_dim 128 */
+DELTA_SCAN_KERNEL(2)  /* the small test models: k_dim 16 */
+
+/* out = RMSNorm(o) * norm_weight * silu(z) for every token and value head; one threadgroup each. */
+kernel void q35_delta_output(device half *out [[buffer(0)]], device const float *raw [[buffer(1)]],
+                             device const half *z [[buffer(2)]], device const float *norm_weight [[buffer(3)]],
+                             constant DeltaParams &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                             uint2 local [[thread_position_in_threadgroup]], uint2 sizes [[threads_per_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]], uint simd_index [[simdgroup_index_in_threadgroup]]) {
+    const uint j = local.x, width = sizes.x;
+    threadgroup float partial[8];
+    const uint value_total = p.v_heads * p.v_dim;
+    const ulong at = (ulong)group.x * value_total + group.y * p.v_dim + j;
+    const float o = j < p.v_dim ? raw[at] : 0.0f;
+    const float o_sum = group_sum(o * o, lane, simd_index, (width + 31) / 32, partial);
+    if (j < p.v_dim) {
+        const float scale = 1.0f / sqrt(o_sum / float(p.v_dim) + p.eps);
+        out[at] = half(o * scale * norm_weight[j] * silu(float(z[at])));
     }
 }
 

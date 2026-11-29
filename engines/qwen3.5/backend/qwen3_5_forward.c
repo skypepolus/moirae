@@ -27,6 +27,7 @@ struct Q35Forward {
     /* FP16 activations, a row per token. */
     void *hidden, *norm, *mix, *down, *gate_mlp, *up_mlp, *inter;
     void *qkv, *z, *alpha, *beta, *delta_out;  /* Gated DeltaNet */
+    void *delta_raw;                           /* FP32 [token][value total]: the recurrence's output, normalized later */
     void *q_raw, *gate, *k_raw, *v_raw, *q, *attn_out;  /* full attention */
     void *conv_out;                            /* FP32 [token][conv channels] */
     void *positions;                           /* int32 [token][time, row, column]: the rotary positions */
@@ -78,6 +79,7 @@ Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv
     f->alpha = activation(Q35_V_HEADS, HALF);
     f->beta = activation(Q35_V_HEADS, HALF);
     f->delta_out = activation(Q35_VALUE_TOTAL, HALF);
+    f->delta_raw = activation(Q35_VALUE_TOTAL, 4);
     f->q_raw = activation(Q35_Q_WIDTH, HALF);
     f->gate = activation(Q35_Q_WIDTH, HALF);
     f->k_raw = activation(Q35_KV_WIDTH, HALF);
@@ -90,7 +92,8 @@ Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv
     f->conv_state = metal_allocate_buffer(CONV_STATE_BYTES * Q35_DELTA_LAYERS);
     f->delta_state = metal_allocate_buffer(DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
     void *all[] = {f->hidden, f->norm, f->mix, f->down, f->gate_mlp, f->up_mlp, f->inter, f->qkv, f->z, f->alpha,
-                   f->beta, f->delta_out, f->q_raw, f->gate, f->k_raw, f->v_raw, f->q, f->attn_out, f->conv_out,
+                   f->beta, f->delta_out, f->delta_raw, f->q_raw, f->gate, f->k_raw, f->v_raw, f->q, f->attn_out,
+                   f->conv_out,
                    f->positions, f->partials, f->conv_state, f->delta_state};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         if (!all[i]) {
@@ -175,12 +178,22 @@ static void gated_delta_net(Q35Forward *f, uint32_t layer, uint32_t tokens) {
     metal_barrier();
 
     DeltaParams delta = {Q35_K_HEADS, Q35_V_HEADS, Q35_K_DIM, Q35_V_DIM, tokens, MOIRAE_RMS_NORM_EPS};
-    const uint32_t width = ((Q35_K_DIM > Q35_V_DIM ? Q35_K_DIM : Q35_V_DIM) + 31) / 32 * 32;
-    custom("q35_delta_rule",
-           (MetalBinding[]){{f->delta_out, 0}, {f->delta_state, (uint64_t)slot * DELTA_STATE_BYTES}, {f->conv_out, 0},
-                            {f->alpha, 0}, {f->beta, 0}, {f->z, 0}, {f->weights, w->decay.offset},
-                            {f->weights, w->dt_bias.offset}, {f->weights, w->norm.offset}},
-           9, &delta, sizeof delta, Q35_V_HEADS, 1, width);
+    /* q and k are normalized for every token at once, the recurrence runs with its state in registers, and the
+     * gated RMSNorm of its result is again one threadgroup for every token and head. */
+    custom("q35_delta_normalize", (MetalBinding[]){{f->conv_out, 0}}, 1, &delta, sizeof delta, tokens, Q35_K_HEADS,
+           (Q35_K_DIM + 31) / 32 * 32);
+    metal_barrier();
+    char scan[40];
+    snprintf(scan, sizeof scan, "q35_delta_scan_%u", Q35_K_DIM / 8);
+    custom(scan,
+           (MetalBinding[]){{f->delta_raw, 0}, {f->delta_state, (uint64_t)slot * DELTA_STATE_BYTES}, {f->conv_out, 0},
+                            {f->alpha, 0}, {f->beta, 0}, {f->weights, w->decay.offset},
+                            {f->weights, w->dt_bias.offset}},
+           7, &delta, sizeof delta, Q35_V_HEADS, 1, (2 * Q35_V_DIM + 31) / 32 * 32);
+    metal_barrier();
+    custom("q35_delta_output",
+           (MetalBinding[]){{f->delta_out, 0}, {f->delta_raw, 0}, {f->z, 0}, {f->weights, w->norm.offset}}, 4, &delta,
+           sizeof delta, tokens, Q35_V_HEADS, (Q35_V_DIM + 31) / 32 * 32);
     metal_barrier();
     project(f, f->mix, f->delta_out, &w->out, tokens, Q35_HIDDEN, Q35_VALUE_TOTAL);
 }

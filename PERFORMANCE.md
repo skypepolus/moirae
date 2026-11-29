@@ -872,7 +872,17 @@ accumulate half of P V. Qwen3.8-27B Q4_K_M, greedy, one prompt of the given leng
 What is left at 3.4K tokens (9.2 s), found by skipping one kernel kind at a time: the weight matrix products about 7.5 s
 (about 24 TFLOP/s through the Metal 4 path), the Gated DeltaNet recurrence `q35_delta_rule` 1.2 s (one threadgroup of 128
 threads for each of 48 value heads, three reductions a token, the state in device memory), the convolution 0.2 s,
-the attention itself about 0.4 s (computed from the kernel's throughput, not timed). The recurrence is the next candidate: its state could stay in registers.
+the attention itself about 0.4 s (computed from the kernel's throughput, not timed).
+
+The recurrence was then rewritten (the same inputs and outputs, three kernels instead of `q35_delta_rule`):
+`q35_delta_normalize` normalizes q and k for every token and head at once, `q35_delta_scan_<k_dim / 8>` runs the recurrence
+with two threads to each column of the state, which they keep in registers for all the tokens (a shuffle adds their
+partial sums, and the state is read and written once per call), and `q35_delta_output` applies the gated RMSNorm to every
+token and head at once. Nothing in the scan waits on a reduction or a barrier any more. Skipping one kernel kind at a time
+at 3,402 tokens again: the scan 0.6 s (it was 1.2 s with the normalizations in it), the other two and the convolution
+too little to measure. Prefill of 3,402 tokens: 9.3 s to 8.8 s (367 to 387 tok/s); 10,202 tokens: 30.3 s to 29.8 s. Decoding
+is unchanged within noise (19.7 tok/s after 3.4K tokens). What is left of the scan is latency, about 3.5 us a token for
+each of 48 layers: its loads of the token's q, k, v and gates are not issued before the previous token's arithmetic ends.
 
 
 `q35_attention` gives each (token, query head) one threadgroup that walks the whole cache, so a decoded token keeps

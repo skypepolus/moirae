@@ -118,7 +118,6 @@ class KernelTests(unittest.TestCase):
         decay = -np.exp(rng.uniform(-1.0, 1.5, d["v_heads"])).astype(np.float32)
         dt_bias = rng.normal(0, 0.5, d["v_heads"]).astype(np.float32)
         norm = rng.normal(1, 0.1, d["v_dim"]).astype(np.float32)
-        width = max(32, (max(d["k_dim"], d["v_dim"]) + 31) // 32 * 32)
         state = np.zeros((d["v_heads"], d["k_dim"], d["v_dim"]), np.float32)
         kernel_state = np.zeros((d["v_heads"], d["v_dim"], d["k_dim"]), np.float32)
         for tokens in steps:
@@ -131,15 +130,22 @@ class KernelTests(unittest.TestCase):
             log_decay = decay * reference.softplus(alpha + dt_bias)
             expected, state = reference.delta_rule(query, key, value, log_decay, reference.sigmoid(beta_in), state)
             expected = reference.gated_rms_norm(expected, z.reshape(tokens, d["v_heads"], d["v_dim"]), norm, d["eps"])
+            params = struct.pack("<IIIIIf", d["k_heads"], d["v_heads"], d["k_dim"], d["v_dim"], tokens, d["eps"])
+            normalized = self.run_kernel(
+                "q35_delta_normalize", (tokens, d["k_heads"], 1), (max(32, (d["k_dim"] + 31) // 32 * 32), 1, 1),
+                {0: conv}, {1: params}, [0])[0]
+            normalized = np.frombuffer(normalized, np.float32)[:conv.size].copy()
+            scanned = self.run_kernel(
+                f"q35_delta_scan_{d['k_dim'] // 8}", (d["v_heads"], 1, 1), ((2 * d["v_dim"] + 31) // 32 * 32, 1, 1),
+                {0: tokens * value_total * 4, 1: kernel_state, 2: normalized, 3: alpha.astype(np.float16),
+                 4: beta_in.astype(np.float16), 5: decay, 6: dt_bias}, {7: params}, [0, 1])
             result = self.run_kernel(
-                "q35_delta_rule", (d["v_heads"], 1, 1), (width, 1, 1),
-                {0: tokens * value_total * 2, 1: kernel_state, 2: conv, 3: alpha.astype(np.float16),
-                 4: beta_in.astype(np.float16), 5: z.astype(np.float16), 6: decay, 7: dt_bias, 8: norm},
-                {9: struct.pack("<IIIIIf", d["k_heads"], d["v_heads"], d["k_dim"], d["v_dim"], tokens, d["eps"])},
-                [0, 1])
+                "q35_delta_output", (tokens, d["v_heads"], 1), (max(32, (d["v_dim"] + 31) // 32 * 32), 1, 1),
+                {0: tokens * value_total * 2, 1: np.frombuffer(scanned[0], np.float32)[:tokens * value_total].copy(),
+                 2: z.astype(np.float16), 3: norm}, {4: params}, [0])
             out = np.frombuffer(result[0], np.float16)[:tokens * value_total].astype(np.float32)
             np.testing.assert_allclose(out.reshape(tokens, d["v_heads"], d["v_dim"]), expected, rtol=3e-3, atol=3e-3)
-            kernel_state = np.frombuffer(result[1], np.float32)[:state.size].reshape(kernel_state.shape).copy()
+            kernel_state = np.frombuffer(scanned[1], np.float32)[:state.size].reshape(kernel_state.shape).copy()
             np.testing.assert_allclose(kernel_state.transpose(0, 2, 1), state, rtol=2e-4, atol=2e-5)
 
     def test_the_delta_rule_carries_its_state_between_calls(self):
