@@ -251,6 +251,45 @@ class KernelTests(unittest.TestCase):
     def test_attention_for_a_chunk_after_a_cache(self):
         self.check_attention(REAL, 4, 37, 8)
 
+    def check_split_attention(self, d, tokens, first, chunk, seed):
+        """q35_attention_split and q35_attention_merge give what the reference (and q35_attention) give."""
+        rng = np.random.default_rng(seed)
+        total = first + tokens
+        q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        keys = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        values = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        gate = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        expected = reference.attend(q, keys, values, gate, first)
+        splits = (total + chunk - 1) // chunk
+        constants = {4: struct.pack("<IIIIIII", d["heads"], d["kv_heads"], d["head_dim"], first, tokens, splits, chunk)}
+        partial_bytes = tokens * d["heads"] * splits * (d["head_dim"] + 2) * 4
+        partials = self.run_kernel(
+            f"q35_attention_split_{d['heads'] // d['kv_heads']}_{d['head_dim'] // 32}", (splits, d["kv_heads"], tokens),
+            (256, 1, 1),
+            {0: partial_bytes, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16)},
+            constants, [0])[0]
+        result = self.run_kernel(
+            "q35_attention_merge", (tokens, d["heads"], 1), (32, 1, 1),
+            {0: expected.size * 2, 1: np.frombuffer(partials, np.float32).copy(), 2: gate.astype(np.float16)},
+            {3: constants[4]}, [0])
+        out = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
+        np.testing.assert_allclose(out, expected, rtol=3e-3, atol=3e-3)
+
+    def test_split_attention_for_one_token_after_a_long_cache(self):
+        self.check_split_attention(REAL, 1, 3000, 256, 11)
+
+    def test_split_attention_with_a_range_that_is_not_whole(self):
+        self.check_split_attention(REAL, 1, 1000, 504, 12)  # 1001 positions: ranges of 504 and 497
+
+    def test_split_attention_for_several_tokens_whose_later_ranges_are_empty(self):
+        # The first of 3 tokens sees 801 positions and the last 803; with ranges of 400 the third is
+        # short of the last range and nothing of the first reaches it.
+        self.check_split_attention(REAL, 3, 798, 400, 13)
+        self.check_split_attention(SMALL, 4, 5, 8, 14)
+
+    def test_split_attention_over_a_cache_of_one_position(self):
+        self.check_split_attention(SMALL, 1, 0, 8, 15)
+
     def test_attention_over_the_first_position_only(self):
         self.check_attention(SMALL, 1, 0, 9)
 

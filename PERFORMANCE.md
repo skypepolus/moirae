@@ -842,3 +842,21 @@ The matrix-unit kernel (`v_attention_72`) sends the scores through threadgroup m
 matrices' elements from registers (`thread_elements`), which was several times slower in a first version of it.
 Its output matches the NumPy reference, and so Hugging Face, to the tolerance of the FP16 activations
 (`make test_qwen3_5_vision`). The default limit of 1,310,720 pixels is 5,120 patches.
+
+### Qwen3.8 decoding over a long cache (split-K attention)
+
+`q35_attention` gives each (token, query head) one threadgroup that walks the whole cache, so a decoded token keeps
+24 threadgroups busy and the six query heads of a key-value head each read its keys and values. For up to 8 tokens
+over a cache of at least 32 positions the engine now runs `q35_attention_split_<G>_<PL>` instead: a threadgroup takes
+one range of the cache (16 positions at least, 64 ranges at most) of one key-value head, serves all six of its query
+heads from one read, and writes an unnormalized partial result; `q35_attention_merge` combines the ranges and applies
+the gate. Q4_K_M, greedy, 48 generated tokens after a prompt of the given length (Apple M5 Max):
+
+| Prompt | One threadgroup per head | Split-K, 4 key-value heads x 64 ranges |
+| --- | ---: | ---: |
+| 3,402 tokens | 13.6 tok/s | 20.1 tok/s |
+| 27,182 tokens | 7.5 tok/s | 14.3 tok/s |
+
+Decoding with almost no context runs at about 21 tok/s (47 ms a token), so attention still costs about 23 ms a token at
+27K tokens (it was 86 ms). The ranges sweep (32 to 128 ranges, 16 to 256 positions each) is flat at 27K tokens;
+grouping the query heads helped there and hurt at 3.4K until there were enough ranges to fill the GPU.

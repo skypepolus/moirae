@@ -327,3 +327,138 @@ kernel void q35_attention(device half *out [[buffer(0)]], device const half *q [
         out[at] = half(sum / total * sigmoid(float(gate[at])));
     }
 }
+
+struct SplitParams {
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint first_position;
+    uint tokens;
+    uint splits;  /* key ranges per (token, head) */
+    uint chunk;   /* positions in each range, a multiple of 8 */
+};
+
+/*
+ * Split-K attention for a few tokens over a long cache (decoding): q35_attention gives each (token, head) one
+ * threadgroup, which walks the whole cache by itself: one token keeps 24 of the GPU's threadgroups busy, and the
+ * six query heads of a key-value head each read its keys and values over again. Here a threadgroup takes one
+ * range of `chunk` positions of one (token, key-value head) and serves all G query heads of the head from a
+ * single read; it writes each one's unnormalized partial result (the running maximum m, the sum l and the
+ * accumulator, all FP32) to partials[((token * heads + head) * splits + split) * (head_dim + 2)], and
+ * q35_attention_merge combines the ranges. A range past the token's last position writes m = -inf, which the
+ * merge skips. G (query heads per key-value head) and PL (head_dim / 32) are template parameters, so that
+ * the per-lane vectors live in registers; the instances are named q35_attention_split_<G>_<PL>.
+ */
+template <uint G, uint PL>
+static inline void attention_split_body(device float *partials, device const half *q, device const half *k_cache,
+                                        device const half *v_cache, constant SplitParams &p, uint3 group, uint lane,
+                                        uint sg, threadgroup float *shared_m, threadgroup float *shared_l,
+                                        threadgroup float *shared_acc) {
+    const uint split = group.x, kv = group.y, token = group.z;
+    const uint last = p.first_position + token;
+    const uint begin = split * p.chunk, end = min(begin + p.chunk, last + 1);
+    const float scale = 1.0f / sqrt(float(p.head_dim));
+
+    float qv[G][PL], acc[G][PL], m[G], l[G];
+    for (uint h = 0; h < G; h++) {
+        device const half *query = q + ((ulong)token * p.heads + kv * G + h) * p.head_dim + lane * PL;
+        for (uint i = 0; i < PL; i++) {
+            qv[h][i] = float(query[i]) * scale;
+            acc[h][i] = 0.0f;
+        }
+        m[h] = -INFINITY;
+        l[h] = 0.0f;
+    }
+    for (uint pos = begin + sg; pos < end; pos += 8) {
+        const ulong at = ((ulong)pos * p.kv_heads + kv) * p.head_dim + lane * PL;
+        float key[PL], value[PL];
+        for (uint i = 0; i < PL; i++) {
+            key[i] = float(k_cache[at + i]);
+            value[i] = float(v_cache[at + i]);
+        }
+        for (uint h = 0; h < G; h++) {
+            float dot_value = 0.0f;
+            for (uint i = 0; i < PL; i++) dot_value += qv[h][i] * key[i];
+            const float s = simd_sum(dot_value);
+            const float m_new = max(m[h], s);
+            const float old = m[h] == -INFINITY ? 0.0f : exp(m[h] - m_new);
+            const float w = exp(s - m_new);
+            for (uint i = 0; i < PL; i++) acc[h][i] = acc[h][i] * old + w * value[i];
+            l[h] = l[h] * old + w;
+            m[h] = m_new;
+        }
+    }
+
+    /* The eight SIMD groups' results are merged one query head at a time through a buffer of 8 rows. */
+    if (lane == 0) {
+        for (uint h = 0; h < G; h++) {
+            shared_m[sg * G + h] = m[h];
+            shared_l[sg * G + h] = l[h];
+        }
+    }
+    for (uint h = 0; h < G; h++) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < PL; i++) shared_acc[sg * PL * 32 + lane * PL + i] = acc[h][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0) continue;
+        float big = -INFINITY;
+        for (uint s = 0; s < 8; s++) big = max(big, shared_m[s * G + h]);
+        float weights[8], total = 0.0f;
+        for (uint s = 0; s < 8; s++) {
+            weights[s] = shared_m[s * G + h] == -INFINITY ? 0.0f : exp(shared_m[s * G + h] - big);
+            total += shared_l[s * G + h] * weights[s];
+        }
+        device float *slot = partials + (((ulong)token * p.heads + kv * G + h) * p.splits + split) * (p.head_dim + 2);
+        if (lane == 0) {
+            slot[0] = big;
+            slot[1] = total;
+        }
+        for (uint i = 0; i < PL; i++) {
+            const uint d = lane * PL + i;
+            float sum = 0.0f;
+            for (uint s = 0; s < 8; s++) sum += shared_acc[s * PL * 32 + d] * weights[s];
+            slot[2 + d] = sum;
+        }
+    }
+}
+
+#define ATTENTION_SPLIT_KERNEL(G, PL)                                                                            \
+    kernel void q35_attention_split_##G##_##PL(                                                                  \
+        device float *partials [[buffer(0)]], device const half *q [[buffer(1)]],                                \
+        device const half *k_cache [[buffer(2)]], device const half *v_cache [[buffer(3)]],                     \
+        constant SplitParams &p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],                    \
+        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                  \
+        threadgroup float shared_m[8 * G], shared_l[8 * G], shared_acc[8 * PL * 32];                             \
+        attention_split_body<G, PL>(partials, q, k_cache, v_cache, p, group, lane, sg, shared_m, shared_l,       \
+                                    shared_acc);                                                                 \
+    }
+
+ATTENTION_SPLIT_KERNEL(6, 8)  /* Qwen3.8-27B: 24 query heads on 4 key-value heads of 256 */
+ATTENTION_SPLIT_KERNEL(2, 2)  /* the kernel tests' small dimensions (head size 64) */
+ATTENTION_SPLIT_KERNEL(2, 1)  /* the tiny model */
+
+/* One SIMD group per (token, head): out = sum of the ranges' accumulators weighted by exp(m - max m), over the
+ * sum of their l likewise, times sigmoid(gate). */
+kernel void q35_attention_merge(device half *out [[buffer(0)]], device const float *partials [[buffer(1)]],
+                                device const half *gate [[buffer(2)]], constant SplitParams &p [[buffer(3)]],
+                                uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint token = group.x, head = group.y;
+    const uint per_lane = p.head_dim / 32;
+    device const float *base = partials + ((ulong)token * p.heads + head) * p.splits * (p.head_dim + 2);
+    float big = -INFINITY;
+    for (uint s = 0; s < p.splits; s++) big = max(big, base[s * (p.head_dim + 2)]);
+    float total = 0.0f, acc[8];
+    for (uint i = 0; i < per_lane; i++) acc[i] = 0.0f;
+    for (uint s = 0; s < p.splits; s++) {
+        device const float *slot = base + s * (p.head_dim + 2);
+        if (slot[0] == -INFINITY) continue;
+        const float weight = exp(slot[0] - big);
+        total += slot[1] * weight;
+        for (uint i = 0; i < per_lane; i++) acc[i] += slot[2 + lane * per_lane + i] * weight;
+    }
+    for (uint i = 0; i < per_lane; i++) {
+        const uint d = lane * per_lane + i;
+        const ulong at = ((ulong)token * p.heads + head) * p.head_dim + d;
+        out[at] = half(acc[i] / total * sigmoid(float(gate[at])));
+    }
+}

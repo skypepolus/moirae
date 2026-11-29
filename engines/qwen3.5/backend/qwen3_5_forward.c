@@ -16,6 +16,7 @@ typedef struct {
     float eps, theta;
 } AttnPrepParams;
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens; } AttnParams;
+typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens, splits, chunk; } SplitParams;
 typedef struct { uint32_t k, n, tokens; } DenseParams;
 typedef struct { uint32_t width, rows, dst_row; } CopyParams;
 
@@ -29,6 +30,7 @@ struct Q35Forward {
     void *q_raw, *gate, *k_raw, *v_raw, *q, *attn_out;  /* full attention */
     void *conv_out;                            /* FP32 [token][conv channels] */
     void *positions;                           /* int32 [token][time, row, column]: the rotary positions */
+    void *partials;                            /* FP32 split-K attention results, see gated_attention */
     /* Recurrent state, per Gated DeltaNet layer. */
     void *conv_state;                          /* FP32 [layer][channel][taps - 1] */
     void *delta_state;                         /* FP32 [layer][v heads][v dim][k dim] */
@@ -36,6 +38,14 @@ struct Q35Forward {
 
 #define HALF 2u
 #define ROWS Q35_MAX_TOKENS
+/* A few tokens over a long cache (decoding) are attended in key ranges of their own: q35_attention_split. */
+#define SPLIT_MAX_TOKENS 8
+#define SPLIT_MAX_RANGES 64
+#ifdef QWEN35_TINY
+#define SPLIT_MIN_RANGE 4u /* the tiny model's 20-token prompts then split too */
+#else
+#define SPLIT_MIN_RANGE 16u
+#endif
 #define CONV_STATE_BYTES ((size_t)Q35_CONV_CHANNELS * (Q35_CONV_TAPS - 1) * 4)
 #define DELTA_STATE_BYTES ((size_t)Q35_V_HEADS * Q35_V_DIM * Q35_K_DIM * 4)
 
@@ -74,11 +84,12 @@ Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv
     f->attn_out = activation(Q35_Q_WIDTH, HALF);
     f->conv_out = activation(Q35_CONV_CHANNELS, 4);
     f->positions = activation(3, 4);
+    f->partials = metal_allocate_buffer((size_t)SPLIT_MAX_TOKENS * Q35_HEADS * SPLIT_MAX_RANGES * (Q35_HEAD_DIM + 2) * 4);
     f->conv_state = metal_allocate_buffer(CONV_STATE_BYTES * Q35_DELTA_LAYERS);
     f->delta_state = metal_allocate_buffer(DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
     void *all[] = {f->hidden, f->norm, f->mix, f->down, f->gate_mlp, f->up_mlp, f->inter, f->qkv, f->z, f->alpha,
                    f->beta, f->delta_out, f->q_raw, f->gate, f->k_raw, f->v_raw, f->q, f->attn_out, f->conv_out,
-                   f->positions, f->conv_state, f->delta_state};
+                   f->positions, f->partials, f->conv_state, f->delta_state};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         if (!all[i]) {
             fprintf(stderr, "[Backend] Failed to allocate Metal activation or state buffers.\n");
@@ -190,10 +201,28 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
            9, &prep, sizeof prep, tokens, Q35_HEADS + 2 * Q35_KV_HEADS, 32);
     metal_barrier();
 
-    AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
-    custom("q35_attention",
-           (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}}, 5, &attention,
-           sizeof attention, tokens, Q35_HEADS, 256);
+    const uint32_t length = kv_start + tokens;
+    uint32_t ranges = length / SPLIT_MIN_RANGE;
+    if (ranges > SPLIT_MAX_RANGES) ranges = SPLIT_MAX_RANGES;
+    if (tokens <= SPLIT_MAX_TOKENS && ranges >= 2) {
+        /* Equal ranges, a multiple of 8 positions (one per SIMD group in turn) long. */
+        const uint32_t chunk = ((length + ranges - 1) / ranges + 7) / 8 * 8;
+        SplitParams split = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens, (length + chunk - 1) / chunk,
+                             chunk};
+        const uint32_t groups[3] = {split.splits, Q35_KV_HEADS, tokens}, threads[3] = {256, 1, 1};
+        char name[48];
+        snprintf(name, sizeof name, "q35_attention_split_%u_%u", Q35_HEADS / Q35_KV_HEADS, Q35_HEAD_DIM / 32);
+        metal_dispatch_custom(name, (MetalBinding[]){{f->partials, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}}, 4,
+                              &split, sizeof split, groups, threads);
+        metal_barrier();
+        custom("q35_attention_merge", (MetalBinding[]){{f->attn_out, 0}, {f->partials, 0}, {f->gate, 0}}, 3, &split,
+               sizeof split, tokens, Q35_HEADS, 32);
+    } else {
+        AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
+        custom("q35_attention",
+               (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}}, 5,
+               &attention, sizeof attention, tokens, Q35_HEADS, 256);
+    }
     metal_barrier();
     project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
 }
