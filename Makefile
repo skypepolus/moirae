@@ -924,6 +924,62 @@ $(eval $(call DENSE_RULES,devstral_123b,GRANITE_DEVSTRAL_123B,build/devstral-2-1
 	-DMOIRAE_SESSION_LINK_FAMILY=\"devstral-2-123b-instruct-2512\"))
 .PHONY: test_granite_8b_oracle test_granite_30b_oracle
 
+# ---- Qwen3.5 hybrid engine (Qwen3.8) -------------------------------------------------------------------
+# The dense engine's GEMM, norm and bridge, with the Gated DeltaNet and gated-attention kernels added to the
+# library (metal_dispatch_custom). The dense attention kernels are built for a Granite model only because
+# the library must hold every kernel the bridge loads; this engine never calls them.
+SRC_QWEN35 = engines/qwen3.5
+QWEN35_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5.metal
+QWEN35_BACKEND = $(SRC_QWEN35)/backend/qwen3_5_weights.c $(SRC_QWEN35)/backend/qwen3_5_forward.c \
+	$(SRC_GRANITE)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c
+QWEN35_HEADERS = include/qwen3_5_config.h include/qwen3_5_weights.h include/qwen3_5_forward.h include/metal_bridge.h
+
+# $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m)
+define QWEN35_PRECISION_RULES
+$(1)_$(3) = build/$(1)/$(3)
+$(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B
+$$($(1)_$(3)):
+	mkdir -p $$@
+
+$$($(1)_$(3))/qwen3_5_kernels.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) | $$($(1)_$(3))
+	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention.air
+	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common.air
+	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm.air
+	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(QWEN35_KERNELS) -o $$($(1)_$(3))/qwen3_5.air
+	xcrun -sdk macosx metallib $$($(1)_$(3))/granite_attention.air $$($(1)_$(3))/granite_gemm_common.air \
+		$$($(1)_$(3))/granite_gemm.air $$($(1)_$(3))/qwen3_5.air -o $$@
+
+$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) | $$($(1)_$(3))
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 $$($(1)_$(3)_METAL) -c $$(QWEN35_KERNELS) -o $$($(1)_$(3))/qwen3_5_metal4.air
+	xcrun -sdk macosx metallib $$($(1)_$(3))/granite_attention_metal4.air $$($(1)_$(3))/granite_gemm_common_metal4.air \
+		$$($(1)_$(3))/granite_gemm_metal4.air $$($(1)_$(3))/qwen3_5_metal4.air -o $$@
+
+$(1)_kernels_$(3): $$($(1)_$(3))/qwen3_5_kernels.metallib $$($(1)_$(3))/qwen3_5_kernels_metal4.metallib
+
+# The forward pass on a prompt, for comparison with the NumPy reference (tests/test_qwen3_5_forward.py).
+$$($(1)_$(3))/test_qwen3_5_forward: tests/test_qwen3_5_forward.c $$(QWEN35_BACKEND) \
+		$$(SRC_GRANITE)/backend/granite_precision_$(3).c $$(QWEN35_HEADERS) $$($(1)_$(3))/qwen3_5_kernels.metallib \
+		$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib $$(SAMPLING_STAMP)
+	$$(CC) $$(CFLAGS) -D$(2) -DGRANITE_8B \
+		-DMOIRAE_METALLIB_PATH=\"$$($(1)_$(3))/qwen3_5_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib\" \
+		tests/test_qwen3_5_forward.c $$(QWEN35_BACKEND) $$(SRC_GRANITE)/backend/granite_precision_$(3).c \
+		$$(LDFLAGS) -o $$@
+endef
+
+QWEN35_TINY_PRECISIONS = fp16 q8_0
+$(foreach p,$(QWEN35_TINY_PRECISIONS),$(eval $(call QWEN35_PRECISION_RULES,qwen3_5_tiny,QWEN35_TINY,$(p))))
+.PHONY: test_qwen3_5_forward
+test_qwen3_5_forward: $(foreach p,$(QWEN35_TINY_PRECISIONS),build/qwen3_5_tiny/$(p)/test_qwen3_5_forward)
+	$(PYTHON) -m unittest tests.test_qwen3_5_forward
+
 granite_all: granite_8b_all granite_30b_all
 
 # ---- Mamba2 engine: Granite 4.0 H Small (hybrid with attention and MoE), Mamba-Codestral-7B (pure Mamba2) ----

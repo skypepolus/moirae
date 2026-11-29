@@ -53,6 +53,19 @@ void metal_dispatch_gemv_offset(
 );
 
 void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim);
+
+/*
+ * Runs a kernel of the loaded metallib that the bridge has no dispatcher for, so an engine can add its own.
+ * The buffers bind at indices 0.. in order and the parameter bytes, when there are any, at the next index.
+ * Only the dense bridge (engines/granite-4.2) implements it.
+ */
+typedef struct {
+    void* buffer;
+    uint64_t offset;
+} MetalBinding;
+void metal_dispatch_custom(const char* kernel, const MetalBinding* bindings, uint32_t binding_count,
+                           const void* params, uint32_t params_size, const uint32_t groups[3],
+                           const uint32_t threads[3]);
 void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
 void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
 

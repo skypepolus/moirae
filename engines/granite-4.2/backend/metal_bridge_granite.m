@@ -71,6 +71,10 @@ static void ensure_encoder(void) {
     }
 }
 
+/* The library the pipelines came from, kept for the kernels an engine adds (metal_dispatch_custom). */
+static id<MTLLibrary> custom_library = nil;
+static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* custom_pipelines = nil;
+
 static id<MTLCommandBuffer> finish_active_command_buffer(void) {
     if (active_encoder) {
         [active_encoder endEncoding];
@@ -167,6 +171,7 @@ int metal_build_pipelines(const char* metallib_path) {
     }
     NSLog(@"[Metal Bridge] Prefill GEMM path: %@",
           use_metal4 ? @"Metal 4 tensor API (prefill batches >= 64 tokens)" : @"legacy simdgroup");
+    custom_library = lib;
 
     // Single-token pipelines
     pso_embed              = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_embed_kernel_name]);
@@ -773,6 +778,29 @@ void metal_dispatch_gemv_offset(
     MTLSize tg = MTLSizeMake(128, 1, 1);
     MTLSize tg_count = MTLSizeMake((N + 3) / 4, 1, 1);
     [active_encoder dispatchThreadgroups:tg_count threadsPerThreadgroup:tg];
+}
+
+void metal_dispatch_custom(const char* kernel, const MetalBinding* bindings, uint32_t binding_count,
+                           const void* params, uint32_t params_size, const uint32_t groups[3],
+                           const uint32_t threads[3]) {
+    NSString* name = [NSString stringWithUTF8String:kernel];
+    if (!custom_pipelines) custom_pipelines = [NSMutableDictionary dictionary];
+    id<MTLComputePipelineState> pipeline = custom_pipelines[name];
+    if (!pipeline) {
+        if (!custom_library) {
+            NSLog(@"[Metal Bridge Error] metal_dispatch_custom('%s') before the pipelines were built.", kernel);
+            exit(1);
+        }
+        pipeline = load_pipeline(device, custom_library, name);
+        custom_pipelines[name] = pipeline;
+    }
+    ensure_encoder();
+    [active_encoder setComputePipelineState:pipeline];
+    for (uint32_t i = 0; i < binding_count; i++)
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)bindings[i].buffer offset:bindings[i].offset atIndex:i];
+    if (params_size) [active_encoder setBytes:params length:params_size atIndex:binding_count];
+    [active_encoder dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
+                   threadsPerThreadgroup:MTLSizeMake(threads[0], threads[1], threads[2])];
 }
 
 void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim) {

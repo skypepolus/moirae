@@ -153,14 +153,14 @@ class KernelTests(unittest.TestCase):
 
     # ---- attention ----
 
-    def check_prep(self, d, tokens, first, atol=2e-3):
+    def check_prep(self, d, tokens, first, atol=2e-3, rope_base=0):
         rng = np.random.default_rng(5)
         q_in = half(rng.normal(0, 1.5, (tokens, d["heads"], d["head_dim"])))
         k_in = half(rng.normal(0, 1.5, (tokens, d["kv_heads"], d["head_dim"])))
         v_in = half(rng.normal(0, 1, (tokens, d["kv_heads"], d["head_dim"])))
         q_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
         k_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
-        positions = first + np.arange(tokens)
+        positions = rope_base + first + np.arange(tokens)
         expected_q = reference.rope_partial(reference.rmsnorm(q_in, q_norm, d["eps"]), positions, d["rotary"], d["theta"])
         expected_k = reference.rope_partial(reference.rmsnorm(k_in, k_norm, d["eps"]), positions, d["rotary"], d["theta"])
         cache_bytes = (first + tokens) * d["kv_heads"] * d["head_dim"] * 2
@@ -168,8 +168,8 @@ class KernelTests(unittest.TestCase):
             "q35_attn_prep", (tokens, d["heads"] + 2 * d["kv_heads"], 1), (32, 1, 1),
             {0: tokens * d["heads"] * d["head_dim"] * 2, 1: q_in.astype(np.float16), 2: k_in.astype(np.float16),
              3: v_in.astype(np.float16), 4: cache_bytes, 5: cache_bytes, 6: q_norm, 7: k_norm},
-            {8: struct.pack("<IIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
-                            d["eps"], d["theta"])}, [0, 4, 5])
+            {8: struct.pack("<IIIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
+                            rope_base, d["eps"], d["theta"])}, [0, 4, 5])
         q = np.frombuffer(result[0], np.float16)[:expected_q.size].astype(np.float32).reshape(expected_q.shape)
         keys = np.frombuffer(result[4], np.float16)[:(first + tokens) * d["kv_heads"] * d["head_dim"]].astype(np.float32)
         values = np.frombuffer(result[5], np.float16)[:keys.size].astype(np.float32)
@@ -181,6 +181,19 @@ class KernelTests(unittest.TestCase):
 
     def test_the_queries_and_keys_are_normalized_rotated_and_cached(self):
         self.check_prep(SMALL, 5, 3)
+
+    def test_the_rotation_follows_the_history_offset_and_not_the_cache_slot(self):
+        self.check_prep(SMALL, 4, 2, rope_base=57)
+
+    def test_a_small_fp16_product(self):
+        rng = np.random.default_rng(11)
+        k, n, tokens = 320, 48, 5
+        x, w = half(rng.normal(0, 1, (tokens, k))), half(rng.normal(0, 0.3, (n, k)))
+        result = self.run_kernel("q35_dense_f16", (n, tokens, 1), (32, 1, 1),
+                                 {0: tokens * n * 2, 1: x.astype(np.float16), 2: w.astype(np.float16)},
+                                 {3: struct.pack("<III", k, n, tokens)}, [0])
+        out = np.frombuffer(result[0], np.float16)[:tokens * n].astype(np.float32).reshape(tokens, n)
+        np.testing.assert_allclose(out, x @ w.T, rtol=2e-3, atol=2e-3)
 
     def test_the_rotation_at_the_real_sizes_and_a_far_position(self):
         self.check_prep(REAL, 3, 1000)

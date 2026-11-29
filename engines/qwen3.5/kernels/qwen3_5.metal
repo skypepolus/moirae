@@ -147,6 +147,31 @@ kernel void q35_delta_rule(device half *out [[buffer(0)]], device float *state [
     }
 }
 
+/* ---- A small FP16 matrix product ------------------------------------------------------------------- */
+
+struct DenseParams {
+    uint k;
+    uint n;
+    uint tokens;
+};
+
+/*
+ * out[m][n] = sum_k x[m][k] * w[n][k], for FP16 weights whatever the build's precision: the Gated DeltaNet's
+ * decay and update-strength projections (n = v_heads) stay FP16, and the dense engine's kernels do not read
+ * FP16 weights in a quantized build. One SIMD group per output value.
+ */
+kernel void q35_dense_f16(device half *out [[buffer(0)]], device const half *x [[buffer(1)]],
+                          device const half *w [[buffer(2)]], constant DenseParams &p [[buffer(3)]],
+                          uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint n = group.x, m = group.y;
+    if (n >= p.n || m >= p.tokens) return;
+    device const half *row = w + (ulong)n * p.k, *input = x + (ulong)m * p.k;
+    float sum = 0.0f;
+    for (uint k = lane; k < p.k; k += 32) sum += float(row[k]) * float(input[k]);
+    sum = simd_sum(sum);
+    if (lane == 0) out[(ulong)m * p.n + n] = half(sum);
+}
+
 /* ---- Gated attention ------------------------------------------------------------------------------- */
 
 struct AttnPrepParams {
@@ -154,8 +179,9 @@ struct AttnPrepParams {
     uint kv_heads;
     uint head_dim;
     uint rotary;          /* values rotated at the start of each head; even */
-    uint first_position;
+    uint first_position;  /* cache slot of the first token */
     uint tokens;
+    uint rope_base;       /* added to a token's cache slot to give its rotary position */
     float eps;
     float theta;
 };
@@ -204,7 +230,7 @@ kernel void q35_attn_prep(device half *q_out [[buffer(0)]], device const half *q
     for (uint i = lane; i < half_rotary; i += 32) {
         float first = float(source[i]) * scale * weight[i];
         float second = float(source[i + half_rotary]) * scale * weight[i + half_rotary];
-        float angle = float(position) * precise::exp(-log_theta * float(2 * i) / float(p.rotary));
+        float angle = float(p.rope_base + position) * precise::exp(-log_theta * float(2 * i) / float(p.rotary));
         float c = precise::cos(angle), s = precise::sin(angle);
         target[i] = half(first * c - second * s);
         target[i + half_rotary] = half(second * c + first * s);

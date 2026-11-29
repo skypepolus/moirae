@@ -1,0 +1,212 @@
+#include "qwen3_5_forward.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "metal_bridge.h"
+#include "qwen3_5_config.h"
+#include "qwen_model_config.h"
+
+/* Mirrors the parameter structs of engines/qwen3.5/kernels/qwen3_5.metal. */
+typedef struct { uint32_t channels, taps, tokens; } ConvParams;
+typedef struct { uint32_t k_heads, v_heads, k_dim, v_dim, tokens; float eps; } DeltaParams;
+typedef struct {
+    uint32_t heads, kv_heads, head_dim, rotary, first_position, tokens, rope_base;
+    float eps, theta;
+} AttnPrepParams;
+typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens; } AttnParams;
+typedef struct { uint32_t k, n, tokens; } DenseParams;
+
+struct Q35Forward {
+    const Q35Weights *w;
+    void *weights, *kv;
+    uint32_t context;
+    /* FP16 activations, a row per token. */
+    void *hidden, *norm, *mix, *down, *gate_mlp, *up_mlp, *inter;
+    void *qkv, *z, *alpha, *beta, *delta_out;  /* Gated DeltaNet */
+    void *q_raw, *gate, *k_raw, *v_raw, *q, *attn_out;  /* full attention */
+    void *conv_out;                            /* FP32 [token][conv channels] */
+    /* Recurrent state, per Gated DeltaNet layer. */
+    void *conv_state;                          /* FP32 [layer][channel][taps - 1] */
+    void *delta_state;                         /* FP32 [layer][v heads][v dim][k dim] */
+};
+
+#define HALF 2u
+#define ROWS Q35_MAX_TOKENS
+#define CONV_STATE_BYTES ((size_t)Q35_CONV_CHANNELS * (Q35_CONV_TAPS - 1) * 4)
+#define DELTA_STATE_BYTES ((size_t)Q35_V_HEADS * Q35_V_DIM * Q35_K_DIM * 4)
+
+size_t q35_kv_bytes(uint32_t context) {
+    return (size_t)Q35_ATTENTION_LAYERS * 2 * context * Q35_KV_WIDTH * HALF;
+}
+
+static void *activation(size_t values_per_row, size_t width) {
+    return metal_allocate_buffer(values_per_row * ROWS * width);
+}
+
+Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv_buffer, uint32_t context) {
+    Q35Forward *f = calloc(1, sizeof *f);
+    if (!f) return NULL;
+    f->w = weights;
+    f->weights = weights_buffer;
+    f->kv = kv_buffer;
+    f->context = context;
+    f->hidden = activation(Q35_HIDDEN, HALF);
+    f->norm = activation(Q35_HIDDEN, HALF);
+    f->mix = activation(Q35_HIDDEN, HALF);
+    f->down = activation(Q35_HIDDEN, HALF);
+    f->gate_mlp = activation(Q35_MLP, HALF);
+    f->up_mlp = activation(Q35_MLP, HALF);
+    f->inter = activation(Q35_MLP, HALF);
+    f->qkv = activation(Q35_CONV_CHANNELS, HALF);
+    f->z = activation(Q35_VALUE_TOTAL, HALF);
+    f->alpha = activation(Q35_V_HEADS, HALF);
+    f->beta = activation(Q35_V_HEADS, HALF);
+    f->delta_out = activation(Q35_VALUE_TOTAL, HALF);
+    f->q_raw = activation(Q35_Q_WIDTH, HALF);
+    f->gate = activation(Q35_Q_WIDTH, HALF);
+    f->k_raw = activation(Q35_KV_WIDTH, HALF);
+    f->v_raw = activation(Q35_KV_WIDTH, HALF);
+    f->q = activation(Q35_Q_WIDTH, HALF);
+    f->attn_out = activation(Q35_Q_WIDTH, HALF);
+    f->conv_out = activation(Q35_CONV_CHANNELS, 4);
+    f->conv_state = metal_allocate_buffer(CONV_STATE_BYTES * Q35_DELTA_LAYERS);
+    f->delta_state = metal_allocate_buffer(DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
+    void *all[] = {f->hidden, f->norm, f->mix, f->down, f->gate_mlp, f->up_mlp, f->inter, f->qkv, f->z, f->alpha,
+                   f->beta, f->delta_out, f->q_raw, f->gate, f->k_raw, f->v_raw, f->q, f->attn_out, f->conv_out,
+                   f->conv_state, f->delta_state};
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (!all[i]) {
+            fprintf(stderr, "[Backend] Failed to allocate Metal activation or state buffers.\n");
+            free(f);
+            return NULL;
+        }
+    }
+    q35_reset(f);
+    return f;
+}
+
+void *q35_hidden(const Q35Forward *f) { return f->hidden; }
+void *q35_norm(const Q35Forward *f) { return f->norm; }
+
+void q35_reset(Q35Forward *f) {
+    metal_commit_and_wait();
+    memset(metal_buffer_contents(f->conv_state), 0, CONV_STATE_BYTES * Q35_DELTA_LAYERS);
+    memset(metal_buffer_contents(f->delta_state), 0, DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
+}
+
+/* out = in * W^T for `tokens` rows: a GEMV for one token, a batched GEMM for more. */
+static void project(const Q35Forward *f, void *out, void *in, const TensorRef *weight, uint32_t tokens, uint32_t n,
+                    uint32_t k) {
+    if (tokens == 1) {
+        metal_dispatch_gemv_offset(out, in, 0, f->weights, weight->offset, k, n, 0, 0, weight->ggml_type);
+    } else {
+        metal_dispatch_gemm_batched(out, in, f->weights, weight->offset, tokens, n, k, 0, 0, weight->ggml_type);
+    }
+}
+
+static void rms_norm(const Q35Forward *f, void *out, void *in, const TensorRef *weight, uint32_t tokens) {
+    if (tokens == 1) {
+        metal_dispatch_rmsnorm(out, in, f->weights, weight->offset, MOIRAE_RMS_NORM_EPS, Q35_HIDDEN);
+    } else {
+        metal_dispatch_rmsnorm_batched(out, in, f->weights, weight->offset, MOIRAE_RMS_NORM_EPS, Q35_HIDDEN, tokens);
+    }
+}
+
+/* hidden += in; out = rmsnorm(hidden) * weight. */
+static void add_and_norm(const Q35Forward *f, void *in, const TensorRef *weight, uint32_t tokens) {
+    if (tokens == 1) {
+        metal_dispatch_fused_residual_rmsnorm(f->hidden, f->norm, in, f->weights, weight->offset, MOIRAE_RMS_NORM_EPS,
+                                              Q35_HIDDEN);
+    } else {
+        metal_dispatch_fused_residual_rmsnorm_batched(f->hidden, f->norm, in, f->weights, weight->offset,
+                                                      MOIRAE_RMS_NORM_EPS, Q35_HIDDEN, tokens);
+    }
+}
+
+static void custom(const char *kernel, const MetalBinding *bindings, uint32_t count, const void *params,
+                   uint32_t size, uint32_t gx, uint32_t gy, uint32_t tx) {
+    const uint32_t groups[3] = {gx, gy, 1}, threads[3] = {tx, 1, 1};
+    metal_dispatch_custom(kernel, bindings, count, params, size, groups, threads);
+}
+
+static void gated_delta_net(Q35Forward *f, uint32_t layer, uint32_t tokens) {
+    const Q35Layer *w = &f->w->layers[layer];
+    const uint32_t slot = Q35_DELTA_SLOT(layer);
+    project(f, f->qkv, f->norm, &w->qkv, tokens, Q35_CONV_CHANNELS, Q35_HIDDEN);
+    project(f, f->z, f->norm, &w->z, tokens, Q35_VALUE_TOTAL, Q35_HIDDEN);
+    /* The decay and update-strength projections are FP16 in every precision. */
+    DenseParams dense = {Q35_HIDDEN, Q35_V_HEADS, tokens};
+    custom("q35_dense_f16", (MetalBinding[]){{f->alpha, 0}, {f->norm, 0}, {f->weights, w->alpha.offset}}, 3, &dense,
+           sizeof dense, Q35_V_HEADS, tokens, 32);
+    custom("q35_dense_f16", (MetalBinding[]){{f->beta, 0}, {f->norm, 0}, {f->weights, w->beta.offset}}, 3, &dense,
+           sizeof dense, Q35_V_HEADS, tokens, 32);
+    metal_barrier();
+
+    ConvParams conv = {Q35_CONV_CHANNELS, Q35_CONV_TAPS, tokens};
+    custom("q35_conv_silu",
+           (MetalBinding[]){{f->conv_out, 0}, {f->qkv, 0}, {f->conv_state, (uint64_t)slot * CONV_STATE_BYTES},
+                            {f->weights, w->conv.offset}},
+           4, &conv, sizeof conv, (Q35_CONV_CHANNELS + 255) / 256, 1, 256);
+    metal_barrier();
+
+    DeltaParams delta = {Q35_K_HEADS, Q35_V_HEADS, Q35_K_DIM, Q35_V_DIM, tokens, MOIRAE_RMS_NORM_EPS};
+    const uint32_t width = ((Q35_K_DIM > Q35_V_DIM ? Q35_K_DIM : Q35_V_DIM) + 31) / 32 * 32;
+    custom("q35_delta_rule",
+           (MetalBinding[]){{f->delta_out, 0}, {f->delta_state, (uint64_t)slot * DELTA_STATE_BYTES}, {f->conv_out, 0},
+                            {f->alpha, 0}, {f->beta, 0}, {f->z, 0}, {f->weights, w->decay.offset},
+                            {f->weights, w->dt_bias.offset}, {f->weights, w->norm.offset}},
+           9, &delta, sizeof delta, Q35_V_HEADS, 1, width);
+    metal_barrier();
+    project(f, f->mix, f->delta_out, &w->out, tokens, Q35_HIDDEN, Q35_VALUE_TOTAL);
+}
+
+static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint32_t kv_start, uint64_t rope_base) {
+    const Q35Layer *w = &f->w->layers[layer];
+    const uint64_t slot_bytes = (uint64_t)f->context * Q35_KV_WIDTH * HALF;
+    const uint64_t keys = (uint64_t)Q35_ATTENTION_SLOT(layer) * 2 * slot_bytes, values = keys + slot_bytes;
+    project(f, f->q_raw, f->norm, &w->q, tokens, Q35_Q_WIDTH, Q35_HIDDEN);
+    project(f, f->gate, f->norm, &w->gate, tokens, Q35_Q_WIDTH, Q35_HIDDEN);
+    project(f, f->k_raw, f->norm, &w->k, tokens, Q35_KV_WIDTH, Q35_HIDDEN);
+    project(f, f->v_raw, f->norm, &w->v, tokens, Q35_KV_WIDTH, Q35_HIDDEN);
+    metal_barrier();
+
+    AttnPrepParams prep = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, Q35_ROTARY, kv_start, tokens, (uint32_t)rope_base,
+                           MOIRAE_RMS_NORM_EPS, Q35_ROPE_THETA};
+    custom("q35_attn_prep",
+           (MetalBinding[]){{f->q, 0}, {f->q_raw, 0}, {f->k_raw, 0}, {f->v_raw, 0}, {f->kv, keys}, {f->kv, values},
+                            {f->weights, w->q_norm.offset}, {f->weights, w->k_norm.offset}},
+           8, &prep, sizeof prep, tokens, Q35_HEADS + 2 * Q35_KV_HEADS, 32);
+    metal_barrier();
+
+    AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
+    custom("q35_attention",
+           (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}}, 5, &attention,
+           sizeof attention, tokens, Q35_HEADS, 256);
+    metal_barrier();
+    project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
+}
+
+void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, uint64_t rope_base) {
+    rms_norm(f, f->norm, f->hidden, &f->w->layers[0].attn_norm, tokens);
+    metal_barrier();
+    for (uint32_t l = 0; l < Q35_LAYERS; l++) {
+        const Q35Layer *w = &f->w->layers[l];
+        if (Q35_IS_ATTENTION(l)) gated_attention(f, l, tokens, kv_start, rope_base);
+        else gated_delta_net(f, l, tokens);
+        metal_barrier();
+        add_and_norm(f, f->mix, &w->ffn_norm, tokens);
+        metal_barrier();
+        project(f, f->gate_mlp, f->norm, &w->ffn_gate, tokens, Q35_MLP, Q35_HIDDEN);
+        project(f, f->up_mlp, f->norm, &w->ffn_up, tokens, Q35_MLP, Q35_HIDDEN);
+        metal_barrier();
+        metal_dispatch_swiglu(f->inter, f->gate_mlp, f->up_mlp, tokens * Q35_MLP);
+        metal_barrier();
+        project(f, f->down, f->inter, &w->ffn_down, tokens, Q35_HIDDEN, Q35_MLP);
+        metal_barrier();
+        const TensorRef *next = l + 1 < Q35_LAYERS ? &f->w->layers[l + 1].attn_norm : &f->w->output_norm;
+        add_and_norm(f, f->down, next, tokens);
+        metal_barrier();
+    }
+}
