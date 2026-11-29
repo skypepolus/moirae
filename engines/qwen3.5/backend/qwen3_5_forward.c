@@ -41,6 +41,8 @@ struct Q35Forward {
 /* A few tokens over a long cache (decoding) are attended in key ranges of their own: q35_attention_split. */
 #define SPLIT_MAX_TOKENS 8
 #define SPLIT_MAX_RANGES 64
+/* Threadgroups a head takes in q35_attention_flash_<head size> (the DSPLIT of its instance in the kernel file). */
+#define FLASH_DSPLIT (Q35_HEAD_DIM == 256 ? 2u : 1u)
 #ifdef QWEN35_TINY
 #define SPLIT_MIN_RANGE 4u /* the tiny model's 20-token prompts then split too */
 #else
@@ -217,6 +219,15 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         metal_barrier();
         custom("q35_attention_merge", (MetalBinding[]){{f->attn_out, 0}, {f->partials, 0}, {f->gate, 0}}, 3, &split,
                sizeof split, tokens, Q35_HEADS, 32);
+    } else if (tokens > SPLIT_MAX_TOKENS) {
+        /* A batch (prefill): 32 queries of a head to a threadgroup of four SIMD groups, on the matrix units. */
+        AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
+        char name[48];
+        snprintf(name, sizeof name, "q35_attention_flash_%u", Q35_HEAD_DIM);
+        const uint32_t groups[3] = {(tokens + 31) / 32, Q35_HEADS * FLASH_DSPLIT, 1}, threads[3] = {128, 1, 1};
+        metal_dispatch_custom(name,
+                              (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}},
+                              5, &attention, sizeof attention, groups, threads);
     } else {
         AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
         custom("q35_attention",

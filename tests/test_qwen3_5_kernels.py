@@ -251,6 +251,44 @@ class KernelTests(unittest.TestCase):
     def test_attention_for_a_chunk_after_a_cache(self):
         self.check_attention(REAL, 4, 37, 8)
 
+    def check_flash_attention(self, d, tokens, first, seed):
+        """q35_attention_flash gives what the reference (and q35_attention) give, for a batch of tokens."""
+        rng = np.random.default_rng(seed)
+        total = first + tokens
+        q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        keys = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        values = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        gate = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        expected = reference.attend(q, keys, values, gate, first)
+        result = self.run_kernel(
+            f"q35_attention_flash_{d['head_dim']}",
+            ((tokens + 31) // 32, d["heads"] * (2 if d["head_dim"] == 256 else 1), 1), (128, 1, 1),
+            {0: expected.size * 2, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16),
+             4: gate.astype(np.float16)},
+            {5: struct.pack("<IIIII", d["heads"], d["kv_heads"], d["head_dim"], first, tokens)}, [0])
+        out = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
+        np.testing.assert_allclose(out, expected, rtol=3e-3, atol=3e-3)
+
+    def test_flash_attention_over_a_prompt(self):
+        self.check_flash_attention(SMALL, 9, 0, 21)
+        self.check_flash_attention(SMALL, 70, 0, 22)  # three blocks of queries, the last one short
+
+    def test_flash_attention_for_a_chunk_after_a_cache(self):
+        self.check_flash_attention(SMALL, 33, 37, 23)  # keys before the first query and a tile ending mid-block
+        self.check_flash_attention(SMALL, 5, 200, 24)
+
+    def test_flash_attention_with_one_query(self):
+        self.check_flash_attention(SMALL, 1, 0, 25)
+        self.check_flash_attention(SMALL, 1, 16, 26)  # the tile boundary falls right after the query
+
+    def test_flash_attention_at_the_real_sizes(self):
+        self.check_flash_attention(REAL, 40, 100, 27)
+        self.check_flash_attention(REAL, 129, 0, 28)
+
+    def test_flash_attention_for_the_tiny_model(self):
+        tiny = dict(SMALL, heads=4, kv_heads=2, head_dim=32)
+        self.check_flash_attention(tiny, 50, 7, 29)
+
     def check_split_attention(self, d, tokens, first, chunk, seed):
         """q35_attention_split and q35_attention_merge give what the reference (and q35_attention) give."""
         rng = np.random.default_rng(seed)

@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 /*
@@ -462,3 +463,187 @@ kernel void q35_attention_merge(device half *out [[buffer(0)]], device const flo
         out[at] = half(acc[i] / total * sigmoid(float(gate[at])));
     }
 }
+
+/*
+ * Causal attention for a batch of tokens (prefill), on the matrix units: the same computation as q35_attention,
+ * for many queries at once. One SIMD group owns 8 queries of one head and a threadgroup of four owns 32; the keys
+ * and values of the head's key-value head stream through threadgroup memory in tiles of 16 positions, from the
+ * start of the cache to the threadgroup's last query. Per tile a SIMD group forms S = Q K^T as 8 x 8 matrix
+ * products, stores it to a small buffer of its own where its lanes mask it (a query sees positions up to its
+ * own), take each row's maximum (four lanes to a row) and write P = exp(S - max) as half; the output
+ * accumulators stay in registers, scaled by a diagonal matrix of the corrections when some row's maximum grew,
+ * then P V is added. Softmax runs in base 2. The matrices' elements are never read from registers
+ * (thread_elements is far slower than a trip through threadgroup memory).
+ *
+ * The head size HD (a multiple of 8) and DSPLIT are template parameters; the instances are named
+ * q35_attention_flash_<HD> and run on a grid of (blocks of 32 queries, heads * DSPLIT). With DSPLIT 2 a
+ * threadgroup produces one half of a head's output dimensions: it still forms all of S, but accumulates only
+ * half of P V, which is what keeps the 256-wide head's accumulators (64 registers a lane, otherwise) from
+ * costing the kernel most of its speed: 1.8 against 12 TFLOP/s at the head size 64.
+ */
+#ifndef FLASH_KEYS
+#define FLASH_KEYS 16u
+#endif
+#ifndef FLASH_SIMDS
+#define FLASH_SIMDS 4u
+#endif
+#define FLASH_QUERIES (FLASH_SIMDS * 8u)
+
+template <uint HD, uint DSPLIT>
+static inline void attention_flash_body(device half *out, device const half *q, device const half *k_cache,
+                                        device const half *v_cache, device const half *gate, constant AttnParams &p,
+                                        uint2 group, uint tid, uint simd, uint lane, threadgroup half *kv,
+                                        threadgroup float *scores, threadgroup half *weights,
+                                        threadgroup float *diagonals) {
+    constexpr uint DB = HD / 8;          /* 8-wide blocks of the head */
+    constexpr uint OHD = HD / DSPLIT;    /* output dimensions of this threadgroup */
+    constexpr uint ODB = OHD / 8;
+    /* Rows of tiles in threadgroup memory are padded: rows of 256 halves are 512 bytes apart and would all hit
+     * one bank. */
+    constexpr uint LD = HD + 8, LDV = OHD + 8, STAGE_LD = OHD + 8;
+    threadgroup half *keys = kv, *values = kv + FLASH_KEYS * LD;
+    const uint head = group.y / DSPLIT, dpart = group.y % DSPLIT, kv_head = head / (p.heads / p.kv_heads);
+    const uint row = lane / 4, part = lane % 4;  /* four lanes share a query row, four keys of a tile each */
+    const uint block_first = group.x * FLASH_QUERIES;
+    const uint token = block_first + simd * 8 + row;
+    const bool active = token < p.tokens, simd_active = block_first + simd * 8 < p.tokens;
+    const uint position = p.first_position + token;  /* a query sees the cache up to here */
+    const ulong cache_stride = (ulong)p.kv_heads * HD;
+
+    /* The block's queries come through the key and value buffer, so that none is read past the end of q. */
+    for (uint i = tid; i < FLASH_QUERIES * DB; i += FLASH_SIMDS * 32) {
+        const uint r = i / DB, chunk = i % DB;
+        uint4 v = uint4(0);
+        if (block_first + r < p.tokens)
+            v = *(device const uint4 *)(q + ((ulong)(block_first + r) * p.heads + head) * HD + chunk * 8);
+        *(threadgroup uint4 *)(kv + r * LD + chunk * 8) = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 qf[DB];
+    simdgroup_float8x8 o[ODB];
+    for (uint d = 0; d < DB; d++) simdgroup_load(qf[d], kv + simd * 8 * LD + d * 8, LD);
+    for (uint d = 0; d < ODB; d++) o[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    diagonals[simd * 64 + lane] = 0.0f;  /* only the diagonal is ever written */
+    diagonals[simd * 64 + 32 + lane] = 0.0f;
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float running_max = -INFINITY, running_sum = 0.0f;
+    const float scale = 1.4426950408889634f / sqrt(float(HD));
+    const uint block_last = p.first_position + min(block_first + FLASH_QUERIES, p.tokens) - 1;
+    const uint simd_last = p.first_position + min(block_first + simd * 8 + 8, p.tokens) - 1;
+    threadgroup float *mine = scores + simd * 8 * FLASH_KEYS;
+    threadgroup half *probabilities = weights + simd * 8 * FLASH_KEYS;
+
+    for (uint first = 0; first <= block_last; first += FLASH_KEYS) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < FLASH_KEYS * DB; i += FLASH_SIMDS * 32) {
+            const uint key = i / DB, chunk = i % DB, at = first + key;
+            uint4 k = uint4(0);
+            if (at <= block_last) k = *(device const uint4 *)(k_cache + at * cache_stride + kv_head * HD + chunk * 8);
+            *(threadgroup uint4 *)(keys + key * LD + chunk * 8) = k;
+        }
+        for (uint i = tid; i < FLASH_KEYS * ODB; i += FLASH_SIMDS * 32) {
+            const uint key = i / ODB, chunk = i % ODB, at = first + key;
+            uint4 v = uint4(0);
+            if (at <= block_last)
+                v = *(device const uint4 *)(v_cache + at * cache_stride + kv_head * HD + dpart * OHD + chunk * 8);
+            *(threadgroup uint4 *)(values + key * LDV + chunk * 8) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!simd_active || first > simd_last) continue;  /* every key of the tile is after these queries */
+
+        simdgroup_float8x8 s[FLASH_KEYS / 8];
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) s[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < DB; d++) {
+            for (uint j = 0; j < FLASH_KEYS / 8; j++) {
+                simdgroup_half8x8 k;
+                simdgroup_load(k, keys + j * 8 * LD + d * 8, LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s[j], qf[d], k, s[j]);
+            }
+        }
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) simdgroup_store(s[j], mine + j * 8, FLASH_KEYS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float x[FLASH_KEYS / 4], tile_max = -INFINITY;
+        for (uint e = 0; e < FLASH_KEYS / 4; e++) {
+            const uint at = first + part * (FLASH_KEYS / 4) + e;
+            x[e] = (active && at <= position) ? mine[row * FLASH_KEYS + part * (FLASH_KEYS / 4) + e] * scale
+                                              : -INFINITY;
+            tile_max = max(tile_max, x[e]);
+        }
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+        const float new_max = max(running_max, tile_max);
+        const float reference = new_max == -INFINITY ? 0.0f : new_max;  /* a row with nothing to see yet */
+        const float correction = exp2(running_max - reference);
+        running_max = new_max;
+        float sum = 0.0f;
+        for (uint e = 0; e < FLASH_KEYS / 4; e++) {
+            const float weight = exp2(x[e] - reference);
+            sum += weight;
+            probabilities[row * FLASH_KEYS + part * (FLASH_KEYS / 4) + e] = half(weight);
+        }
+        running_sum = running_sum * correction + sum;  /* this lane's share; the four are added at the end */
+        const bool rescale = simd_any(correction != 1.0f);
+        if (rescale && part == 0) diagonals[simd * 64 + row * 9] = correction;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (rescale) {
+            simdgroup_float8x8 diagonal;
+            simdgroup_load(diagonal, diagonals + simd * 64, 8);
+            for (uint d = 0; d < ODB; d++) simdgroup_multiply_accumulate(o[d], diagonal, o[d], zero);
+        }
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, probabilities + j * 8, FLASH_KEYS);
+            for (uint d = 0; d < ODB; d++) {
+                simdgroup_half8x8 v;
+                simdgroup_load(v, values + j * 8 * LDV + d * 8, LDV);
+                simdgroup_multiply_accumulate(o[d], pm, v, o[d]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  /* the staging below reuses the key and value buffer */
+    if (!simd_active) return;
+    running_sum += simd_shuffle_xor(running_sum, 1);
+    running_sum += simd_shuffle_xor(running_sum, 2);
+    if (part == 0) diagonals[simd * 64 + row * 9] = active ? 1.0f / running_sum : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 diagonal;
+    simdgroup_load(diagonal, diagonals + simd * 64, 8);
+    threadgroup float *stage = (threadgroup float *)kv + simd * 8 * STAGE_LD;
+    for (uint d = 0; d < ODB; d++) {
+        simdgroup_multiply_accumulate(o[d], diagonal, o[d], zero);
+        simdgroup_store(o[d], stage + d * 8, STAGE_LD);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active) return;
+    const ulong at = ((ulong)token * p.heads + head) * HD + dpart * OHD;
+    for (uint c = 0; c < OHD / 4; c++) {
+        const uint column = part * (OHD / 4) + c;
+        out[at + column] = half(stage[row * STAGE_LD + column] * sigmoid(float(gate[at + column])));
+    }
+}
+
+/* Halves of the key and value buffer: it holds the tiles, the block's queries when they are loaded and the
+ * output's staging area, whichever is largest. */
+#define FLASH_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define FLASH_KV_HALVES(HD, DSPLIT)                                                                            \
+    FLASH_MAX(FLASH_MAX(FLASH_KEYS * (((HD) + 8) + ((HD) / (DSPLIT) + 8)), FLASH_QUERIES * ((HD) + 8)),      \
+              FLASH_SIMDS * 8 * ((HD) / (DSPLIT) + 8) * 2)
+
+#define ATTENTION_FLASH_KERNEL(HD, DSPLIT)                                                                       \
+    kernel void q35_attention_flash_##HD(                                                                        \
+        device half *out [[buffer(0)]], device const half *q [[buffer(1)]],                                      \
+        device const half *k_cache [[buffer(2)]], device const half *v_cache [[buffer(3)]],                     \
+        device const half *gate [[buffer(4)]], constant AttnParams &p [[buffer(5)]],                             \
+        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                 \
+        uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {                \
+        threadgroup half kv[FLASH_KV_HALVES(HD, DSPLIT)] __attribute__((aligned(16)));                           \
+        threadgroup float scores[FLASH_SIMDS * 8 * FLASH_KEYS];                                                  \
+        threadgroup half weights[FLASH_SIMDS * 8 * FLASH_KEYS];                                                  \
+        threadgroup float diagonals[FLASH_SIMDS * 64];                                                           \
+        attention_flash_body<HD, DSPLIT>(out, q, k_cache, v_cache, gate, p, group, tid, simd, lane, kv, scores,  \
+                                         weights, diagonals);                                                    \
+    }
+
+ATTENTION_FLASH_KERNEL(256, 2) /* Qwen3.8-27B */
+ATTENTION_FLASH_KERNEL(64, 1)  /* the kernel tests' small dimensions */
+ATTENTION_FLASH_KERNEL(32, 1)  /* the tiny model */
