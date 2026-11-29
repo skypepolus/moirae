@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -105,6 +106,32 @@ def wait_for(path, seconds):
     raise RuntimeError(f"timed out waiting for {path}")
 
 
+IMAGE_PAD = 248056  # <|image_pad|> of Qwen3.8
+
+
+def submit_image_prompt(frontend, session, session_id, oracle, model):
+    """Writes the oracle's patches and submits its prompt tokens raw; returns the number of tokens."""
+    prompt = oracle["prompt_ids"].tolist()
+    # Control tokens are sent by name, the others as IDs.
+    added = {t["id"]: t["content"] for t in json.loads(
+        (MOIRAE / "models" / model / "tokenizer.json").read_text())["added_tokens"] if t["id"] >= 248044}
+    first = prompt.index(IMAGE_PAD)
+    grid_t, grid_h, grid_w = (int(v) for v in oracle["image_grid_thw"])
+    patches = oracle["pixel_values"].astype("<f2")
+    directory = session / "images"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    header = b"Q35IMG01" + struct.pack("<6I", grid_t, grid_h, grid_w, patches.shape[1], 0, 0)
+    (directory / f"{first}.patches").write_bytes(header + patches.tobytes())
+    message = b"\x02" + b"".join(
+        b"\x1d" + added[token].encode() + b"\x1a" if token in added else b"\x1f%d\x1a" % token
+        for token in prompt) + b"\x03"
+    run = subprocess.run([frontend, "--session-id", session_id, "--raw"], input=message, capture_output=True,
+                         timeout=120)
+    if run.stdout[:1] != b"\x06":
+        raise RuntimeError("the frontend refused the prompt: " + run.stderr.decode(errors="replace"))
+    return len(prompt)
+
+
 def run_case(oracle_path, timeout, engine, precision, weights):
     oracle = np.load(oracle_path)
     meta = json.loads(Path(str(oracle_path) + ".json").read_text())
@@ -133,10 +160,17 @@ def run_case(oracle_path, timeout, engine, precision, weights):
              "--shutdown-on-complete"], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         wait_for(session / "backend.sock", 300)
-        frontend = subprocess.run(
-            [build / f"{prefix}_input_frontend", "--session-id", session_id,
-             "--prompt", meta["user_prompt"]], check=True, capture_output=True, text=True)
-        prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stderr).group(1))
+        if "pixel_values" in oracle.files:
+            # A prompt with a picture: the oracle's own tokens, as a raw message, and the patches the image
+            # processor made, where the input frontend would write them (at the history index of the first
+            # image token, in a session that starts empty).
+            prompt_count = submit_image_prompt(build / f"{prefix}_input_frontend", session, session_id, oracle,
+                                                 engine["aot"])
+        else:
+            frontend = subprocess.run(
+                [build / f"{prefix}_input_frontend", "--session-id", session_id,
+                 "--prompt", meta["user_prompt"]], check=True, capture_output=True, text=True)
+            prompt_count = int(re.search(r"Tokenized (\d+) tokens", frontend.stderr).group(1))
         log, _ = backend.communicate(timeout=timeout)
         if re.search(r"Sampling: temperature", log):
             raise RuntimeError(

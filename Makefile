@@ -932,10 +932,11 @@ SRC_QWEN35 = engines/qwen3.5
 QWEN35_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5.metal
 QWEN35_VISION_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5_vision.metal
 QWEN35_BACKEND = $(SRC_QWEN35)/backend/qwen3_5_weights.c $(SRC_QWEN35)/backend/qwen3_5_forward.c \
-	$(SRC_QWEN35)/backend/qwen3_5_vision.c \
+	$(SRC_QWEN35)/backend/qwen3_5_vision.c $(SRC_QWEN35)/backend/qwen3_5_positions.c \
+	$(SRC_QWEN35)/backend/qwen3_5_images.c \
 	$(SRC_GRANITE)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c
 QWEN35_HEADERS = include/qwen3_5_config.h include/qwen3_5_weights.h include/qwen3_5_forward.h include/qwen3_5_vision.h \
-	include/metal_bridge.h
+	include/qwen3_5_positions.h include/qwen3_5_images.h include/qwen3_5_image.h include/metal_bridge.h
 
 # $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m), $(4) build directory
 define QWEN35_PRECISION_RULES
@@ -997,6 +998,15 @@ test_qwen3_5_forward: $(foreach p,$(QWEN35_TINY_PRECISIONS),build/qwen3_5_tiny/$
 
 test_qwen3_5_vision: build/qwen3_5_tiny/fp16/test_qwen3_5_vision build/qwen3_5_tiny/q8_0/test_qwen3_5_vision
 	$(PYTHON) -m unittest tests.test_qwen3_5_vision
+
+# The rotary positions of a conversation with images: plain C, no Metal.
+build/test_qwen3_5_positions: tests/test_qwen3_5_positions.c engines/qwen3.5/backend/qwen3_5_positions.c \
+		include/qwen3_5_positions.h
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/test_qwen3_5_positions.c engines/qwen3.5/backend/qwen3_5_positions.c -o $@
+.PHONY: test_qwen3_5_positions
+test_qwen3_5_positions: build/test_qwen3_5_positions
+	$(PYTHON) -m unittest tests.test_qwen3_5_positions
 
 # The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.

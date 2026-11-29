@@ -64,16 +64,21 @@ class ForwardTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def logits(self, precision, split=None):
+    def logits(self, precision, split=None, tokens=PROMPT, positions=None, overrides=None):
         binary, aot, _ = self.builds[precision]
         out = Path(self.directory.name) / "logits.bin"
         library = binary.parent / "qwen3_5_kernels.metallib"
-        command = [str(binary), str(library), str(aot), str(out), ",".join(map(str, PROMPT))]
-        if split:
-            command.append(str(split))
+        command = [str(binary), str(library), str(aot), str(out), ",".join(map(str, tokens))]
+        if split or positions is not None:
+            command.append(str(split or len(tokens)))
+        if positions is not None:
+            files = [Path(self.directory.name) / "positions.bin", Path(self.directory.name) / "overrides.bin"]
+            np.asarray(positions, "<i4").tofile(files[0])
+            np.asarray(list(overrides.values()), "<f2").tofile(files[1])
+            command += [str(files[0]), str(files[1]), ",".join(map(str, overrides))]
         run = subprocess.run(command, capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-800:])
-        return np.fromfile(out, dtype=np.float32).reshape(len(PROMPT), self.dims.vocab)
+        return np.fromfile(out, dtype=np.float32).reshape(len(tokens), self.dims.vocab)
 
     def compare(self, precision, actual):
         expected = reference.forward(PROMPT, self.builds[precision][2], self.dims)
@@ -93,6 +98,26 @@ class ForwardTests(unittest.TestCase):
         for precision in self.builds:
             with self.subTest(precision=precision):
                 self.compare(precision, self.logits(precision, split=9))
+
+    def test_image_features_and_multimodal_positions_match_the_reference(self):
+        # Text, a 2x2 image (four tokens), text, a 1x2 image (two tokens), text.
+        kinds = [0, 0, 1, 1, 1, 1, 0, 1, 1, 0]
+        tokens = np.array([5, 17, 0, 0, 0, 0, 250, 0, 0, 3])
+        positions = reference.mrope_positions(kinds, [(1, 4, 4), (1, 2, 4)])
+        rng = np.random.default_rng(4)
+        features = rng.normal(0, 1, (6, self.dims.hidden)).astype(np.float16).astype(np.float32)
+        rows = [i for i, kind in enumerate(kinds) if kind]
+        overrides = {row: features[n] for n, row in enumerate(rows)}
+        for precision in self.builds:
+            expected = reference.forward(tokens, self.builds[precision][2], self.dims, positions, overrides)
+            plain = reference.forward(tokens, self.builds[precision][2], self.dims)
+            self.assertGreater(float(np.abs(expected - plain).max()), 0.05, "the image must change the logits")
+            for split in (None, 7, 1):
+                with self.subTest(precision=precision, split=split):
+                    actual = self.logits(precision, split, tokens, positions, overrides)
+                    scale = float(np.abs(expected).max())
+                    self.assertLess(float(np.abs(actual - expected).max()), 0.05 * scale)
+                    self.assertGreaterEqual((actual.argmax(-1) == expected.argmax(-1)).mean(), 0.9)
 
     def test_a_batch_and_single_token_passes_agree(self):
         batched, stepped = self.logits("fp16"), self.logits("fp16", split=1)

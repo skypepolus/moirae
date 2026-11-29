@@ -40,6 +40,18 @@
 #error "Define QWEN35_27B or QWEN35_TINY"
 #endif
 
+/* The multimodal rotary embedding's interleaved sections (time, row, column) of config.json: 3 * the row and
+ * column sections bound the pairs that turn with the row and the column. */
+#if defined(QWEN35_27B)
+#define Q35_MROPE_H_LIMIT 33u /* sections 11, 11, 10 */
+#define Q35_MROPE_W_LIMIT 30u
+#define Q35_IMAGE_PAD_TOKEN 248056u /* <|image_pad|>: the token of each image feature */
+#else
+#define Q35_MROPE_H_LIMIT 3u /* sections 1, 1, 2 */
+#define Q35_MROPE_W_LIMIT 6u
+#define Q35_IMAGE_PAD_TOKEN 300u
+#endif
+
 #define Q35_CONV_TAPS 4
 /* Layer l is full attention when l % 4 == 3 (config.json layer_types). */
 #define Q35_IS_ATTENTION(l) (((l) % 4) == 3)

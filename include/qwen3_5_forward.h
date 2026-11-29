@@ -28,10 +28,19 @@ void *q35_norm(const Q35Forward *f);
 
 /*
  * Runs the layers over `tokens` rows of the hidden buffer that hold the embeddings of the tokens at KV
- * positions kv_start...; `rope_base` is added to a position to give its rotary angle. The Gated DeltaNet
+ * positions kv_start...; `positions` [tokens][time, row, column] are the tokens' rotary positions (the
+ * multimodal rotary embedding: all three alike for text, see qwen3_5_positions.h). The Gated DeltaNet
  * state carries over from the previous call, so the passes must follow one another in order.
  */
-void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, uint64_t rope_base);
+void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_t *positions);
+
+/*
+ * Replaces `rows` rows of the hidden buffer, from `dst_row`, with FP16 rows of the model's width read from
+ * `source`, a Metal buffer, at byte `source_offset`: the features of an image where the tokens' embeddings
+ * are. Encoded after the embedding dispatch and before q35_forward; the source must not change until the
+ * pass has completed.
+ */
+void q35_copy_rows(Q35Forward *f, void *source, uint64_t source_offset, uint32_t dst_row, uint32_t rows);
 
 /* Zeroes the recurrent state, to start a new sequence. */
 void q35_reset(Q35Forward *f);

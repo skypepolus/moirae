@@ -155,6 +155,19 @@ struct DenseParams {
     uint tokens;
 };
 
+struct CopyParams {
+    uint width;     /* values per row */
+    uint rows;
+    uint dst_row;   /* first row of dst written */
+};
+
+/* dst[dst_row + r][*] = src[r][*] for r < rows: the image features replacing the embeddings of image tokens. */
+kernel void q35_copy_rows(device half *dst [[buffer(0)]], device const half *src [[buffer(1)]],
+                          constant CopyParams &p [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= p.width || id.y >= p.rows) return;
+    dst[(ulong)(p.dst_row + id.y) * p.width + id.x] = src[(ulong)id.y * p.width + id.x];
+}
+
 /*
  * out[m][n] = sum_k x[m][k] * w[n][k], for FP16 weights whatever the build's precision: the Gated DeltaNet's
  * decay and update-strength projections (n = v_heads) stay FP16, and the dense engine's kernels do not read
@@ -181,7 +194,8 @@ struct AttnPrepParams {
     uint rotary;          /* values rotated at the start of each head; even */
     uint first_position;  /* cache slot of the first token */
     uint tokens;
-    uint rope_base;       /* added to a token's cache slot to give its rotary position */
+    uint h_limit;         /* 3 * the row section of the rotary embedding: pairs below it, 1 mod 3, follow the row */
+    uint w_limit;         /* 3 * the column section: pairs below it, 2 mod 3, follow the column */
     float eps;
     float theta;
 };
@@ -191,12 +205,17 @@ struct AttnPrepParams {
  * into the cache. One SIMD group per (token, head): heads [0, heads) are query heads, written to q_out;
  * then kv_heads key heads, written to the key cache; then kv_heads value heads, copied to the value cache.
  * Caches are [position][kv_heads][head_dim]. The rotation pairs value i with value i + rotary / 2.
+ *
+ * The rotary angle of a token comes from `positions` [token][time, row, column] (int32), the multimodal
+ * rotary embedding: pair i turns with the row if i % 3 == 1 and i < h_limit, with the column if i % 3 == 2 and
+ * i < w_limit, else with the time. Text has all three equal, whatever the limits.
  */
 kernel void q35_attn_prep(device half *q_out [[buffer(0)]], device const half *q_in [[buffer(1)]],
                           device const half *k_in [[buffer(2)]], device const half *v_in [[buffer(3)]],
                           device half *k_cache [[buffer(4)]], device half *v_cache [[buffer(5)]],
                           device const float *q_norm [[buffer(6)]], device const float *k_norm [[buffer(7)]],
-                          constant AttnPrepParams &p [[buffer(8)]], uint2 group [[threadgroup_position_in_grid]],
+                          device const int *positions [[buffer(8)]],
+                          constant AttnPrepParams &p [[buffer(9)]], uint2 group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
     const uint token = group.x, which = group.y;
     const uint position = p.first_position + token;
@@ -230,7 +249,8 @@ kernel void q35_attn_prep(device half *q_out [[buffer(0)]], device const half *q
     for (uint i = lane; i < half_rotary; i += 32) {
         float first = float(source[i]) * scale * weight[i];
         float second = float(source[i + half_rotary]) * scale * weight[i + half_rotary];
-        float angle = float(p.rope_base + position) * precise::exp(-log_theta * float(2 * i) / float(p.rotary));
+        const uint axis = (i % 3 == 1 && i < p.h_limit) ? 1 : ((i % 3 == 2 && i < p.w_limit) ? 2 : 0);
+        float angle = float(positions[token * 3 + axis]) * precise::exp(-log_theta * float(2 * i) / float(p.rotary));
         float c = precise::cos(angle), s = precise::sin(angle);
         target[i] = half(first * c - second * s);
         target[i + half_rotary] = half(second * c + first * s);

@@ -153,23 +153,28 @@ class KernelTests(unittest.TestCase):
 
     # ---- attention ----
 
-    def check_prep(self, d, tokens, first, atol=2e-3, rope_base=0):
+    def check_prep(self, d, tokens, first, atol=2e-3, rope_base=0, positions=None, sections=None):
         rng = np.random.default_rng(5)
         q_in = half(rng.normal(0, 1.5, (tokens, d["heads"], d["head_dim"])))
         k_in = half(rng.normal(0, 1.5, (tokens, d["kv_heads"], d["head_dim"])))
         v_in = half(rng.normal(0, 1, (tokens, d["kv_heads"], d["head_dim"])))
         q_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
         k_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
-        positions = rope_base + first + np.arange(tokens)
-        expected_q = reference.rope_partial(reference.rmsnorm(q_in, q_norm, d["eps"]), positions, d["rotary"], d["theta"])
-        expected_k = reference.rope_partial(reference.rmsnorm(k_in, k_norm, d["eps"]), positions, d["rotary"], d["theta"])
+        if positions is None:
+            positions = np.repeat((rope_base + first + np.arange(tokens))[:, None], 3, axis=1)
+        positions = np.asarray(positions, np.int32)
+        limits = (3 * sections[1], 3 * sections[2]) if sections else (0, 0)
+        expected_q = reference.rope_partial(reference.rmsnorm(q_in, q_norm, d["eps"]), positions, d["rotary"],
+                                            d["theta"], sections or (0, 0, 0))
+        expected_k = reference.rope_partial(reference.rmsnorm(k_in, k_norm, d["eps"]), positions, d["rotary"],
+                                            d["theta"], sections or (0, 0, 0))
         cache_bytes = (first + tokens) * d["kv_heads"] * d["head_dim"] * 2
         result = self.run_kernel(
             "q35_attn_prep", (tokens, d["heads"] + 2 * d["kv_heads"], 1), (32, 1, 1),
             {0: tokens * d["heads"] * d["head_dim"] * 2, 1: q_in.astype(np.float16), 2: k_in.astype(np.float16),
-             3: v_in.astype(np.float16), 4: cache_bytes, 5: cache_bytes, 6: q_norm, 7: k_norm},
-            {8: struct.pack("<IIIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
-                            rope_base, d["eps"], d["theta"])}, [0, 4, 5])
+             3: v_in.astype(np.float16), 4: cache_bytes, 5: cache_bytes, 6: q_norm, 7: k_norm, 8: positions},
+            {9: struct.pack("<IIIIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
+                            limits[0], limits[1], d["eps"], d["theta"])}, [0, 4, 5])
         q = np.frombuffer(result[0], np.float16)[:expected_q.size].astype(np.float32).reshape(expected_q.shape)
         keys = np.frombuffer(result[4], np.float16)[:(first + tokens) * d["kv_heads"] * d["head_dim"]].astype(np.float32)
         values = np.frombuffer(result[5], np.float16)[:keys.size].astype(np.float32)
@@ -184,6 +189,26 @@ class KernelTests(unittest.TestCase):
 
     def test_the_rotation_follows_the_history_offset_and_not_the_cache_slot(self):
         self.check_prep(SMALL, 4, 2, rope_base=57)
+
+    def test_the_multimodal_rotation_turns_pairs_with_the_time_row_or_column(self):
+        # The pairs go time, row, column, time, ... until each section runs out. 16 values rotate: 8 pairs.
+        positions = reference.mrope_positions([0, 0, 1, 1, 1, 1, 0, 0], [(1, 4, 4)])
+        self.check_prep(SMALL, 8, 3, positions=positions, sections=(3, 3, 2))
+        # Qwen3.8's sections and sizes; the first position is where the cache is, the angle is the position's.
+        self.check_prep(REAL, 8, 0, positions=positions, sections=(11, 11, 10))
+
+    def test_rows_are_copied_over_the_hidden_buffer(self):
+        rng = np.random.default_rng(8)
+        width, rows, dst, total = 96, 5, 3, 12
+        hidden = half(rng.normal(0, 1, (total, width)))
+        source = half(rng.normal(0, 1, (rows, width)))
+        result = self.run_kernel("q35_copy_rows", ((width + 255) // 256, rows, 1), (256, 1, 1),
+                                 {0: hidden.astype(np.float16), 1: source.astype(np.float16)},
+                                 {2: struct.pack("<III", width, rows, dst)}, [0])
+        expected = hidden.copy()
+        expected[dst:dst + rows] = source
+        np.testing.assert_array_equal(np.frombuffer(result[0], np.float16)[:total * width].astype(np.float32)
+                                      .reshape(total, width), expected)
 
     def test_a_small_fp16_product(self):
         rng = np.random.default_rng(11)

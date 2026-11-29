@@ -13,6 +13,8 @@
 #include "qwen_model_config.h"
 #include "qwen3_5_config.h"
 #include "qwen3_5_forward.h"
+#include "qwen3_5_images.h"
+#include "qwen3_5_positions.h"
 #include "qwen3_5_weights.h"
 /* Sampling defaults of the model's generation_config.json (thinking mode). Override with -D; temperature 0 is greedy. */
 #ifndef MOIRAE_TEMPERATURE
@@ -250,6 +252,17 @@ int main(int argc, char** argv) {
     uint64_t processed_history_end = context_start_offset;
     uint32_t current_seq_len = 0;
     int exit_status = 0;
+    /* Images in the history: their positions, and the features that replace the embeddings of their tokens. */
+    Q35Images* images = q35_images_create(active_session_id);
+    Q35Cursor cursor;
+    q35_cursor_init(&cursor, NULL, 0);
+    cursor.index = context_start_offset;
+    uint64_t scanned_end = context_start_offset;
+    static int32_t positions[Q35_MAX_TOKENS * 3];
+    if (!images) {
+        fprintf(stderr, "[Backend] Failed to allocate the image registry.\n");
+        return 1;
+    }
 
     // 7. Setup UDS Server
     int server_sock = setup_uds_server(backend_path);
@@ -337,6 +350,15 @@ int main(int argc, char** argv) {
         int has_next_token = 0;
         double prefill_start_time = get_time_sec();
 
+        if (q35_images_scan(images, session.tokens, scanned_end, prefill_end) != 0) {
+            fprintf(stderr, "[Backend] The images of the prompt could not be read.\n");
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR, memory_order_release);
+            release_session_owner(&session, backend_owner);
+            continue;
+        }
+        scanned_end = prefill_end;
+        cursor.images = q35_images_list(images, &cursor.count);
+
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
             if (chunk_tokens > Q35_MAX_TOKENS) chunk_tokens = Q35_MAX_TOKENS;
@@ -353,7 +375,21 @@ int main(int argc, char** argv) {
                                              model_weights.token_embd.ggml_type);
             }
             metal_barrier();
-            q35_forward(forward, chunk_tokens, current_seq_len, context_start_offset);
+            /* Where the chunk holds image tokens, their features replace the embeddings. */
+            const uint32_t image_count = cursor.count;
+            for (uint32_t i = 0; i < image_count; i++) {
+                const uint64_t first = cursor.images[i].first, end = first + Q35_IMAGE_TOKENS(&cursor.images[i]);
+                const uint64_t low = first > processed_history_end ? first : processed_history_end;
+                const uint64_t chunk_end = processed_history_end + chunk_tokens;
+                const uint64_t high = end < chunk_end ? end : chunk_end;
+                if (low < high)
+                    q35_copy_rows(forward, q35_images_features(images, i),
+                                  (low - first) * Q35_HIDDEN * sizeof(uint16_t),
+                                  (uint32_t)(low - processed_history_end), (uint32_t)(high - low));
+            }
+            metal_barrier();
+            q35_cursor_next(&cursor, chunk_tokens, positions);
+            q35_forward(forward, chunk_tokens, current_seq_len, positions);
             current_seq_len += chunk_tokens;
             processed_history_end += chunk_tokens;
 
@@ -452,7 +488,9 @@ int main(int argc, char** argv) {
             metal_dispatch_embed(q35_hidden(forward), weights_buffer, model_weights.token_embd.offset,
                                  out_token_id, Q35_HIDDEN, model_weights.token_embd.ggml_type);
             metal_barrier();
-            q35_forward(forward, 1, current_seq_len, context_start_offset);
+            int32_t position[3];
+            q35_cursor_next(&cursor, 1, position);
+            q35_forward(forward, 1, current_seq_len, position);
             next_token = next_token_from_row(forward, &model_weights, weights_buffer, 0, logits, out_token_id,
                                              &session.tokens[context_start_offset],
                                              output_offset + 1 - context_start_offset);
@@ -465,6 +503,8 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+
+        scanned_end = processed_history_end; /* what the model wrote is not searched for images */
 
         /* Tell the output frontend how the reply ended. */
         int ended_with_eos = has_next_token &&

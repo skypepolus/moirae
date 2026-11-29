@@ -15,6 +15,7 @@ typedef struct {
 } Q35VisionConfig;
 
 #define Q35_VISION_27B {16, 16, 2, 2, 48, 10000.0f}
+#define Q35_VISION_MERGE 2u /* the merge of Q35_VISION_27B */
 
 typedef struct Q35Vision Q35Vision;
 

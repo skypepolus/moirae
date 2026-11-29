@@ -12,11 +12,12 @@
 typedef struct { uint32_t channels, taps, tokens; } ConvParams;
 typedef struct { uint32_t k_heads, v_heads, k_dim, v_dim, tokens; float eps; } DeltaParams;
 typedef struct {
-    uint32_t heads, kv_heads, head_dim, rotary, first_position, tokens, rope_base;
+    uint32_t heads, kv_heads, head_dim, rotary, first_position, tokens, h_limit, w_limit;
     float eps, theta;
 } AttnPrepParams;
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens; } AttnParams;
 typedef struct { uint32_t k, n, tokens; } DenseParams;
+typedef struct { uint32_t width, rows, dst_row; } CopyParams;
 
 struct Q35Forward {
     const Q35Weights *w;
@@ -27,6 +28,7 @@ struct Q35Forward {
     void *qkv, *z, *alpha, *beta, *delta_out;  /* Gated DeltaNet */
     void *q_raw, *gate, *k_raw, *v_raw, *q, *attn_out;  /* full attention */
     void *conv_out;                            /* FP32 [token][conv channels] */
+    void *positions;                           /* int32 [token][time, row, column]: the rotary positions */
     /* Recurrent state, per Gated DeltaNet layer. */
     void *conv_state;                          /* FP32 [layer][channel][taps - 1] */
     void *delta_state;                         /* FP32 [layer][v heads][v dim][k dim] */
@@ -71,11 +73,12 @@ Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv
     f->q = activation(Q35_Q_WIDTH, HALF);
     f->attn_out = activation(Q35_Q_WIDTH, HALF);
     f->conv_out = activation(Q35_CONV_CHANNELS, 4);
+    f->positions = activation(3, 4);
     f->conv_state = metal_allocate_buffer(CONV_STATE_BYTES * Q35_DELTA_LAYERS);
     f->delta_state = metal_allocate_buffer(DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
     void *all[] = {f->hidden, f->norm, f->mix, f->down, f->gate_mlp, f->up_mlp, f->inter, f->qkv, f->z, f->alpha,
                    f->beta, f->delta_out, f->q_raw, f->gate, f->k_raw, f->v_raw, f->q, f->attn_out, f->conv_out,
-                   f->conv_state, f->delta_state};
+                   f->positions, f->conv_state, f->delta_state};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
         if (!all[i]) {
             fprintf(stderr, "[Backend] Failed to allocate Metal activation or state buffers.\n");
@@ -94,6 +97,13 @@ void q35_reset(Q35Forward *f) {
     metal_commit_and_wait();
     memset(metal_buffer_contents(f->conv_state), 0, CONV_STATE_BYTES * Q35_DELTA_LAYERS);
     memset(metal_buffer_contents(f->delta_state), 0, DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
+}
+
+void q35_copy_rows(Q35Forward *f, void *source, uint64_t source_offset, uint32_t dst_row, uint32_t rows) {
+    CopyParams p = {Q35_HIDDEN, rows, dst_row};
+    const uint32_t groups[3] = {(Q35_HIDDEN + 255) / 256, rows, 1}, threads[3] = {256, 1, 1};
+    metal_dispatch_custom("q35_copy_rows", (MetalBinding[]){{f->hidden, 0}, {source, source_offset}}, 2, &p, sizeof p, groups,
+                          threads);
 }
 
 /* out = in * W^T for `tokens` rows: a GEMV for one token, a batched GEMM for more. */
@@ -162,7 +172,7 @@ static void gated_delta_net(Q35Forward *f, uint32_t layer, uint32_t tokens) {
     project(f, f->mix, f->delta_out, &w->out, tokens, Q35_HIDDEN, Q35_VALUE_TOTAL);
 }
 
-static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint32_t kv_start, uint64_t rope_base) {
+static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint32_t kv_start) {
     const Q35Layer *w = &f->w->layers[layer];
     const uint64_t slot_bytes = (uint64_t)f->context * Q35_KV_WIDTH * HALF;
     const uint64_t keys = (uint64_t)Q35_ATTENTION_SLOT(layer) * 2 * slot_bytes, values = keys + slot_bytes;
@@ -172,12 +182,12 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     project(f, f->v_raw, f->norm, &w->v, tokens, Q35_KV_WIDTH, Q35_HIDDEN);
     metal_barrier();
 
-    AttnPrepParams prep = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, Q35_ROTARY, kv_start, tokens, (uint32_t)rope_base,
-                           MOIRAE_RMS_NORM_EPS, Q35_ROPE_THETA};
+    AttnPrepParams prep = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, Q35_ROTARY, kv_start, tokens, Q35_MROPE_H_LIMIT,
+                           Q35_MROPE_W_LIMIT, MOIRAE_RMS_NORM_EPS, Q35_ROPE_THETA};
     custom("q35_attn_prep",
            (MetalBinding[]){{f->q, 0}, {f->q_raw, 0}, {f->k_raw, 0}, {f->v_raw, 0}, {f->kv, keys}, {f->kv, values},
-                            {f->weights, w->q_norm.offset}, {f->weights, w->k_norm.offset}},
-           8, &prep, sizeof prep, tokens, Q35_HEADS + 2 * Q35_KV_HEADS, 32);
+                            {f->weights, w->q_norm.offset}, {f->weights, w->k_norm.offset}, {f->positions, 0}},
+           9, &prep, sizeof prep, tokens, Q35_HEADS + 2 * Q35_KV_HEADS, 32);
     metal_barrier();
 
     AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
@@ -188,12 +198,13 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
 }
 
-void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, uint64_t rope_base) {
+void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_t *positions) {
+    memcpy(metal_buffer_contents(f->positions), positions, (size_t)tokens * 3 * sizeof *positions);
     rms_norm(f, f->norm, f->hidden, &f->w->layers[0].attn_norm, tokens);
     metal_barrier();
     for (uint32_t l = 0; l < Q35_LAYERS; l++) {
         const Q35Layer *w = &f->w->layers[l];
-        if (Q35_IS_ATTENTION(l)) gated_attention(f, l, tokens, kv_start, rope_base);
+        if (Q35_IS_ATTENTION(l)) gated_attention(f, l, tokens, kv_start);
         else gated_delta_net(f, l, tokens);
         metal_barrier();
         add_and_norm(f, f->mix, &w->ffn_norm, tokens);
