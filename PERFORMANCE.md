@@ -923,5 +923,33 @@ That is faster than the FP16 weights (530 tok/s at 3.4K), which I have not expla
 after its write, where the FP16 weights are read from memory.
 The same kernels and dispatch are in the Qwen2.5 and DeepSeek-R1-Distill-Qwen-32B engines, whose bridges are separate
 copies. Their prefill of 3,602 tokens (Q4_K_M, greedy, 32 generated tokens identical with and without it, oracles unchanged):
-Qwen2.5-32B 16.9 s to 14.6 s (213 to 247 tok/s), DeepSeek-R1-Distill-Qwen-32B 18.6 s to 15.8 s (194 to 229 tok/s). The gain is
+Qwen2.5-32B 16.9 s to 14.6 s (213 to 247 tok/s), DeepSeek-R1-Distill-Qwen-32B 18.6 s to 15.8 s (194 to 229 tok/s).
 The gain is smaller than on Qwen3.8; I did not profile where the rest of their prefill goes.
+
+### Qwen3.8 prefill: what is left (Q4_K_M, predecoded)
+
+Skipping one kind of kernel at a time (a temporary hook in `metal_dispatch_custom`, not kept):
+
+| Prompt | Total | Delta scan | Flash attention | Convolution | All `q35_*` kernels |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,402 tokens | 5.9 s | 0.4 s | 0.1 s | below noise | 1.2 s |
+| 27,182 tokens | 72.6 s | not resolved (noise of several seconds) | 19.2 s | | |
+
+The rest of the 3.4K prefill, 4.7 s, is the weight matrix products and the norms: 27 B parameters x 2 x 3,402 tokens
+is 184 TFLOP, so about 39 TFLOP/s. At 27K tokens attention is the one large item left (26% of the time, about 7.6 TFLOP/s
+of useful work), and four attempts to speed up `q35_attention_flash_256` did not help, measured standalone at 4,096 tokens
+(24 heads, 2.1 TFLOP causal; the kernel as it is takes 34 ms, 6.0 TFLOP/s):
+
+| Change | Time |
+| --- | ---: |
+| Tiles of 8 keys / 32 keys | 33 ms / 38 ms |
+| 2 or 1 SIMD groups to a threadgroup (grid adjusted) | 43 ms / 86 ms; 8 does not compile |
+| Next tile read into registers during the products, two tile buffers, one barrier a tile | 39 ms |
+| S = Q K^T split into 2 / 4 / 8 independent chains of products (added by the identity) | 35 ms / 119 ms / 190 ms (registers spill) |
+
+Taking the products out of the kernel one at a time changes nothing (S alone, P V alone: 34 ms), and taking both out
+leaves 8.8 ms, with the global loads alone 7 ms, so the products are not simply throughput- or latency-bound; what
+limits them is probably the 64 + 32 registers of query fragments and accumulators. A different structure (the Metal 4
+tensor operations for S and P V, or sharing S between the two halves of the output dimensions) is the next thing to try;
+the most it can save is about 10 s of 73 at 27K tokens and nothing at 3.4K. The delta scan, at 0.4 s of 5.9 s, is not
+worth the work.
