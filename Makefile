@@ -771,6 +771,20 @@ test_qwen_oracle: qwen_backend_fp16 qwen_input_frontend qwen_output_frontend qwe
 test_deepseek_oracle: deepseek_backend_fp16 deepseek_input_frontend deepseek_output_frontend deepseek_session_create
 	python3 tests/test_greedy_oracle.py --engine deepseek-r1
 
+# ---- Qwen3.5 hybrid engine (Qwen3.8): Gated DeltaNet and gated attention ----
+# The kernels are checked against ananke/tools/qwen35_export/reference.py before the engine exists.
+QWEN3_5_BUILD_DIR = build/qwen3.5
+.PHONY: qwen3_5_kernels test_qwen3_5_kernels
+qwen3_5_kernels: $(QWEN3_5_BUILD_DIR)/qwen3_5_kernels.metallib
+
+$(QWEN3_5_BUILD_DIR)/qwen3_5_kernels.metallib: engines/qwen3.5/kernels/qwen3_5.metal
+	mkdir -p $(QWEN3_5_BUILD_DIR)
+	xcrun -sdk macosx metal -O3 -c $< -o $(QWEN3_5_BUILD_DIR)/qwen3_5.air
+	xcrun -sdk macosx metallib $(QWEN3_5_BUILD_DIR)/qwen3_5.air -o $@
+
+test_qwen3_5_kernels:
+	python3 -m unittest tests.test_qwen3_5_kernels
+
 # ---- Dense GQA engine: Granite 4.2 8B/30B, DeepSeek-R1-Distill-Llama-70B, Qwen 2.5 72B ----
 SRC_GRANITE = engines/granite-4.2
 GRANITE_KERNEL_DIR = $(SRC_GRANITE)/kernels

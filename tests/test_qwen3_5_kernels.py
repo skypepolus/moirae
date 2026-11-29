@@ -1,0 +1,221 @@
+"""The Qwen3.5 Metal kernels (engines/qwen3.5/kernels) against the NumPy reference.
+
+Each kernel runs through tests/metal_run.m on random inputs, small and at the real model's sizes, and is
+compared with the building blocks of ananke/tools/qwen35_export/reference.py, which are themselves checked
+against Hugging Face (ananke/tests/test_convert_qwen35_safetensors_aot.py). Activations are half, so the
+inputs are rounded to half first and the tolerances are those of a half result.
+"""
+import importlib.util
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import numpy as np
+except ImportError:
+    raise unittest.SkipTest("numpy is required")
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT.parent / "ananke" / "tools" / "qwen35_export"
+sys.path.insert(0, str(TOOLS))
+sys.path.insert(0, str(ROOT.parent / "ananke" / "tools" / "qwen_export"))
+SPEC = importlib.util.spec_from_file_location("qwen35_reference", TOOLS / "reference.py")
+reference = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(reference)
+
+REAL = dict(heads=24, kv_heads=4, head_dim=256, rotary=64, theta=1e7, k_heads=16, v_heads=48, k_dim=128,
+            v_dim=128, eps=1e-6, taps=4)
+SMALL = dict(heads=4, kv_heads=2, head_dim=64, rotary=16, theta=1e4, k_heads=2, v_heads=4, k_dim=16,
+             v_dim=16, eps=1e-6, taps=4)
+
+
+def half(array):
+    """Values rounded to half precision and back, as the kernels see them."""
+    return np.asarray(array, dtype=np.float32).astype(np.float16).astype(np.float32)
+
+
+class KernelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        root = Path(cls.directory.name)
+        try:
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-O3", "-c",
+                            str(ROOT / "engines/qwen3.5/kernels/qwen3_5.metal"), "-o", str(root / "k.air")],
+                           check=True, capture_output=True)
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k.air"), "-o", str(root / "k.metallib")],
+                           check=True, capture_output=True)
+            subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O2", str(ROOT / "tests/metal_run.m"),
+                            "-framework", "Metal", "-framework", "Foundation", "-o", str(root / "metal_run")],
+                           check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise unittest.SkipTest("the Metal toolchain is not available: %s" % error)
+        cls.library, cls.runner = root / "k.metallib", root / "metal_run"
+        cls.counter = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def run_kernel(self, kernel, grid, threads, buffers, constants, dump):
+        """Runs `kernel`; buffers maps an index to an array (or a byte count of zeros), constants an index to
+        bytes; returns the dumped buffers as bytes."""
+        root = Path(self.directory.name)
+        command = [str(self.runner), str(self.library), kernel, "--grid", ",".join(map(str, grid)),
+                   "--threads", ",".join(map(str, threads))]
+        for index, content in buffers.items():
+            if isinstance(content, int):
+                command += ["--buf", f"{index}:-:{content}"]
+            else:
+                KernelTests.counter += 1
+                path = root / f"in{KernelTests.counter}.bin"
+                path.write_bytes(np.ascontiguousarray(content).tobytes())
+                command += ["--buf", f"{index}:{path}"]
+        for index, content in constants.items():
+            command += ["--const", f"{index}:{content.hex()}"]
+        outputs = {}
+        for index in dump:
+            outputs[index] = root / f"out{index}.bin"
+            command += ["--dump", f"{index}:{outputs[index]}"]
+        run = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return {index: path.read_bytes() for index, path in outputs.items()}
+
+    # ---- convolution ----
+
+    def check_conv(self, channels, taps, steps):
+        rng = np.random.default_rng(1)
+        kernel = rng.normal(0, 0.5, (channels, taps)).astype(np.float32)
+        state = np.zeros((taps - 1, channels), np.float32)
+        kernel_state = np.zeros((channels, taps - 1), np.float32)
+        for tokens in steps:
+            x = half(rng.normal(0, 1, (tokens, channels)))
+            expected, state = reference.causal_conv_silu(x, kernel, state)
+            result = self.run_kernel(
+                "q35_conv_silu", ((channels + 255) // 256, 1, 1), (256, 1, 1),
+                {0: tokens * channels * 4, 1: x.astype(np.float16), 2: kernel_state, 3: kernel},
+                {4: struct.pack("<III", channels, taps, tokens)}, [0, 2])
+            out = np.frombuffer(result[0], np.float32)[:tokens * channels].reshape(tokens, channels)
+            np.testing.assert_allclose(out, expected, rtol=1e-4, atol=1e-5)
+            kernel_state = np.frombuffer(result[2], np.float32)[:channels * (taps - 1)].reshape(channels, taps - 1).copy()
+            np.testing.assert_allclose(kernel_state, state.T, rtol=0, atol=0)
+
+    def test_the_convolution_carries_its_state_between_calls(self):
+        self.check_conv(200, 4, [5, 1, 1, 3])
+
+    def test_the_convolution_at_the_real_width(self):
+        self.check_conv(REAL["k_heads"] * REAL["k_dim"] * 2 + REAL["v_heads"] * REAL["v_dim"], 4, [7, 1])
+
+    # ---- delta rule ----
+
+    def check_delta(self, d, steps, seed):
+        rng = np.random.default_rng(seed)
+        channels = 2 * d["k_heads"] * d["k_dim"] + d["v_heads"] * d["v_dim"]
+        value_total = d["v_heads"] * d["v_dim"]
+        decay = -np.exp(rng.uniform(-1.0, 1.5, d["v_heads"])).astype(np.float32)
+        dt_bias = rng.normal(0, 0.5, d["v_heads"]).astype(np.float32)
+        norm = rng.normal(1, 0.1, d["v_dim"]).astype(np.float32)
+        width = max(32, (max(d["k_dim"], d["v_dim"]) + 31) // 32 * 32)
+        state = np.zeros((d["v_heads"], d["k_dim"], d["v_dim"]), np.float32)
+        kernel_state = np.zeros((d["v_heads"], d["v_dim"], d["k_dim"]), np.float32)
+        for tokens in steps:
+            conv = rng.normal(0, 1, (tokens, channels)).astype(np.float32)
+            alpha, beta_in = half(rng.normal(0, 1, (tokens, d["v_heads"]))), half(rng.normal(0, 1, (tokens, d["v_heads"])))
+            z = half(rng.normal(0, 1, (tokens, value_total)))
+            query = conv[:, :d["k_heads"] * d["k_dim"]].reshape(tokens, d["k_heads"], d["k_dim"])
+            key = conv[:, d["k_heads"] * d["k_dim"]:2 * d["k_heads"] * d["k_dim"]].reshape(tokens, d["k_heads"], d["k_dim"])
+            value = conv[:, 2 * d["k_heads"] * d["k_dim"]:].reshape(tokens, d["v_heads"], d["v_dim"])
+            log_decay = decay * reference.softplus(alpha + dt_bias)
+            expected, state = reference.delta_rule(query, key, value, log_decay, reference.sigmoid(beta_in), state)
+            expected = reference.gated_rms_norm(expected, z.reshape(tokens, d["v_heads"], d["v_dim"]), norm, d["eps"])
+            result = self.run_kernel(
+                "q35_delta_rule", (d["v_heads"], 1, 1), (width, 1, 1),
+                {0: tokens * value_total * 2, 1: kernel_state, 2: conv, 3: alpha.astype(np.float16),
+                 4: beta_in.astype(np.float16), 5: z.astype(np.float16), 6: decay, 7: dt_bias, 8: norm},
+                {9: struct.pack("<IIIIIf", d["k_heads"], d["v_heads"], d["k_dim"], d["v_dim"], tokens, d["eps"])},
+                [0, 1])
+            out = np.frombuffer(result[0], np.float16)[:tokens * value_total].astype(np.float32)
+            np.testing.assert_allclose(out.reshape(tokens, d["v_heads"], d["v_dim"]), expected, rtol=3e-3, atol=3e-3)
+            kernel_state = np.frombuffer(result[1], np.float32)[:state.size].reshape(kernel_state.shape).copy()
+            np.testing.assert_allclose(kernel_state.transpose(0, 2, 1), state, rtol=2e-4, atol=2e-5)
+
+    def test_the_delta_rule_carries_its_state_between_calls(self):
+        self.check_delta(SMALL, [6, 1, 1, 4], 2)
+
+    def test_the_delta_rule_at_the_real_sizes(self):
+        self.check_delta(REAL, [5, 1, 1], 3)
+
+    def test_a_value_head_group_of_one_key_head(self):
+        self.check_delta(dict(SMALL, k_heads=4, v_heads=4), [3], 4)
+
+    # ---- attention ----
+
+    def check_prep(self, d, tokens, first, atol=2e-3):
+        rng = np.random.default_rng(5)
+        q_in = half(rng.normal(0, 1.5, (tokens, d["heads"], d["head_dim"])))
+        k_in = half(rng.normal(0, 1.5, (tokens, d["kv_heads"], d["head_dim"])))
+        v_in = half(rng.normal(0, 1, (tokens, d["kv_heads"], d["head_dim"])))
+        q_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
+        k_norm = rng.normal(1, 0.2, d["head_dim"]).astype(np.float32)
+        positions = first + np.arange(tokens)
+        expected_q = reference.rope_partial(reference.rmsnorm(q_in, q_norm, d["eps"]), positions, d["rotary"], d["theta"])
+        expected_k = reference.rope_partial(reference.rmsnorm(k_in, k_norm, d["eps"]), positions, d["rotary"], d["theta"])
+        cache_bytes = (first + tokens) * d["kv_heads"] * d["head_dim"] * 2
+        result = self.run_kernel(
+            "q35_attn_prep", (tokens, d["heads"] + 2 * d["kv_heads"], 1), (32, 1, 1),
+            {0: tokens * d["heads"] * d["head_dim"] * 2, 1: q_in.astype(np.float16), 2: k_in.astype(np.float16),
+             3: v_in.astype(np.float16), 4: cache_bytes, 5: cache_bytes, 6: q_norm, 7: k_norm},
+            {8: struct.pack("<IIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
+                            d["eps"], d["theta"])}, [0, 4, 5])
+        q = np.frombuffer(result[0], np.float16)[:expected_q.size].astype(np.float32).reshape(expected_q.shape)
+        keys = np.frombuffer(result[4], np.float16)[:(first + tokens) * d["kv_heads"] * d["head_dim"]].astype(np.float32)
+        values = np.frombuffer(result[5], np.float16)[:keys.size].astype(np.float32)
+        keys = keys.reshape(first + tokens, d["kv_heads"], d["head_dim"])[first:]
+        values = values.reshape(first + tokens, d["kv_heads"], d["head_dim"])[first:]
+        np.testing.assert_allclose(q, expected_q, rtol=2e-3, atol=atol)
+        np.testing.assert_allclose(keys, expected_k, rtol=2e-3, atol=atol)
+        np.testing.assert_array_equal(values, v_in)
+
+    def test_the_queries_and_keys_are_normalized_rotated_and_cached(self):
+        self.check_prep(SMALL, 5, 3)
+
+    def test_the_rotation_at_the_real_sizes_and_a_far_position(self):
+        self.check_prep(REAL, 3, 1000)
+        # Past 100,000 an angle of about 10^5 radians is only good to about 0.01 in float32, in the kernel
+        # as in Hugging Face; the reference computes it in float64.
+        self.check_prep(REAL, 2, 200000, atol=0.03)
+
+    def check_attention(self, d, tokens, first, seed):
+        rng = np.random.default_rng(seed)
+        total = first + tokens
+        q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        keys = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        values = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
+        gate = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
+        expected = reference.attend(q, keys, values, gate, first)
+        result = self.run_kernel(
+            "q35_attention", (tokens, d["heads"], 1), (256, 1, 1),
+            {0: expected.size * 2, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16),
+             4: gate.astype(np.float16)},
+            {5: struct.pack("<IIIII", d["heads"], d["kv_heads"], d["head_dim"], first, tokens)}, [0])
+        out = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
+        np.testing.assert_allclose(out, expected, rtol=3e-3, atol=3e-3)
+
+    def test_attention_over_a_prompt(self):
+        self.check_attention(SMALL, 9, 0, 6)
+
+    def test_attention_for_one_token_after_a_long_cache(self):
+        self.check_attention(REAL, 1, 700, 7)
+
+    def test_attention_for_a_chunk_after_a_cache(self):
+        self.check_attention(REAL, 4, 37, 8)
+
+    def test_attention_over_the_first_position_only(self):
+        self.check_attention(SMALL, 1, 0, 9)
+
+
+if __name__ == "__main__":
+    unittest.main()
