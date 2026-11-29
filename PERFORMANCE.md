@@ -843,7 +843,37 @@ matrices' elements from registers (`thread_elements`), which was several times s
 Its output matches the NumPy reference, and so Hugging Face, to the tolerance of the FP16 activations
 (`make test_qwen3_5_vision`). The default limit of 1,310,720 pixels is 5,120 patches.
 
-### Qwen3.8 decoding over a long cache (split-K attention)
+### Qwen3.8 prefill over a long prompt (flash attention)
+
+`q35_attention` gave each (token, query head) one threadgroup that walked the cache with scalar code, which made
+the 16 full-attention layers cost O(n^2) at under 1 TFLOP/s: a 27K-token prompt spent about 184 s of its 279 s there.
+`q35_attention_flash_<head size>` computes causal attention for a batch of tokens on the matrix units (see its
+comment in `engines/qwen3.5/kernels/qwen3_5.metal`): 32 queries of a head to a threadgroup, keys and values in tiles of
+16 through threadgroup memory, an online softmax whose scores go through a small threadgroup buffer. Standalone
+(`q35_attention_flash_256`, 24 heads on 4 key-value heads, 4,096 tokens, 2.1 TFLOP causal) it took:
+
+| Variant | Time | TFLOP/s |
+| --- | ---: | ---: |
+| All 256 output dimensions in one threadgroup | 118 ms | 1.7 |
+| Rows of the tiles padded by 8 halves | 118 ms | 1.7 |
+| Two halves of the output dimensions to two threadgroups (kept) | 32 ms | 6.4 |
+| Four quarters | 54 ms | 3.8 |
+
+With all 256 dimensions the 32 accumulator matrices are 64 registers a lane and the kernel runs at a seventh of the
+speed of the 64-wide head (12 TFLOP/s). Splitting the output dimensions makes each threadgroup form all of S but
+accumulate half of P V. Qwen3.8-27B Q4_K_M, greedy, one prompt of the given length (Apple M5 Max):
+
+| Prompt | Before | After |
+| --- | ---: | ---: |
+| 3,402 tokens | 11.8 s (287 tok/s) | 9.3 s (367 tok/s) |
+| 10,202 tokens | about 61 s (estimated: 35.7 s without attention plus the measured scaling) | 30.3 s (337 tok/s) |
+| 27,182 tokens | 279 s (97 tok/s) | 97 s (280 tok/s) |
+
+What is left at 3.4K tokens (9.2 s), found by skipping one kernel kind at a time: the weight matrix products about 7.5 s
+(about 24 TFLOP/s through the Metal 4 path), the Gated DeltaNet recurrence `q35_delta_rule` 1.2 s (one threadgroup of 128
+threads for each of 48 value heads, three reductions a token, the state in device memory), the convolution 0.2 s,
+the attention itself about 0.4 s (computed from the kernel's throughput, not timed). The recurrence is the next candidate: its state could stay in registers.
+
 
 `q35_attention` gives each (token, query head) one threadgroup that walks the whole cache, so a decoded token keeps
 24 threadgroups busy and the six query heads of a key-value head each read its keys and values. For up to 8 tokens
