@@ -1008,6 +1008,15 @@ build/test_qwen3_5_positions: tests/test_qwen3_5_positions.c engines/qwen3.5/bac
 test_qwen3_5_positions: build/test_qwen3_5_positions
 	$(PYTHON) -m unittest tests.test_qwen3_5_positions
 
+# The Qwen3.8 frontend's image preprocessing, against Pillow and the Hugging Face image processor.
+build/test_qwen3_5_image_prep: tests/test_qwen3_5_image_prep.c engines/qwen3.5/frontend/qwen3_5_image_prep.c \
+		include/qwen3_5_image_prep.h
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/test_qwen3_5_image_prep.c engines/qwen3.5/frontend/qwen3_5_image_prep.c -lm -o $@
+.PHONY: test_qwen3_5_image_prep
+test_qwen3_5_image_prep: build/test_qwen3_5_image_prep
+	$(PYTHON) -m unittest tests.test_qwen3_5_image_prep
+
 # The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
 QWEN35_27B_CONTEXT ?= 65536
