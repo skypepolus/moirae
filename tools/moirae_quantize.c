@@ -221,7 +221,8 @@ static int more_bits(int layer, int layers) {
 }
 
 static uint32_t choose_type(const AOTTensorEntry *e, int layers, int has_output) {
-    static const char *const keep[] = {"norm.weight", "kv_b.weight", "router.weight", "router.bias"};
+    static const char *const keep[] = {"norm.weight", "kv_b.weight", "router.weight", "router.bias",
+                                       "ssm_alpha.weight", "ssm_beta.weight"};
     static const char *const wide[] = {"attn_v.weight", "attn.v.weight", "ffn_down.weight", ".down.weight", ".out.weight"};
     if (e->ggml_type != F16 || (e->size_bytes / 2) % QK) return e->ggml_type;
     for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); ++i) if (ends_with(e->name, keep[i])) return F16;
