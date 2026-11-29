@@ -48,6 +48,10 @@ static int add_template_token(uint32_t* ids, int* count, uint32_t id) {
     return 1;
 }
 
+#if MOIRAE_QWEN3_5_CHAT_TEMPLATE
+#include "qwen3_5_input_images.h"
+#endif
+
 static SubmitResult too_long(void) {
     fprintf(stderr, "[Input Frontend] Prompt exceeds the context window.\n");
     return SUBMIT_REJECTED;
@@ -284,6 +288,11 @@ int main(int argc, char** argv) {
         .tokenize = qwen_tokenize,
         .control = qwen_control,
         .submit_text = submit_prompt,
+#if MOIRAE_QWEN3_5_CHAT_TEMPLATE
+        .image = q35_input_image,
+        .commit_images = q35_input_commit,
+        .begin_message = q35_forget_images,
+#endif
 #ifdef MOIRAE_HISTORY_CHECKPOINT
         .rebase = qwen_rebase,
 #endif

@@ -57,6 +57,7 @@ enum {
 	NAK = 0x15,
 	CAN = 0x18,
 	SUB = 0x1A,
+	FS = 0x1C,
 	GS = 0x1D,
 	RS = 0x1E,
 	US = 0x1F
@@ -82,6 +83,19 @@ typedef struct InputModel {
     int (*option)(struct InputModel*, int argc, char** argv, int* i);
     const char* options_usage;  /* the model's options, for the usage text */
     int (*open)(struct InputModel*);  /* optional: called once the arguments are valid */
+    /*
+     * Optional, for a model that takes pictures. A raw message may hold FS name SUB: a picture the gateway
+     * left in the session's images directory under that name. `image` decodes it and writes the tokens that
+     * stand for it to out (at most `room`); `first` is the index in this message of the first of them. It
+     * returns their number, or -1 with a reason in *why. The model keeps what the backend will need until
+     * `commit_images`, which submit_tokens calls once it knows the history offset the message's tokens will
+     * have (and the backend is there to be told), so that the model can write it under that offset; -1
+     * refuses the message. `begin_message` starts a message: whatever an earlier one left is dropped.
+     */
+    int (*image)(const struct InputModel*, uint64_t session_id, const char* name, size_t n, uint32_t first,
+                 uint32_t* out, size_t room, const char** why);
+    int (*commit_images)(const struct InputModel*, uint64_t session_id, uint64_t history_offset);
+    void (*begin_message)(const struct InputModel*);
     void* data;
 } InputModel;
 
@@ -219,6 +233,13 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
         return SUBMIT_REJECTED;
     }
 
+    if (model->commit_images && model->commit_images(model, session_id, start_offset) != 0) {
+        atomic_store_explicit(&session.metadata->status, QWEN_SESSION_READY, memory_order_release);
+        atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
+        close(uds_sock);
+        qwen_session_close(&session);
+        return SUBMIT_REJECTED;
+    }
     memcpy(session.tokens + start_offset, token_ids,
            (size_t)token_count * sizeof(uint32_t));
     atomic_store_explicit(&session.metadata->end_offset, start_offset + token_count,
@@ -263,6 +284,7 @@ static void reply(SubmitResult result) {
 
 typedef struct {
     int raw;                /* the message is the whole prompt, in tokens */
+    uint64_t session_id;
     const InputModel* model;
     const char* problem;    /* why the message is rejected, if it is */
     size_t length;          /* default: bytes of user text in `text` */
@@ -428,6 +450,32 @@ static int parse_gs(Source* src, Message* m, int stop_at_etx) {
     return 0;
 }
 
+static void add_image(Message* m, const char* name, size_t n) {
+    if (m->problem) return;
+    if (!m->raw || !m->model->image) {
+        reject(m, !m->raw ? "contains a picture, which needs --raw" : "contains a picture, which this model cannot take");
+        return;
+    }
+    const char* why = "has a picture that could not be read";
+    int added = m->model->image(m->model, m->session_id, name, n, (uint32_t)m->token_count, raw_ids + m->token_count,
+                                QWEN_SESSION_CONTEXT_LIMIT - (size_t)m->token_count, &why);
+    if (added <= 0) reject(m, why);
+    else m->token_count += added;
+}
+
+static int parse_fs(Source* src, Message* m, int stop_at_etx) {
+    size_t n;
+    int overflow;
+    int end = read_segment(src, stop_at_etx, 0, &n, &overflow);
+    if (end != SUB) {
+        reject(m, "has an FS segment that does not end with SUB");
+        return end;
+    }
+    if (overflow || n == 0 || n > 64) reject(m, "has an empty or too long picture name");
+    else add_image(m, (const char*)segment, n);
+    return 0;
+}
+
 static int parse_us(Source* src, Message* m, int stop_at_etx) {
     size_t n;
     int overflow;
@@ -464,6 +512,8 @@ static int parse_body(Source* src, Message* m, int stop_at_etx) {
         if (c == ETX && stop_at_etx) return ETX;
         if (c == RS) {
             end = parse_rs(src, m, stop_at_etx);
+        } else if (c == FS) {
+            end = parse_fs(src, m, stop_at_etx);
         } else if (c == GS) {
             end = parse_gs(src, m, stop_at_etx);
         } else if (c == US) {
@@ -509,7 +559,8 @@ static int read_standard_input(uint64_t session_id, const InputModel* model, int
     if (many) c = source_get(&src);
     for (; c != EOF && c != EOT; c = source_get(&src)) {
         if (c != STX) continue;
-        Message m = {.raw = raw, .model = model};
+        Message m = {.raw = raw, .session_id = session_id, .model = model};
+        if (model->begin_message) model->begin_message(model);
         int end = parse_body(&src, &m, 1);
         if (end == EOF) m.problem = "ended before ETX";
         SubmitResult result = SUBMIT_REJECTED;
@@ -551,8 +602,8 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
                "Without --prompt, reads STX text ETX messages from standard input (SOH first for\n"
                "several, ended by EOT). Each prompt is answered with ACK, NAK or CAN on standard\n"
                "output. A byte that is not text is written US \\xXX SUB. With --raw the message\n"
-               "is the whole prompt (GS name SUB, US digits SUB allowed) and no chat template\n"
-               "is added.\n",
+               "is the whole prompt (GS name SUB, US digits SUB allowed; FS name SUB for a\n"
+               "picture of a model that takes them) and no chat template is added.\n",
                argv[0], model->options_usage ? model->options_usage : "");
         return 1;
     }
@@ -561,7 +612,8 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
 
     if (!prompt) return read_standard_input(session_id, model, raw);
     Source src = {.bytes = (const unsigned char*)prompt, .peeked = -2};
-    Message m = {.raw = raw, .model = model};
+    Message m = {.raw = raw, .session_id = session_id, .model = model};
+    if (model->begin_message) model->begin_message(model);
     parse_body(&src, &m, 0);
     SubmitResult result = SUBMIT_REJECTED;
     if (m.problem) fprintf(stderr, "[Input Frontend] Prompt rejected: it %s.\n", m.problem);
