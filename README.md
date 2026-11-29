@@ -131,6 +131,7 @@ all five native greedy oracle cases.
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
 | Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 64K (build option) |
+| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M | 64K (build option) |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -585,6 +586,7 @@ plain `make` uses them:
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
 | Qwen3.8-27B | 1.0 | 0.95 | 20 |
+| Qwen3.5-27B | 0.6 | 0.95 | 20 |
 | Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
 | BitNet b1.58 2B | 0.6 | 0.9 | off |
 | Falcon3 10B 1.58bit | 0 (greedy; it publishes no settings) | off | off |
@@ -963,8 +965,10 @@ make moirae_quantize qwen3_5_all
 The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
 tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
 The default context is 65,536 tokens (`make QWEN35_27B_CONTEXT=...` changes it; the model's own is 262,144, which
-would reserve 16 GiB of KV cache, and was not tried). Sampling defaults are the model's `generation_config.json`
-(temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or `<|endoftext|>` (248044).
+reserves 16 GiB of KV cache and works: a 204,605-token prompt with a passphrase placed early in it was answered
+correctly, after a prefill of 35 minutes at 99 tok/s, 8.8 tok/s decoding). Sampling defaults are the model's
+`generation_config.json` (temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or
+`<|endoftext|>` (248044).
 
 **Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
 Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see
@@ -980,10 +984,20 @@ quantization's usual drift. Tokenization matches the reference over 8,642 texts 
 - The checkpoint's `config.json` says `output_gate_type: "swish"`, but Transformers computes the attention output
   gate as `sigmoid`, and so does the engine. The weights agree with that: the mean next-token loss on 1,274 tokens of
   text is 2.39 nats with the sigmoid gate and 13.7 with a swish gate.
-- The other Qwen3.5 models are not built in. Qwen3.5-27B's published `config.json` has the same dimensions, so it
-  should load after a conversion, but it has not been run here and its chat template is not in the catalog. The
-  smaller dense sizes (0.8B, 2B, 4B, 9B) need their own dimensions and vision towers, and the three mixture-of-experts
-  models (35B-A3B, 122B-A10B, 397B-A17B) need an expert layer, which the engine does not have.
+- **Qwen3.5-27B runs on the same engine** (`make qwen3_5_v35_all` builds it into `build/qwen3.5-27b`, so that its
+  vocabulary, vision weights and AOT weights are looked for under `~/.moirae/bin/qwen3.5-27b`). Its published
+  `config.json` has the same dimensions as Qwen3.8's, and its checkpoint converts with the same converters to files of
+  the same size. Against Hugging Face (`make test_qwen3_5_v35_oracle`, oracles in `~/.moirae/bin/qwen3.5-27b/oracles`),
+  all seven cases (text in English, Korean and code, a picture and a video) match token for token in FP16, and in
+  Q4_K_M (one near-tie). Its chat template differs from Qwen3.8's: no reasoning-effort line, and an earlier reply keeps
+  its reasoning only after the last user message. The Qwen3.5 build's input frontend renders `--prompt` with its
+  template (`QWEN35_27B_TEMPLATE=2`, the layout in `moirae_chat_templates.h`), which matches the oracles' prompts; the
+  oracles are submitted as raw prompts all the same, and the gateways render the right template for each model
+  (`qwen3.5-27b` in `ananke/chat_templates.json`). Sampling defaults are its `generation_config.json` (temperature
+  0.6, top-p 0.95, top-k 20).
+- The other Qwen3.5 models are not built in. The smaller dense sizes (0.8B, 2B, 4B, 9B) need their own dimensions and
+  vision towers, and the three mixture-of-experts models (35B-A3B, 122B-A10B, 397B-A17B) need an expert layer, which
+  the engine does not have.
 - A Q8_0 backend builds, but no Q8_0 weights or oracle exist for this model.
 
 Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on

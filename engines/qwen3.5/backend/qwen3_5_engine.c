@@ -18,7 +18,11 @@
 #include "qwen3_5_weights.h"
 /* Sampling defaults of the model's generation_config.json (thinking mode). Override with -D; temperature 0 is greedy. */
 #ifndef MOIRAE_TEMPERATURE
+#ifdef QWEN35_DEFAULT_TEMPERATURE
+#define MOIRAE_TEMPERATURE QWEN35_DEFAULT_TEMPERATURE  /* Qwen3.5-27B's generation_config.json says 0.6 */
+#else
 #define MOIRAE_TEMPERATURE 1.0
+#endif
 #endif
 #ifndef MOIRAE_TOP_P
 #define MOIRAE_TOP_P 0.95

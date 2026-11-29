@@ -1050,10 +1050,18 @@ test_qwen3_5_input_video: qwen3_5_input_frontend qwen3_5_session_create
 # The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
 QWEN35_27B_CONTEXT ?= 65536
+# Qwen3.5-27B is the same engine built under its own name, so that its vocabulary, vision weights and AOT weights are
+# looked for under ~/.moirae/bin/qwen3.5-27b (see qwen3_5_v35_all).
+QWEN35_27B_MODEL ?= qwen3.8-27b
+# The model's generation_config.json temperature (Qwen3.5-27B: 0.6).
+QWEN35_27B_TEMPERATURE ?= 1.0
+# The input frontend's own prompt layout: 1 is Qwen3.8's, 2 Qwen3.5's (moirae_chat_templates.h).
+QWEN35_27B_TEMPLATE ?= 1
 QWEN35_27B_DIR = build/qwen3.8-27b
-QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"qwen3.8-27b\" -DMOIRAE_MODEL_AOT_ROOT=\"qwen3.8-27b\" \
+QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" -DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_MODEL)\" \
+	-DQWEN35_DEFAULT_TEMPERATURE=$(QWEN35_27B_TEMPERATURE) \
 	-DMOIRAE_CONTEXT_LIMIT=$(QWEN35_27B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
-	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"qwen3.8-27b\" \
+	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_QWEN3_5_WEIGHTS\"
 QWEN35_ENGINE_SOURCES = $(SRC_QWEN35)/backend/qwen3_5_engine.c $(QWEN35_BACKEND) $(SRC_SHARED)/uds_server.c \
 	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
@@ -1110,6 +1118,16 @@ qwen3_5_all: qwen3_5_backend_fp16 qwen3_5_backend_q8_0 qwen3_5_backend_q4_k_m qw
 # Greedy backend against the Hugging Face oracles (tools/qwen_export/capture_hf_oracle.py --engine qwen3_5).
 test_qwen3_5_oracle: qwen3_5_backend_fp16 qwen3_5_input_frontend qwen3_5_output_frontend qwen3_5_session_create
 	python3 tests/test_greedy_oracle.py --engine qwen3.8-27b
+
+# Qwen3.5-27B: the same sources built under its own name into build/qwen3.5-27b.
+QWEN35_V35 = QWEN35_27B_MODEL=qwen3.5-27b QWEN35_27B_DIR=build/qwen3.5-27b QWEN35_27B_TEMPERATURE=0.6 QWEN35_27B_TEMPLATE=2
+.PHONY: qwen3_5_v35_all test_qwen3_5_v35_oracle
+qwen3_5_v35_all:
+	$(MAKE) qwen3_5_all $(QWEN35_V35)
+
+test_qwen3_5_v35_oracle:
+	$(MAKE) qwen3_5_backend_fp16 qwen3_5_input_frontend qwen3_5_output_frontend qwen3_5_session_create $(QWEN35_V35)
+	python3 tests/test_greedy_oracle.py --engine qwen3.5-27b
 
 granite_all: granite_8b_all granite_30b_all
 

@@ -70,6 +70,12 @@ ENGINES = {
                         backend="build/qwen3.8-27b/{precision}/qwen3_5_backend",
                         aot="qwen3.8-27b", weights_env="MOIRAE_QWEN3_5_WEIGHTS",
                         weights_file="qwen3_5_weights_aot.bin"),
+    # Qwen3.5-27B has the same architecture and sizes, so the same sources run it (make qwen3_5_v35_all). Its prompts
+    # are submitted raw (the frontend's own layout is Qwen3.8's).
+    "qwen3.5-27b": dict(build="build/qwen3.5-27b", prefix="qwen3_5",
+                        backend="build/qwen3.5-27b/{precision}/qwen3_5_backend",
+                        aot="qwen3.5-27b", weights_env="MOIRAE_QWEN3_5_WEIGHTS",
+                        weights_file="qwen3_5_weights_aot.bin"),
 }
 NEAR_TIE = 0.25
 # --all: every engine with the precisions it is built for. The first is the one
@@ -92,6 +98,7 @@ SUITE = {
     "qwen-72b": ("q8_0", "q4_k_m"),
     "devstral-123b": ("q4_k_m",),
     "qwen3.8-27b": ("fp16", "q4_k_m"),
+    "qwen3.5-27b": ("fp16", "q4_k_m"),
     "bitnet": ("fp16",),
     "falcon3": ("fp16",),
 }
@@ -111,6 +118,24 @@ IMAGE_RUN = re.compile(r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>"
 VIDEO_RUN = re.compile(r"<\|vision_start\|>(?:<[0-9.]+ seconds><\|vision_start\|>(?:<\|video_pad\|>)+<\|vision_end\|>)+"
                        r"<\|vision_end\|>")
 CONTROLS = re.compile(r"(<\|im_start\|>|<\|im_end\|>|<think>|</think>|" + VIDEO_RUN.pattern + "|" + IMAGE_RUN.pattern + ")")
+
+
+def submit_raw_prompt(frontend, session_id, meta):
+    """Submits the oracle's rendered prompt as a raw message: control tokens by name, the rest as text. For a
+    model whose template the input frontend does not render itself; the prompt's tokens are checked afterwards."""
+    parts = []
+    for piece in CONTROLS.split(meta["rendered_prompt"]):
+        if not piece:
+            continue
+        if CONTROLS.fullmatch(piece):
+            parts.append(b"\x1d" + piece.encode() + b"\x1a")
+        else:
+            parts.append(b"\x1e" + piece.encode() + b"\x1a")
+    run = subprocess.run([frontend, "--session-id", session_id, "--raw"], input=b"\x02" + b"".join(parts) + b"\x03",
+                         capture_output=True, timeout=120)
+    if run.stdout[:1] != b"\x06":
+        raise RuntimeError("the frontend refused the prompt: " + run.stderr.decode(errors="replace"))
+    return int(re.search(r"Tokenized (\d+) tokens", run.stderr.decode()).group(1))
 
 
 def submit_video_prompt(frontend, session, session_id, oracle, meta, video):
@@ -200,7 +225,8 @@ def run_case(oracle_path, timeout, engine, precision, weights):
         env[engine["weights_env"]] = str(weights or (
             MOIRAE / "bin" / engine["aot"] / precision
             / engine.get("weights_file", "qwen_weights_aot.bin")))
-
+    for name, path in engine.get("env", {}).items():
+        env[name] = str(MOIRAE / path)
     session_id = subprocess.run([build / f"{prefix}_session_create"], check=True,
                                 capture_output=True, text=True).stdout.strip()
     session = MOIRAE / "session" / session_id
@@ -228,6 +254,8 @@ def run_case(oracle_path, timeout, engine, precision, weights):
                 return True
             prompt_count = submit_image_prompt(build / f"{prefix}_input_frontend", session, session_id, oracle, meta,
                                                picture)
+        elif meta.get("raw_prompt"):
+            prompt_count = submit_raw_prompt(build / f"{prefix}_input_frontend", session_id, meta)
         else:
             frontend = subprocess.run(
                 [build / f"{prefix}_input_frontend", "--session-id", session_id,

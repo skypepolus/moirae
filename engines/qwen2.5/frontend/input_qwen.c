@@ -88,9 +88,14 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_ZAMBA2, prompt);
 #elif MOIRAE_QWEN3_5_CHAT_TEMPLATE
-    /* Qwen3.8: the reasoning-effort system turn, then the user turn and an opened <think> block. */
+    /* Qwen3.8: the reasoning-effort system turn, then the user turn and an opened <think> block. Qwen3.5 (2)
+     * has no system turn. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
+#if MOIRAE_QWEN3_5_CHAT_TEMPLATE == 2
+            MOIRAE_CHAT_TEMPLATE_QWEN3_5_V35, prompt);
+#else
             MOIRAE_CHAT_TEMPLATE_QWEN3_5, prompt);
+#endif
 #elif MOIRAE_DEVSTRAL_CHAT_TEMPLATE
     /* Devstral 2 (Tekken): the chat template's default system prompt, then [INST] user text [/INST]. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
