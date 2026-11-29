@@ -783,7 +783,7 @@ $(QWEN3_5_BUILD_DIR)/qwen3_5_kernels.metallib: engines/qwen3.5/kernels/qwen3_5.m
 	xcrun -sdk macosx metallib $(QWEN3_5_BUILD_DIR)/qwen3_5.air -o $@
 
 test_qwen3_5_kernels:
-	python3 -m unittest tests.test_qwen3_5_kernels
+	python3 -m unittest tests.test_qwen3_5_kernels tests.test_q4_k_m_dequant_kernel
 
 # ---- Dense GQA engine: Granite 4.2 8B/30B, DeepSeek-R1-Distill-Llama-70B, Qwen 2.5 72B ----
 SRC_GRANITE = engines/granite-4.2

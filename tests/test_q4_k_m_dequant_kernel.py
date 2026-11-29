@@ -1,0 +1,121 @@
+"""qwen_dequant_q4_k_m_f16 (the Q4_K_M prefill predecode) against the Q4_K and Q6_K block layouts of ggml.
+
+The kernel turns a quantized [N][K] weight matrix into FP16 once, so that a batch of tokens can multiply by it
+with the FP16 matrix kernel; its values must be those of the per-element decoder the weight-stationary kernel
+uses. The reference here is NumPy code written from the block layouts.
+"""
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import numpy as np
+except ImportError:
+    raise unittest.SkipTest("numpy is required")
+
+ROOT = Path(__file__).resolve().parents[1]
+Q4_K, Q6_K = 12, 14
+
+
+def random_blocks(rng, count, size, half_offsets):
+    """Random block bytes whose half-precision scale fields hold small positive numbers."""
+    blocks = rng.integers(0, 256, (count, size), dtype=np.uint8)
+    for offset in half_offsets:
+        blocks[:, offset:offset + 2] = np.frombuffer(
+            rng.uniform(0.001, 0.05, count).astype(np.float16).tobytes(), np.uint8).reshape(count, 2)
+    return blocks
+
+
+def decode_q4_k(blocks):
+    d = blocks[:, 0:2].copy().view(np.float16).astype(np.float32)[:, 0]
+    dmin = blocks[:, 2:4].copy().view(np.float16).astype(np.float32)[:, 0]
+    scales, qs = blocks[:, 4:16].astype(np.int32), blocks[:, 16:144].astype(np.int32)
+    out = np.zeros((len(blocks), 256), np.float32)
+    for g in range(8):
+        if g < 4:
+            sc, mn = scales[:, g] & 63, scales[:, g + 4] & 63
+        else:
+            sc = (scales[:, g + 4] & 15) | ((scales[:, g - 4] >> 6) << 4)
+            mn = (scales[:, g + 4] >> 4) | ((scales[:, g] >> 6) << 4)
+        packed = qs[:, (g // 2) * 32:(g // 2) * 32 + 32]
+        q = (packed >> 4) if g & 1 else (packed & 15)
+        out[:, g * 32:(g + 1) * 32] = (d * sc)[:, None] * q - (dmin * mn)[:, None]
+    return out
+
+
+def decode_q6_k(blocks):
+    ql, qh = blocks[:, 0:128].astype(np.int32), blocks[:, 128:192].astype(np.int32)
+    scales = blocks[:, 192:208].copy().view(np.int8).astype(np.float32)
+    d = blocks[:, 208:210].copy().view(np.float16).astype(np.float32)[:, 0]
+    out = np.zeros((len(blocks), 256), np.float32)
+    for n in range(2):
+        low, high = ql[:, n * 64:n * 64 + 64], qh[:, n * 32:n * 32 + 32]
+        for k in range(4):
+            nibble = low[:, (k & 1) * 32:(k & 1) * 32 + 32]
+            nibble = (nibble & 15) if k < 2 else (nibble >> 4)
+            q = (nibble | (((high >> (2 * k)) & 3) << 4)) - 32
+            for half_group in range(2):
+                scale = scales[:, n * 8 + k * 2 + half_group]
+                lanes = slice(half_group * 16, half_group * 16 + 16)
+                start = n * 128 + k * 32
+                out[:, start:start + 32][:, lanes] = (d * scale)[:, None] * q[:, lanes]
+    return out
+
+
+class DequantKernelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        root = Path(cls.directory.name)
+        try:
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-O3", "-I" + str(ROOT / "engines/granite-4.2/kernels"),
+                            "-I" + str(ROOT / "include"), "-DGRANITE_8B", "-c",
+                            str(ROOT / "engines/granite-4.2/kernels/q4_k_m/granite_gemm.metal"), "-o", str(root / "k.air")],
+                           check=True, capture_output=True)
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k.air"), "-o", str(root / "k.metallib")],
+                           check=True, capture_output=True)
+            subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O2", str(ROOT / "tests/metal_run.m"),
+                            "-framework", "Metal", "-framework", "Foundation", "-o", str(root / "metal_run")],
+                           check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise unittest.SkipTest("the Metal toolchain is not available: %s" % error)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def dequantize(self, blocks, rows, k, weight_type):
+        root = Path(self.directory.name)
+        source, result = root / "w.bin", root / "out.bin"
+        source.write_bytes(blocks.tobytes())
+        groups = rows * (k // 32)
+        run = subprocess.run(
+            [str(root / "metal_run"), str(root / "k.metallib"), "qwen_dequant_q4_k_m_f16",
+             "--grid", f"{(groups + 127) // 128},1,1", "--threads", "128,1,1",
+             "--buf", f"0:-:{rows * k * 2}", "--buf", f"1:{source}",
+             "--const", "2:" + struct.pack("<I", rows).hex(), "--const", "3:" + struct.pack("<I", k).hex(),
+             "--const", "4:" + struct.pack("<I", weight_type).hex(), "--dump", f"0:{result}"],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return np.frombuffer(result.read_bytes(), np.float16)[:rows * k].reshape(rows, k)
+
+    def check(self, weight_type, size, offsets, decode, rows, k):
+        rng = np.random.default_rng(weight_type)
+        blocks = random_blocks(rng, rows * (k // 256), size, offsets)
+        expected = decode(blocks).reshape(rows, k).astype(np.float16)
+        np.testing.assert_array_equal(self.dequantize(blocks, rows, k, weight_type), expected)
+
+    def test_q4_k_matches_the_block_layout(self):
+        self.check(Q4_K, 144, (0, 2), decode_q4_k, 37, 768)
+
+    def test_q6_k_matches_the_block_layout(self):
+        self.check(Q6_K, 210, (208,), decode_q6_k, 29, 512)
+
+    def test_a_single_block_row(self):
+        self.check(Q4_K, 144, (0, 2), decode_q4_k, 3, 256)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -900,3 +900,25 @@ the gate. Q4_K_M, greedy, 48 generated tokens after a prompt of the given length
 Decoding with almost no context runs at about 21 tok/s (47 ms a token), so attention still costs about 23 ms a token at
 27K tokens (it was 86 ms). The ranges sweep (32 to 128 ranges, 16 to 256 positions each) is flat at 27K tokens;
 grouping the query heads helped there and hurt at 3.4K until there were enough ranges to fill the GPU.
+
+### Q4_K_M prefill: dequantize once, multiply in FP16
+
+`qwen_gemm_q4_k_m_batched_metal4_weight_stationary` decodes every weight element again for each tile of 128 tokens
+(block address, scale and minimum, float conversions): about a third of the 7.5 s of matrix products at 3.4K tokens
+(the FP16 weights ran at about 36 TFLOP/s, Q4_K_M at about 24). For batches of at least 256 tokens
+`metal_dispatch_gemm_batched` now runs `qwen_dequant_q4_k_m_f16` (one thread per group of 32 values, scale and minimum
+fetched once, the values the per-element decoder gives bit for bit) into a private FP16 scratch buffer of the matrix's
+size (178 MB for the largest, grown on demand) and then the FP16 direct-read kernel `qwen_gemm_batched_metal4_f16_direct`.
+The extra traffic is a write and a read of the matrix per chunk, about 0.1 s a 2,048-token chunk against 4.5 s of products.
+`MOIRAE_QWEN_Q4_PREDECODE=<tokens>` sets the smallest batch (default 256) and `0` turns it off. Q4_K_M, greedy, one
+prompt of the given length (Apple M5 Max); greedy output after a 2K-token prompt is identical with and without it:
+
+| Prompt | Weight-stationary | Predecoded |
+| --- | ---: | ---: |
+| 3,402 tokens | 8.8 s (387 tok/s) | 5.7 s (595 tok/s) |
+| 10,202 tokens | 29.8 s (342 tok/s) | 21.8 s (469 tok/s) |
+| 27,182 tokens | 97 s (280 tok/s) | 75 s (363 tok/s) |
+
+That is faster than the FP16 weights (530 tok/s at 3.4K), which I have not explained: the scratch is hot in the cache
+after its write, where the FP16 weights are read from memory.
+The same kernel sources exist in the Qwen2.5 and DeepSeek-R1-Distill-Qwen-32B engines, whose bridges are separate copies.

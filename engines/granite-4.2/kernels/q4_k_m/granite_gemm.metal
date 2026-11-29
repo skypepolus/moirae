@@ -315,7 +315,131 @@ kernel void qwen_gemm_q4_k_m_batched(
     }
 }
 
+/*
+ * Dequantizes a Q4_K or Q6_K weight matrix [N][K] to FP16, once, so that a batch of tokens can multiply by it
+ * with the FP16 kernel: the weight-stationary Q4_K_M kernel below dequantizes every tile again for each 128
+ * tokens, which costs a third of its time. One thread decodes one group of 32 values of a row, with the scale
+ * (and minimum) fetched once for the group; the values are those qwen_q4_k_weight gives, bit for bit.
+ */
+kernel void qwen_dequant_q4_k_m_f16(
+    device half*                 out          [[buffer(0)]],
+    device const uchar*          W            [[buffer(1)]],
+    constant uint&               N            [[buffer(2)]],
+    constant uint&               K            [[buffer(3)]],
+    constant uint&               type         [[buffer(4)]],
+    uint                         gid          [[thread_position_in_grid]]
+) {
+    const uint groups_per_row = K / 32;
+    if (gid >= N * groups_per_row) return;
+    const uint row = gid / groups_per_row, g = gid % groups_per_row;
+    const uint block_index = g / 8, group = g % 8, blocks_per_row = K / 256;
+    device half* dst = out + (ulong)row * K + g * 32;
+    if (type == 12) {
+        device const block_q4_K& block =
+            *(device const block_q4_K*)(W + (((ulong)row * blocks_per_row + block_index) * 144));
+        const uint2 scale_min = qwen_q4_k_scale_min(block.scales, group);
+        const float scale = float(block.d) * float(scale_min.x);
+        const float minimum = float(block.dmin) * float(scale_min.y);
+        device const uchar* qs = block.qs + (group / 2) * 32;
+        const bool high = (group & 1) != 0;
+        for (uint lane = 0; lane < 32; lane += 4) {
+            half4 values;
+            for (uint i = 0; i < 4; i++) {
+                const uint packed = qs[lane + i];
+                values[i] = half(scale * float(high ? packed >> 4 : packed & 15) - minimum);
+            }
+            *(device half4*)(dst + lane) = values;
+        }
+    } else {
+        device const block_q6_K& block =
+            *(device const block_q6_K*)(W + (((ulong)row * blocks_per_row + block_index) * 210));
+        const uint half_block = group / 4, group_in_half = group % 4;
+        const uint scale_index = half_block * 8 + group_in_half * 2;
+        const float scales[2] = {float(block.d) * float(block.scales[scale_index]),
+                                 float(block.d) * float(block.scales[scale_index + 1])};
+        for (uint lane = 0; lane < 32; lane += 4) {
+            half4 values;
+            for (uint i = 0; i < 4; i++) {
+                const uint l = lane + i;
+                const uint ql = block.ql[half_block * 64 + l + ((group_in_half & 1) ? 32 : 0)];
+                const uint qh = block.qh[half_block * 32 + l];
+                uint quant = (group_in_half < 2) ? (ql & 15) : (ql >> 4);
+                quant |= ((qh >> (2 * group_in_half)) & 3) << 4;
+                values[i] = half(scales[l / 16] * float(int(quant) - 32));
+            }
+            *(device half4*)(dst + lane) = values;
+        }
+    }
+}
+
 #if defined(QWEN_METAL_USE_TENSOR)
+
+kernel void qwen_gemm_batched_metal4_f16_direct(
+    device half*                 C            [[buffer(0)]],
+    device half*                 A            [[buffer(1)]],
+    device half*                 W            [[buffer(2)]],
+    constant uint&               M            [[buffer(3)]],
+    constant uint&               N            [[buffer(4)]],
+    constant uint&               K            [[buffer(5)]],
+    device const float*          bias         [[buffer(6)]],
+    constant uint&               has_bias     [[buffer(7)]],
+    threadgroup char*            shared       [[threadgroup(0)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    ushort                       tid          [[thread_index_in_threadgroup]]
+) {
+    constexpr uint TOKEN_TILE = 64;
+    constexpr uint OUTPUT_TILE = 64;
+    constexpr uint K_TILE = 32;
+    constexpr uint THREADS = 128;
+
+    uint token_base = tg_pos.x * TOKEN_TILE;
+    uint output_base = tg_pos.y * OUTPUT_TILE;
+    uint token_count = min(TOKEN_TILE, M - token_base);
+    uint output_count = min(OUTPUT_TILE, N - output_base);
+    threadgroup float* shared_output = (threadgroup float*)shared;
+
+    auto weights_shape = tensor(W + (ulong)output_base * K,
+                                dextents<int32_t, 2>(K, output_count),
+                                array<int, 2>({1, int(K)}));
+    auto activations_shape = tensor(A + (ulong)token_base * K,
+                                    dextents<int32_t, 2>(K, token_count),
+                                    array<int, 2>({1, int(K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> multiply;
+    auto result = multiply.get_destination_cooperative_tensor<
+        decltype(activations_shape), decltype(weights_shape), float>();
+
+    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
+        uint k_count = min(K_TILE, K - k_base);
+        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
+                                   dextents<int32_t, 2>(k_count, output_count),
+                                   array<int, 2>({1, int(K)}));
+        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
+                                       dextents<int32_t, 2>(k_count, token_count),
+                                       array<int, 2>({1, int(K)}));
+        multiply.run(activations_tile, weights_tile, result);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        shared_output, dextents<int32_t, 2>(output_count, token_count),
+        array<int, 2>({1, int(OUTPUT_TILE)}));
+    result.store(output_tile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < token_count * output_count; i += THREADS) {
+        uint token = i / output_count;
+        uint row = i % output_count;
+        uint out_col = output_base + row;
+        float value = shared_output[token * OUTPUT_TILE + row];
+        if (has_bias) value += bias[out_col];
+        C[(ulong)(token_base + token) * N + out_col] = half(value);
+    }
+}
 
 kernel void qwen_gemm_q4_k_m_batched_metal4(
     device half*                 C            [[buffer(0)]],
