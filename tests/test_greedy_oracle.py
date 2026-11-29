@@ -63,6 +63,10 @@ ENGINES = {
     "devstral-123b": dict(build="build/devstral-2-123b-instruct-2512", prefix="devstral",
                           backend="build/devstral-2-123b-instruct-2512/{precision}/devstral_backend",
                           aot="devstral-2-123b-instruct-2512", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "qwen3.8-27b": dict(build="build/qwen3.8-27b", prefix="qwen3_5",
+                        backend="build/qwen3.8-27b/{precision}/qwen3_5_backend",
+                        aot="qwen3.8-27b", weights_env="MOIRAE_QWEN3_5_WEIGHTS",
+                        weights_file="qwen3_5_weights_aot.bin"),
 }
 NEAR_TIE = 0.25
 # --all: every engine with the precisions it is built for. The first is the one
@@ -84,6 +88,7 @@ SUITE = {
     "r1-llama-70b": ("q4_k_m",),
     "qwen-72b": ("q8_0", "q4_k_m"),
     "devstral-123b": ("q4_k_m",),
+    "qwen3.8-27b": ("fp16", "q4_k_m"),
     "bitnet": ("fp16",),
     "falcon3": ("fp16",),
 }
@@ -110,7 +115,8 @@ def run_case(oracle_path, timeout, engine, precision, weights):
     env = dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(limit))
     if "weights_env" in engine:
         env[engine["weights_env"]] = str(weights or (
-            Path.home() / ".moirae/bin" / engine["aot"] / precision / "qwen_weights_aot.bin"))
+            Path.home() / ".moirae/bin" / engine["aot"] / precision
+            / engine.get("weights_file", "qwen_weights_aot.bin")))
 
     session_id = subprocess.run([build / f"{prefix}_session_create"], check=True,
                                 capture_output=True, text=True).stdout.strip()

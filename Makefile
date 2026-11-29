@@ -934,9 +934,9 @@ QWEN35_BACKEND = $(SRC_QWEN35)/backend/qwen3_5_weights.c $(SRC_QWEN35)/backend/q
 	$(SRC_GRANITE)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c
 QWEN35_HEADERS = include/qwen3_5_config.h include/qwen3_5_weights.h include/qwen3_5_forward.h include/metal_bridge.h
 
-# $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m)
+# $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m), $(4) build directory
 define QWEN35_PRECISION_RULES
-$(1)_$(3) = build/$(1)/$(3)
+$(1)_$(3) = $(4)/$(3)
 $(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B
 $$($(1)_$(3)):
 	mkdir -p $$@
@@ -975,10 +975,67 @@ $$($(1)_$(3))/test_qwen3_5_forward: tests/test_qwen3_5_forward.c $$(QWEN35_BACKE
 endef
 
 QWEN35_TINY_PRECISIONS = fp16 q8_0
-$(foreach p,$(QWEN35_TINY_PRECISIONS),$(eval $(call QWEN35_PRECISION_RULES,qwen3_5_tiny,QWEN35_TINY,$(p))))
+$(foreach p,$(QWEN35_TINY_PRECISIONS),$(eval $(call QWEN35_PRECISION_RULES,qwen3_5_tiny,QWEN35_TINY,$(p),build/qwen3_5_tiny)))
 .PHONY: test_qwen3_5_forward
 test_qwen3_5_forward: $(foreach p,$(QWEN35_TINY_PRECISIONS),build/qwen3_5_tiny/$(p)/test_qwen3_5_forward)
 	$(PYTHON) -m unittest tests.test_qwen3_5_forward
+
+# The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
+# qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
+QWEN35_27B_CONTEXT ?= 65536
+QWEN35_27B_DIR = build/qwen3.8-27b
+QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"qwen3.8-27b\" -DMOIRAE_MODEL_AOT_ROOT=\"qwen3.8-27b\" \
+	-DMOIRAE_CONTEXT_LIMIT=$(QWEN35_27B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
+	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=1 -DMOIRAE_SESSION_LINK_FAMILY=\"qwen3.8-27b\" \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_QWEN3_5_WEIGHTS\"
+QWEN35_ENGINE_SOURCES = $(SRC_QWEN35)/backend/qwen3_5_engine.c $(QWEN35_BACKEND) $(SRC_SHARED)/uds_server.c \
+	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+QWEN35_SESSION_HEADERS = include/qwen_session.h include/qwen_model_config.h
+QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
+
+define QWEN35_BACKEND_RULES
+$(call QWEN35_PRECISION_RULES,qwen3_5_27b,QWEN35_27B,$(1),$(QWEN35_27B_DIR))
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c \
+		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h \
+		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
+		$$(SAMPLING_STAMP)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib\" \
+		$$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c $$(LDFLAGS) -o $$@
+qwen3_5_backend_$(1): $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend
+.PHONY: qwen3_5_backend_$(1)
+endef
+$(foreach p,fp16 q8_0 q4_k_m,$(eval $(call QWEN35_BACKEND_RULES,$(p))))
+
+qwen3_5_session_create: tools/qwen_session_create.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
+	mkdir -p $(QWEN35_27B_DIR)
+	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_session_create
+qwen3_5_session_status: tools/qwen_session_status.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
+	mkdir -p $(QWEN35_27B_DIR)
+	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_session_status
+qwen3_5_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
+	mkdir -p $(QWEN35_27B_DIR)
+	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c shared/qwen_session.c \
+		-o $(QWEN35_27B_DIR)/qwen3_5_shutdown
+qwen3_5_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h
+	mkdir -p $(QWEN35_27B_DIR)
+	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/input_qwen.c $(QWEN35_TOKENS) \
+		$(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+		-o $(QWEN35_27B_DIR)/qwen3_5_input_frontend
+qwen3_5_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h
+	mkdir -p $(QWEN35_27B_DIR)
+	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/output_qwen.c $(QWEN35_TOKENS) \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_output_frontend
+qwen3_5_all: qwen3_5_backend_fp16 qwen3_5_backend_q8_0 qwen3_5_backend_q4_k_m qwen3_5_input_frontend \
+	qwen3_5_output_frontend qwen3_5_session_create qwen3_5_session_status qwen3_5_shutdown
+.PHONY: qwen3_5_all qwen3_5_session_create qwen3_5_session_status qwen3_5_shutdown qwen3_5_input_frontend \
+	qwen3_5_output_frontend test_qwen3_5_oracle
+
+# Greedy backend against the Hugging Face oracles (tools/qwen_export/capture_hf_oracle.py --engine qwen3_5).
+test_qwen3_5_oracle: qwen3_5_backend_fp16 qwen3_5_input_frontend qwen3_5_output_frontend qwen3_5_session_create
+	python3 tests/test_greedy_oracle.py --engine qwen3.8-27b
 
 granite_all: granite_8b_all granite_30b_all
 
