@@ -964,6 +964,9 @@ make moirae_quantize qwen3_5_all
 
 The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
 tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
+Without downloading the 54 GB checkpoint first, `python3 ../ananke/tools/aot_install.py qwen3.8-27b --precision fp16
+--precision q4_k_m --accept-license apache-2.0 --quantizer build/moirae_quantize` streams and converts the same files
+(also from the dashboard's Models tab, which shows the license first).
 The default context is 65,536 tokens (`make QWEN35_27B_CONTEXT=...` changes it; the model's own is 262,144, which
 reserves 16 GiB of KV cache and works: a 204,605-token prompt with a passphrase placed early in it was answered
 correctly, after a prefill of 35 minutes at 99 tok/s, 8.8 tok/s decoding). Sampling defaults are the model's
