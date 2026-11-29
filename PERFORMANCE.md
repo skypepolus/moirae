@@ -953,3 +953,16 @@ limits them is probably the 64 + 32 registers of query fragments and accumulator
 tensor operations for S and P V, or sharing S between the two halves of the output dimensions) is the next thing to try;
 the most it can save is about 10 s of 73 at 27K tokens and nothing at 3.4K. The delta scan, at 0.4 s of 5.9 s, is not
 worth the work.
+
+### Qwen3.8 video input
+
+A video is read by the input frontend (AVFoundation decode, Pillow-exact resize, one pair of frames to a group of
+patches) and by the backend as a series of pictures, one for each group, which the vision tower takes as frames of one
+call (each attends only to itself, so a video of any length goes through in batches that fit the tower's 16,384
+patches). A 30-second clip of 640 x 360 at 24 fps (720 frames, 1.7 MB; Q4_K_M, Apple M5 Max): the frontend takes 0.4 s
+to decode it, sample 60 frames at 2 a second, resize and patch them; the prompt is 6,867 tokens (30 groups of 220 pad
+tokens and the times), and the backend prefills it in 14.7 s (468 tok/s, tower included), about what 6.9K tokens of
+text cost (Q4_K_M predecoded prefill is 470 to 600 tok/s), so the tower is a small part of it. The frames' size is
+what the video processor gives: a clip of this length is read at its own size, a longer or larger one is scaled down
+so that all its frames together stay within 24 Mi pixels and none has more than 768 merged patches (at most about
+12,300 pad tokens a video, and about ten tokens of time for each group).
