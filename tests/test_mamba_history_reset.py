@@ -23,7 +23,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build" / "mamba-codestral-7b"
 BACKEND = BUILD / "q4_k_m" / "codestral_backend"
-WEIGHTS = Path.home() / ".moirae" / "bin" / "mamba-codestral-7b" / "q4_k_m" / "granite_h_weights_aot.bin"
+MOIRAE_ROOT = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
+WEIGHTS = MOIRAE_ROOT / "bin" / "mamba-codestral-7b" / "q4_k_m" / "granite_h_weights_aot.bin"
 # Later turns depend on earlier ones, so a state that lost its past would answer differently.
 QUESTIONS = ["My name is Ada and my favorite color is green.", "I live in Paris.", "What is my name?",
              "Where do I live?", "What is my favorite color?", "Say my name and my city."]
@@ -48,7 +49,7 @@ class HistoryResetTests(unittest.TestCase):
         cls.home = Path(tempfile.mkdtemp(prefix="mm-", dir="/tmp"))  # Unix socket paths are short
         (cls.home / ".moirae").mkdir()
         for name in ("bin", "models", "weights"):
-            source = Path.home() / ".moirae" / name
+            source = MOIRAE_ROOT / name
             if source.exists():
                 (cls.home / ".moirae" / name).symlink_to(source)
 
@@ -57,7 +58,8 @@ class HistoryResetTests(unittest.TestCase):
         shutil.rmtree(cls.home, ignore_errors=True)
 
     def environment(self, threshold):
-        env = dict(os.environ, HOME=str(self.home), MOIRAE_GRANITE_H_WEIGHTS=str(WEIGHTS),
+        env = dict(os.environ, HOME=str(self.home), MOIRAE_PATH=str(self.home / ".moirae"),
+                   MOIRAE_GRANITE_H_WEIGHTS=str(WEIGHTS),
                    MOIRAE_QWEN_MAX_GEN_TOKENS="16")
         env.pop("MOIRAE_HISTORY_CHECKPOINT_TOKENS", None)
         if threshold:

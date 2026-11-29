@@ -26,7 +26,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = Path.home() / ".moirae" / "bin"
+MODELS = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae") / "bin"
 ENGINES = {
     "zamba2": dict(build="zamba2-7b-instruct", prefix="zamba2", weights="zamba2-7b-instruct"),
     "granite-h": dict(build="granite-4.0-h-small", prefix="granite_h", weights="granite-4.0-h-small"),
@@ -56,7 +56,7 @@ class HybridCheckpointTests(unittest.TestCase):
         cls.home = Path(tempfile.mkdtemp(prefix="hc-", dir="/tmp"))  # Unix socket paths are short
         (cls.home / ".moirae").mkdir()
         for name in ("bin", "models", "weights"):
-            source = Path.home() / ".moirae" / name
+            source = MODELS.parent / name
             if source.exists():
                 (cls.home / ".moirae" / name).symlink_to(source)
 
@@ -74,7 +74,8 @@ class HybridCheckpointTests(unittest.TestCase):
         return MODELS / engine["weights"] / "q4_k_m" / "granite_h_weights_aot.bin"
 
     def environment(self, engine, interval):
-        env = dict(os.environ, HOME=str(self.home), MOIRAE_GRANITE_H_WEIGHTS=str(self.weights(engine)),
+        env = dict(os.environ, HOME=str(self.home), MOIRAE_PATH=str(self.home / ".moirae"),
+                   MOIRAE_GRANITE_H_WEIGHTS=str(self.weights(engine)),
                    MOIRAE_QWEN_MAX_GEN_TOKENS="16")
         env.pop("MOIRAE_HISTORY_CHECKPOINT_TOKENS", None)
         if interval:

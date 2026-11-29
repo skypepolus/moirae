@@ -22,7 +22,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-REAL = Path.home() / ".moirae"
+REAL = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 # RWKV-7 needs its tokenizer file (RWKV7_TOKENIZER); without it that family is skipped.
 RWKV_TOKENIZER = Path(os.environ.get(
     "RWKV7_TOKENIZER", REAL / "models/rwkv7-1.5b-20260805/tokenizer.aot"))
@@ -112,13 +112,14 @@ def text(value):
 class ProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Unix socket paths are short, and the frontends find their files under HOME.
+        # Unix socket paths are short, and the frontends find their files under MOIRAE_PATH.
         cls.home = Path(tempfile.mkdtemp(prefix="ip-", dir="/tmp"))
         (cls.home / ".moirae").mkdir()
         for name in ("bin", "models", "weights"):
             if (REAL / name).exists():
                 (cls.home / ".moirae" / name).symlink_to(REAL / name)
-        cls.env = dict(os.environ, HOME=str(cls.home), MOIRAE_RWKV7_HISTORY_RESET_TOKENS="100000")
+        cls.env = dict(os.environ, HOME=str(cls.home), MOIRAE_PATH=str(cls.home / ".moirae"),
+                       MOIRAE_RWKV7_HISTORY_RESET_TOKENS="100000")
 
     @classmethod
     def tearDownClass(cls):

@@ -1,5 +1,6 @@
 #include "rwkv7_session.h"
 
+#include "moirae_paths.h"
 #include <errno.h>
 #include <stddef.h>
 #include <fcntl.h>
@@ -17,11 +18,11 @@ _Static_assert(offsetof(Rwkv7StateHeader, history_base) == RWKV7_STATE_HEADER_V2
 int rwkv7_session_state_path(
     uint64_t session_id, char *path, size_t path_size
 ) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0] || !path) return -1;
+    char root[4096];
+    if (!path || moirae_path(root, sizeof root) != 0) return -1;
     int length = snprintf(
-        path, path_size, "%s/.moirae/session/%016llX/rwkv.state",
-        home, (unsigned long long)session_id
+        path, path_size, "%s/session/%016llX/rwkv.state",
+        root, (unsigned long long)session_id
     );
     return length >= 0 && (size_t)length < path_size ? 0 : -1;
 }

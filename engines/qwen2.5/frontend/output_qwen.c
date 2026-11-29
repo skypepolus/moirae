@@ -45,14 +45,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (color < 0) color = isatty(STDOUT_FILENO);
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Output Frontend] HOME environment variable not set.\n");
-        return 1;
-    }
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     char vocab_path[4096], socket_path[4096];
     int n = snprintf(vocab_path, sizeof(vocab_path),
-                     "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", home);
+                     "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", moirae_root);
     if (n < 0 || (size_t)n >= sizeof(vocab_path) ||
         qwen_session_output_socket_path(session_id, socket_path, sizeof(socket_path)) != 0) {
         fprintf(stderr, "[Output Frontend] Path is invalid or too long.\n");

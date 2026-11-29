@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "moirae_paths.h"
 #include "qwen_session.h"
 
 /*
@@ -51,18 +52,18 @@ typedef struct __attribute__((packed)) {
 } MambaCheckpointHeader;
 
 static inline int mamba_checkpoint_path(uint64_t session_id, char *path, size_t size) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0] || !path) return -1;
-    int length = snprintf(path, size, "%s/.moirae/session/%016llX/mamba.state",
-                          home, (unsigned long long)session_id);
+    char root[4096];
+    if (!path || moirae_path(root, sizeof root) != 0) return -1;
+    int length = snprintf(path, size, "%s/session/%016llX/mamba.state",
+                          root, (unsigned long long)session_id);
     return length >= 0 && (size_t)length < size ? 0 : -1;
 }
 
 static inline int mamba_checkpoint_kv_path(uint64_t session_id, char *path, size_t size) {
-    const char *home = getenv("HOME");
-    if (!home || !home[0] || !path) return -1;
-    int length = snprintf(path, size, "%s/.moirae/session/%016llX/" QWEN_SESSION_PERSISTENT_KV_NAME,
-                          home, (unsigned long long)session_id);
+    char root[4096];
+    if (!path || moirae_path(root, sizeof root) != 0) return -1;
+    int length = snprintf(path, size, "%s/session/%016llX/" QWEN_SESSION_PERSISTENT_KV_NAME,
+                          root, (unsigned long long)session_id);
     return length >= 0 && (size_t)length < size ? 0 : -1;
 }
 

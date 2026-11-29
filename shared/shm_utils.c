@@ -5,12 +5,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdint.h>
+#include "moirae_paths.h"
 #include "shm_ipc_protocol.h"
 
 int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size) {
     uint64_t random_value;
     arc4random_buf(&random_value, sizeof(random_value));
-    int n = snprintf(path, path_size, "/tmp/moirae-kv-%016llX-%016llX",
+    char directory[4096];
+    if (moirae_tmp_path(directory, sizeof directory) != 0 || moirae_make_tree(directory) != 0) {
+        fprintf(stderr, "[KV] Cannot use the temporary directory %s.\n", directory);
+        return -1;
+    }
+    int n = snprintf(path, path_size, "%s/moirae-kv-%016llX-%016llX", directory,
                      (unsigned long long)session_id, (unsigned long long)random_value);
     if (n < 0 || (size_t)n >= path_size) {
         fprintf(stderr, "[KV] Temporary cache path is too long.\n");

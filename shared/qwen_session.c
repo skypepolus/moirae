@@ -13,6 +13,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "moirae_paths.h"
+
 #define QWEN_SESSION_MAGIC "MOIRAE01"
 #define SESSION_PATH_SIZE 4096
 
@@ -75,8 +77,14 @@ static int upgrade_metadata(int fd, uint64_t session_id, off_t file_size,
         fprintf(stderr, "[Session] Socket path is too long for metadata upgrade.\n");
         goto fail;
     }
-    const char* sockets[] = {backend, output, "/tmp/moirae_qwen.sock",
-                             "/tmp/moirae_qwen_out.sock"};
+    char old_socket[SESSION_PATH_SIZE], old_output[SESSION_PATH_SIZE], tmp[SESSION_PATH_SIZE];
+    if (moirae_tmp_path(tmp, sizeof tmp) != 0 ||
+        snprintf(old_socket, sizeof old_socket, "%s/moirae_qwen.sock", tmp) >= (int)sizeof old_socket ||
+        snprintf(old_output, sizeof old_output, "%s/moirae_qwen_out.sock", tmp) >= (int)sizeof old_output) {
+        fprintf(stderr, "[Session] Temporary directory path is invalid for metadata upgrade.\n");
+        goto fail;
+    }
+    const char* sockets[] = {backend, output, old_socket, old_output};
     for (size_t i = 0; i < sizeof(sockets) / sizeof(sockets[0]); ++i) {
         struct stat st;
         if (lstat(sockets[i], &st) == 0) {
@@ -131,19 +139,13 @@ int qwen_session_open(uint64_t session_id, int create, QwenSession* session) {
     session->metadata_fd = -1;
     session->history_fd = -1;
 
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Session] HOME environment variable is not set.\n");
-        return -1;
-    }
-
     char moirae_dir[SESSION_PATH_SIZE];
     char sessions_dir[SESSION_PATH_SIZE];
     char session_dir[SESSION_PATH_SIZE];
     char metadata_path[SESSION_PATH_SIZE];
     char history_path[SESSION_PATH_SIZE];
-    int n = snprintf(moirae_dir, sizeof(moirae_dir), "%s/.moirae", home);
-    if (n < 0 || (size_t)n >= sizeof(moirae_dir)) goto path_error;
+    if (moirae_path(moirae_dir, sizeof(moirae_dir)) != 0) return -1;
+    int n;
     n = snprintf(sessions_dir, sizeof(sessions_dir), "%s/session", moirae_dir);
     if (n < 0 || (size_t)n >= sizeof(sessions_dir)) goto path_error;
     n = snprintf(session_dir, sizeof(session_dir), "%s/%016llX", sessions_dir,
@@ -154,7 +156,7 @@ int qwen_session_open(uint64_t session_id, int create, QwenSession* session) {
     n = snprintf(history_path, sizeof(history_path), "%s/history.tokens", session_dir);
     if (n < 0 || (size_t)n >= sizeof(history_path)) goto path_error;
 
-    if (create && (ensure_directory(moirae_dir) != 0 ||
+    if (create && (moirae_make_tree(moirae_dir) != 0 ||
                    ensure_directory(sessions_dir) != 0 ||
                    ensure_directory(session_dir) != 0)) {
         perror("[Session] Failed to create session directory");
@@ -321,20 +323,13 @@ fail:
 int qwen_session_create_unique(uint64_t* session_id, QwenSession* session) {
     if (!session_id || !session) return -1;
 
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Session] HOME environment variable is not set.\n");
-        return -1;
-    }
-
     char moirae_dir[SESSION_PATH_SIZE];
     char sessions_dir[SESSION_PATH_SIZE];
     char session_dir[SESSION_PATH_SIZE];
-    int n = snprintf(moirae_dir, sizeof(moirae_dir), "%s/.moirae", home);
-    if (n < 0 || (size_t)n >= sizeof(moirae_dir)) goto path_error;
-    n = snprintf(sessions_dir, sizeof(sessions_dir), "%s/session", moirae_dir);
+    if (moirae_path(moirae_dir, sizeof(moirae_dir)) != 0) return -1;
+    int n = snprintf(sessions_dir, sizeof(sessions_dir), "%s/session", moirae_dir);
     if (n < 0 || (size_t)n >= sizeof(sessions_dir)) goto path_error;
-    if (ensure_directory(moirae_dir) != 0 || ensure_directory(sessions_dir) != 0) {
+    if (moirae_make_tree(moirae_dir) != 0 || ensure_directory(sessions_dir) != 0) {
         perror("[Session] Failed to create session root directory");
         return -1;
     }
@@ -405,14 +400,11 @@ int qwen_session_parse_id(const char* text, uint64_t* session_id) {
 static int session_socket_path(uint64_t session_id, const char* name,
                                char* path, size_t path_size) {
     if (!path || path_size == 0) return -1;
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Session] HOME environment variable is not set.\n");
-        return -1;
-    }
+    char root[SESSION_PATH_SIZE];
+    if (moirae_path(root, sizeof(root)) != 0) return -1;
 
-    int n = snprintf(path, path_size, "%s/.moirae/session/%016llX/%s",
-                     home, (unsigned long long)session_id, name);
+    int n = snprintf(path, path_size, "%s/session/%016llX/%s",
+                     root, (unsigned long long)session_id, name);
     if (n < 0 || (size_t)n >= path_size) {
         fprintf(stderr, "[Session] Socket path is too long.\n");
         return -1;
@@ -433,14 +425,11 @@ int qwen_session_output_socket_path(uint64_t session_id, char* path, size_t path
 }
 
 static int open_backend_lock(uint64_t session_id) {
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Session] HOME environment variable is not set.\n");
-        return -1;
-    }
+    char root[SESSION_PATH_SIZE];
+    if (moirae_path(root, sizeof(root)) != 0) return -1;
     char path[SESSION_PATH_SIZE];
-    int n = snprintf(path, sizeof(path), "%s/.moirae/session/%016llX/backend.lock",
-                     home, (unsigned long long)session_id);
+    int n = snprintf(path, sizeof(path), "%s/session/%016llX/backend.lock",
+                     root, (unsigned long long)session_id);
     if (n < 0 || (size_t)n >= sizeof(path)) {
         fprintf(stderr, "[Session] Backend lock path is too long.\n");
         return -1;
@@ -672,21 +661,18 @@ int qwen_session_create_backend_link(uint64_t session_id, uint32_t pid,
             return -1;
         }
     }
-    const char* home = getenv("HOME");
-    if (!home || !home[0]) {
-        fprintf(stderr, "[Session] HOME environment variable is not set.\n");
-        return -1;
-    }
+    char root[SESSION_PATH_SIZE];
+    if (moirae_path(root, sizeof(root)) != 0) return -1;
     char dir[SESSION_PATH_SIZE];
-    int n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY, home);
+    int n = snprintf(dir, sizeof(dir), "%s/session/" MOIRAE_SESSION_LINK_FAMILY, root);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
-    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
-                 "/" MOIRAE_SESSION_LINK_SIZE, home);
+    n = snprintf(dir, sizeof(dir), "%s/session/" MOIRAE_SESSION_LINK_FAMILY
+                 "/" MOIRAE_SESSION_LINK_SIZE, root);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
-    n = snprintf(dir, sizeof(dir), "%s/.moirae/session/" MOIRAE_SESSION_LINK_FAMILY
-                 "/" MOIRAE_SESSION_LINK_SIZE "/%s", home, format);
+    n = snprintf(dir, sizeof(dir), "%s/session/" MOIRAE_SESSION_LINK_FAMILY
+                 "/" MOIRAE_SESSION_LINK_SIZE "/%s", root, format);
     if (n < 0 || (size_t)n >= sizeof(dir)) goto path_error;
     if (ensure_directory(dir) != 0) goto directory_error;
     n = snprintf(link->path, sizeof(link->path), "%s/%u", dir, pid);

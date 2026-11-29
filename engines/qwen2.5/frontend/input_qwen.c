@@ -251,14 +251,11 @@ static int qwen_rebase(const InputModel* model, uint64_t session_id, const QwenS
 
 static int qwen_open(InputModel* model) {
     static QwenVocabulary vocabulary;
-    const char* home_dir = getenv("HOME");
-    if (!home_dir) {
-        fprintf(stderr, "[Input Frontend] HOME environment variable not set.\n");
-        return 1;
-    }
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     char vocab_path[4096];
     int length = snprintf(vocab_path, sizeof(vocab_path),
-                          "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", home_dir);
+                          "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", moirae_root);
     if (length < 0 || (size_t)length >= sizeof(vocab_path)) {
         fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
         return 1;

@@ -210,6 +210,31 @@ make uninstall              # removes only those files; weights stay
 
 Use `PREFIX=/some/dir` to install elsewhere (files go under `$(PREFIX)/bin`).
 
+### Moving the tree: `MOIRAE_PATH`
+
+Everything above lives under `~/.moirae`: `bin/` (backends, frontends, AOT weights and vocabularies),
+`models/`, `weights/` and `session/`. Set `MOIRAE_PATH` to an absolute path to use another tree for debugging,
+a sandbox or a test that must not touch the real one. The backends, frontends and session tools, the session
+sockets and state files, the Python and C gateways (`--discover`, `--list-models` and the default
+`session_root`), `make install` (its `PREFIX`) and ananke's `aot_install.py` all read it. A missing parent
+directory is created. An empty value means the default; a value that is not absolute is an error, and is
+never replaced by `~/.moirae`. The gateways start the engines with their own environment, so one setting
+covers them. Unix socket paths are short (104 bytes on macOS), so keep the tree's path short too.
+
+```sh
+MOIRAE_PATH=/tmp/sandbox/moirae make install
+MOIRAE_PATH=/tmp/sandbox/moirae MOIRAI_PATH=/tmp/sandbox/moirai python3 -m moirai --config sandbox.json
+```
+
+`MOIRAI_PATH` does the same for Moirai's own records (default `~/.moirai`, with `session/` below it); see
+the Moirai README. A `session_root` or `ownership_root` in a gateway configuration still wins over both.
+
+`MOIRAE_TMP` (default `/tmp`) is where the backends put their one large scratch file, the memory-mapped KV
+cache (`moirae-kv-<session-id>-<random>`, gigabytes), which would otherwise be the one thing a sandbox
+writes outside its tree. It must be absolute too, and is created when missing. Moirai needs no such
+variable: its atomic-write temporary files sit next to their targets, under `MOIRAI_PATH`, and its few
+scratch files follow the standard `TMPDIR`.
+
 ## Quick Start (Qwen Inference)
 
 The quick start runs the Qwen tokenizer, IPC pipeline, Metal inference backend, and output detokenizer. The backend requires the AOT vocabulary and matching FP16, Q8_0, or Q4_K_M weights.
@@ -350,7 +375,7 @@ The backend finishes any in-flight prompt, synchronously flushes its active
 `history.tokens` and `context.meta` mappings with `msync(MS_SYNC)`, then signals
 the output frontend through the session's `output.sock` to flush and exit.
 The command waits for both socket files to be removed. Each backend uses a
-uniquely named `/tmp/moirae-kv-<session-id>-*` file for its 8 GiB KV mapping;
+uniquely named `/tmp/moirae-kv-<session-id>-*` file (under `$MOIRAE_TMP` instead, when it is set) for its 8 GiB KV mapping;
 the file is discarded on clean exit and rebuilt from history on restart.
 An abrupt crash or forced termination may leave the temporary file and socket
 files behind: after confirming the corresponding processes have stopped, remove

@@ -3,7 +3,7 @@
 SDKROOT = $(shell xcrun --sdk macosx --show-sdk-path)
 CC = xcrun --sdk macosx clang
 ANANKE ?= ../ananke
-PREFIX ?= $(HOME)/.moirae
+PREFIX ?= $(if $(MOIRAE_PATH),$(MOIRAE_PATH),$(HOME)/.moirae)
 PYTHON ?= python3
 CFLAGS = -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal
@@ -1252,7 +1252,7 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 # and precision. Needs each model's weights and oracles; whatever is missing is
 # reported as skipped.
 models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
-	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
+	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all qwen3_5_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
 	rwkv7_all
 
 .PHONY: rwkv7_weights

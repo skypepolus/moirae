@@ -13,6 +13,7 @@ frontend deliberately treats those as plain text in user input.
 import argparse
 import glob
 import json
+import os
 import random
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from pathlib import Path
 from tokenizers import Tokenizer, models, normalizers
 
 ROOT = Path(__file__).resolve().parent.parent
+MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 CLI = ROOT / "build" / "bpe_tokenize_cli"
 MAX_BYTES = 300000
 
@@ -84,7 +86,7 @@ def file_chunks(seed):
     for pattern in ("shared/*.c", "../ananke/tools/qwen_export/*.py", "engines/qwen2.5/frontend/*.c",
                     "engines/deepseek-v2-lite-chat/kernels/*.metal"):
         paths += sorted(ROOT.glob(pattern))
-    paths += [Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/README.md")))]
+    paths += [Path(p) for p in sorted(glob.glob(str(MOIRAE / "models/*/README.md")))]
     chunks = []
     for path in paths:
         try:
@@ -192,10 +194,11 @@ def check_small_buffer(tokenizer_path, workdir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer", type=Path, action="append",
-                        help="tokenizer.json to test; default: ~/.moirae/models/*/tokenizer.json")
+                        help="tokenizer.json to test; default: $MOIRAE_PATH/models/*/tokenizer.json "
+                             "(~/.moirae/models/*/tokenizer.json)")
     args = parser.parse_args()
     paths = args.tokenizer or [
-        Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/tokenizer.json")))]
+        Path(p) for p in sorted(glob.glob(str(MOIRAE / "models/*/tokenizer.json")))]
     if not CLI.exists():
         sys.exit(f"missing {CLI}; run `make test_bpe_tokenizer`")
     texts = corpus()

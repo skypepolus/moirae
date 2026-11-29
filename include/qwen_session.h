@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <sys/types.h>
+#include "moirae_paths.h"
 #include "qwen_model_config.h"
 
 #define QWEN_SESSION_CONTEXT_LIMIT MOIRAE_CONTEXT_LIMIT

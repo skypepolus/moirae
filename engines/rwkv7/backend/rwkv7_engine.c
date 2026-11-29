@@ -66,8 +66,8 @@ int main(int argc, char **argv) {
             shutdown_complete = 1;
         else return 1;
     }
-    const char *home = getenv("HOME");
-    if (!home || !home[0]) return 1;
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     const char *metallib = getenv("MOIRAE_RWKV7_METALLIB");
     char default_metallib[4096];
     if (!metallib || !metallib[0]) {
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     if (!aot || !aot[0]) {
         int length = snprintf(
             default_aot, sizeof(default_aot),
-            "%s/.moirae/weights/rwkv7-1.5b-20260805-fp16.aot", home
+            "%s/weights/rwkv7-1.5b-20260805-fp16.aot", moirae_root
         );
         if (length < 0 || (size_t)length >= sizeof(default_aot)) return 1;
         aot = default_aot;

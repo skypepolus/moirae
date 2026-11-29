@@ -20,6 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 export HOME="$home"
+export MOIRAE_PATH="$home/.moirae"
 export MOIRAE_RWKV7_WEIGHTS="$1"
 export MOIRAE_RWKV7_METALLIB="$root/build/rwkv7/rwkv7_state.metallib"
 export MOIRAE_RWKV7_MAX_GEN_TOKENS=2

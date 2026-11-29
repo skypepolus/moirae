@@ -390,16 +390,13 @@ int main(int argc, char** argv) {
     printf("[Backend] Loaded and compiled all Metal compute pipelines.\n");
 
     // 3. Map AOT Weights File
-    const char* home_dir = getenv("HOME");
-    if (!home_dir) {
-        fprintf(stderr, "[Backend] Fatal: HOME environment variable not set.\n");
-        return 1;
-    }
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
 
     char default_weights_path[4096];
     int weights_path_length = snprintf(default_weights_path, sizeof(default_weights_path),
-                                       "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
-                                       home_dir, qwen_weight_format);
+                                       "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
+                                       moirae_root, qwen_weight_format);
     if (weights_path_length < 0 || (size_t)weights_path_length >= sizeof(default_weights_path)) {
         fprintf(stderr, "[Backend] Default AOT weights path is too long.\n");
         return 1;

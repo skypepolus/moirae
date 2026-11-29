@@ -374,9 +374,9 @@ int main(int argc, char **argv) {
     char backend_path[4096], output_path[4096], cache_path[QWEN_SESSION_KV_PATH_SIZE];
     if (qwen_session_backend_socket_path(id, backend_path, sizeof(backend_path)) ||
         qwen_session_output_socket_path(id, output_path, sizeof(output_path))) return 1;
-    const char *home = getenv("HOME"), *override = getenv("MOIRAE_DEEPSEEK_V2_WEIGHTS");
-    char default_path[4096];
-    if (!home || snprintf(default_path, sizeof(default_path), "%s/.moirae/bin/deepseek-v2-lite-chat/" DEEPSEEK_V2_PRECISION "/deepseek_v2_weights_aot.bin", home) >= (int)sizeof(default_path)) return 1;
+    const char *override = getenv("MOIRAE_DEEPSEEK_V2_WEIGHTS");
+    char default_path[4096], moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0 || snprintf(default_path, sizeof(default_path), "%s/bin/deepseek-v2-lite-chat/" DEEPSEEK_V2_PRECISION "/deepseek_v2_weights_aot.bin", moirae_root) >= (int)sizeof(default_path)) return 1;
     const char *path = override && *override ? override : default_path;
     size_t weight_size; void *weight_map = map_readonly_aot_file(path, &weight_size);
     if (!weight_map) { fprintf(stderr, "[DeepSeek-V2] Cannot mmap FP16 AOT weights: %s\n", path); return 1; }

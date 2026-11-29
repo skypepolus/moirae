@@ -29,7 +29,7 @@ def wait_for(predicate, process=None):
 def main():
     with tempfile.TemporaryDirectory(prefix="mq-", dir="/tmp") as temp:
         home = pathlib.Path(temp)
-        env = dict(os.environ, HOME=temp)
+        env = dict(os.environ, HOME=temp, MOIRAE_PATH=str(home / ".moirae"))
         vocab = home / ".moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin"
         vocab.parent.mkdir(parents=True)
         # Minimal version 2 vocabulary: two tokens ("Z", and one whose text holds

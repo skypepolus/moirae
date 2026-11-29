@@ -21,6 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
+MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
+
 # engine -> build directory, binary prefix, backend path, AOT directory holding
 # the oracles, and (for engines with several precisions) the weights variable.
 ENGINES = {
@@ -115,12 +117,12 @@ def run_case(oracle_path, timeout, engine, precision, weights):
     env = dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(limit))
     if "weights_env" in engine:
         env[engine["weights_env"]] = str(weights or (
-            Path.home() / ".moirae/bin" / engine["aot"] / precision
+            MOIRAE / "bin" / engine["aot"] / precision
             / engine.get("weights_file", "qwen_weights_aot.bin")))
 
     session_id = subprocess.run([build / f"{prefix}_session_create"], check=True,
                                 capture_output=True, text=True).stdout.strip()
-    session = Path.home() / ".moirae" / "session" / session_id
+    session = MOIRAE / "session" / session_id
     output = subprocess.Popen([build / f"{prefix}_output_frontend", "--session-id", session_id],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     backend = None
@@ -183,7 +185,7 @@ def run_case(oracle_path, timeout, engine, precision, weights):
 
 def run_suite(timeout):
     """One line per engine and precision; fails only if a deciding precision does."""
-    home = Path.home() / ".moirae/bin"
+    home = MOIRAE / "bin"
     failed = False
     started = time.time()
     for name, precisions in SUITE.items():
@@ -239,13 +241,13 @@ def main():
     parser.add_argument("--weights", type=Path,
                         help="AOT weight file for the engines with a weights_env (default: the installed one)")
     parser.add_argument("--oracle-dir", type=Path,
-                        help="default: ~/.moirae/bin/<model>/oracles")
+                        help="default: $MOIRAE_PATH/bin/<model>/oracles (~/.moirae/bin/<model>/oracles)")
     parser.add_argument("--timeout", type=float, default=900)
     args = parser.parse_args()
     if args.all:
         sys.exit(0 if run_suite(args.timeout) else 1)
     engine = ENGINES[args.engine]
-    oracle_dir = args.oracle_dir or Path.home() / ".moirae/bin" / engine["aot"] / "oracles"
+    oracle_dir = args.oracle_dir or MOIRAE / "bin" / engine["aot"] / "oracles"
     oracles = sorted(oracle_dir.glob("*.npz"))
     if not oracles:
         sys.exit(f"no oracles in {oracle_dir}; run capture_hf_oracle.py first")
