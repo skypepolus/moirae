@@ -46,10 +46,12 @@
 #define Q35_MROPE_H_LIMIT 33u /* sections 11, 11, 10 */
 #define Q35_MROPE_W_LIMIT 30u
 #define Q35_IMAGE_PAD_TOKEN 248056u /* <|image_pad|>: the token of each image feature */
+#define Q35_VIDEO_PAD_TOKEN 248057u /* <|video_pad|>: the token of each feature of a group of video frames */
 #else
 #define Q35_MROPE_H_LIMIT 3u /* sections 1, 1, 2 */
 #define Q35_MROPE_W_LIMIT 6u
 #define Q35_IMAGE_PAD_TOKEN 300u
+#define Q35_VIDEO_PAD_TOKEN 301u
 #endif
 
 #define Q35_CONV_TAPS 4

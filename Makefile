@@ -1017,10 +1017,35 @@ build/test_qwen3_5_image_prep: tests/test_qwen3_5_image_prep.c engines/qwen3.5/f
 test_qwen3_5_image_prep: build/test_qwen3_5_image_prep
 	$(PYTHON) -m unittest tests.test_qwen3_5_image_prep
 
+# The Qwen3.8 frontend's video preprocessing (frames taken, sizes, time text, pair patches), against the NumPy reference.
+build/test_qwen3_5_video_prep: tests/test_qwen3_5_video_prep.c engines/qwen3.5/frontend/qwen3_5_video_prep.c \
+		engines/qwen3.5/frontend/qwen3_5_image_prep.c include/qwen3_5_video_prep.h include/qwen3_5_image_prep.h
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/test_qwen3_5_video_prep.c engines/qwen3.5/frontend/qwen3_5_video_prep.c \
+		engines/qwen3.5/frontend/qwen3_5_image_prep.c -lm -o $@
+.PHONY: test_qwen3_5_video_prep
+test_qwen3_5_video_prep: build/test_qwen3_5_video_prep
+	$(PYTHON) -m unittest tests.test_qwen3_5_video_prep
+
+# The Qwen3.8 frontend's video decoder (AVFoundation), on small videos written by tests/make_test_video.m.
+build/test_qwen3_5_video_decode: tests/test_qwen3_5_video_decode.c engines/qwen3.5/frontend/qwen3_5_video_decode.m \
+		engines/qwen3.5/frontend/qwen3_5_image_prep.c include/qwen3_5_video_decode.h include/qwen3_5_image_prep.h
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/test_qwen3_5_video_decode.c engines/qwen3.5/frontend/qwen3_5_video_decode.m \
+		engines/qwen3.5/frontend/qwen3_5_image_prep.c -framework AVFoundation -framework CoreMedia \
+		-framework CoreVideo -framework Foundation -lm -o $@
+.PHONY: test_qwen3_5_video_decode
+test_qwen3_5_video_decode: build/test_qwen3_5_video_decode
+	$(PYTHON) -m unittest tests.test_qwen3_5_video_decode
+
 # The Qwen3.8 input frontend with pictures (dummy backend sockets; needs the vocabulary under $MOIRAE_PATH).
 .PHONY: test_qwen3_5_input_images
 test_qwen3_5_input_images: qwen3_5_input_frontend qwen3_5_session_create
 	$(PYTHON) -m unittest tests.test_qwen3_5_input_images
+
+.PHONY: test_qwen3_5_input_video
+test_qwen3_5_input_video: qwen3_5_input_frontend qwen3_5_session_create
+	$(PYTHON) -m unittest tests.test_qwen3_5_input_video
 
 # The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
@@ -1060,14 +1085,17 @@ qwen3_5_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.
 	mkdir -p $(QWEN35_27B_DIR)
 	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c shared/qwen_session.c \
 		-o $(QWEN35_27B_DIR)/qwen3_5_shutdown
-QWEN35_FRONTEND_IMAGES = $(SRC_QWEN35)/frontend/qwen3_5_image_prep.c $(SRC_QWEN35)/frontend/qwen3_5_image_decode.c
+QWEN35_FRONTEND_IMAGES = $(SRC_QWEN35)/frontend/qwen3_5_image_prep.c $(SRC_QWEN35)/frontend/qwen3_5_image_decode.c \
+	$(SRC_QWEN35)/frontend/qwen3_5_video_prep.c $(SRC_QWEN35)/frontend/qwen3_5_video_decode.m
 qwen3_5_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h \
 		$(QWEN35_FRONTEND_IMAGES) $(SRC_QWEN35)/frontend/qwen3_5_input_images.h include/input_protocol.h \
-		include/qwen3_5_image.h include/qwen3_5_image_prep.h include/qwen3_5_image_decode.h
+		include/qwen3_5_image.h include/qwen3_5_image_prep.h include/qwen3_5_image_decode.h \
+		include/qwen3_5_video_prep.h include/qwen3_5_video_decode.h
 	mkdir -p $(QWEN35_27B_DIR)
 	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) -I$(SRC_QWEN)/frontend -I$(SRC_QWEN35)/frontend $(SRC_QWEN)/frontend/input_qwen.c \
 		$(QWEN35_TOKENS) $(QWEN35_FRONTEND_IMAGES) $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
-		$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation -lm \
+		$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
+		-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Foundation -lm \
 		-o $(QWEN35_27B_DIR)/qwen3_5_input_frontend
 qwen3_5_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h
 	mkdir -p $(QWEN35_27B_DIR)

@@ -26,6 +26,11 @@ uint8_t *q35_resize_bicubic(const uint8_t *rgb, uint32_t height, uint32_t width,
 uint16_t *q35_patchify(const uint8_t *rgb, uint32_t height, uint32_t width, uint32_t patch, uint32_t merge,
                        uint32_t temporal);
 
+/* The same with a frame of its own for every slot of the temporal patch: `slots` holds `temporal` (at most 8)
+ * pointers to RGB frames of the same size. */
+uint16_t *q35_patchify_slots(const uint8_t *const *slots, uint32_t height, uint32_t width, uint32_t patch,
+                             uint32_t merge, uint32_t temporal);
+
 /* All of it: the picture as the model takes it. Returns the patches, with their grid in *grid_h, *grid_w, or NULL. */
 uint16_t *q35_prepare_image(const uint8_t *rgb, uint32_t height, uint32_t width, uint64_t min_pixels,
                             uint64_t max_pixels, uint32_t *grid_h, uint32_t *grid_w);

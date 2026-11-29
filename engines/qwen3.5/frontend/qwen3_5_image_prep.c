@@ -157,8 +157,8 @@ static uint16_t half_from_float(float value) {
     return (uint16_t)(sign | half);
 }
 
-uint16_t *q35_patchify(const uint8_t *rgb, uint32_t height, uint32_t width, uint32_t patch, uint32_t merge,
-                       uint32_t temporal) {
+uint16_t *q35_patchify_slots(const uint8_t *const *slots, uint32_t height, uint32_t width, uint32_t patch,
+                             uint32_t merge, uint32_t temporal) {
     if (height % (patch * merge) || width % (patch * merge)) return NULL;
     const uint32_t grid_h = height / patch, grid_w = width / patch, values = 3 * temporal * patch * patch;
     uint16_t *out = malloc((size_t)grid_h * grid_w * values * sizeof *out);
@@ -176,9 +176,17 @@ uint16_t *q35_patchify(const uint8_t *rgb, uint32_t height, uint32_t width, uint
                         for (uint32_t t = 0; t < temporal; t++)
                             for (uint32_t y = 0; y < patch; y++)
                                 for (uint32_t x = 0; x < patch; x++)
-                                    out[at++] = lookup[rgb[((size_t)(y0 + y) * width + x0 + x) * 3 + c]];
+                                    out[at++] = lookup[slots[t][((size_t)(y0 + y) * width + x0 + x) * 3 + c]];
                 }
     return out;
+}
+
+uint16_t *q35_patchify(const uint8_t *rgb, uint32_t height, uint32_t width, uint32_t patch, uint32_t merge,
+                       uint32_t temporal) {
+    const uint8_t *slots[8];
+    if (temporal > 8) return NULL;
+    for (uint32_t t = 0; t < temporal; t++) slots[t] = rgb;
+    return q35_patchify_slots(slots, height, width, patch, merge, temporal);
 }
 
 uint16_t *q35_prepare_image(const uint8_t *rgb, uint32_t height, uint32_t width, uint64_t min_pixels,

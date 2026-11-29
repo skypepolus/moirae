@@ -107,7 +107,47 @@ def wait_for(path, seconds):
 
 
 IMAGE_RUN = re.compile(r"<\|vision_start\|>(?:<\|image_pad\|>)+<\|vision_end\|>")
-CONTROLS = re.compile(r"(<\|im_start\|>|<\|im_end\|>|<think>|</think>|" + IMAGE_RUN.pattern + ")")
+# <|vision_start|> then, for each group of frames, its time, <|vision_start|>, the pads and <|vision_end|>.
+VIDEO_RUN = re.compile(r"<\|vision_start\|>(?:<[0-9.]+ seconds><\|vision_start\|>(?:<\|video_pad\|>)+<\|vision_end\|>)+"
+                       r"<\|vision_end\|>")
+CONTROLS = re.compile(r"(<\|im_start\|>|<\|im_end\|>|<think>|</think>|" + VIDEO_RUN.pattern + "|" + IMAGE_RUN.pattern + ")")
+
+
+def submit_video_prompt(frontend, session, session_id, oracle, meta, video):
+    """Like submit_image_prompt, for a video: the file is left as FS clip SUB and the frontend must make the
+    oracle's tokens (the time text, the groups of pads) and patches close to the video processor's (the
+    processor resizes with torchvision where the frontend uses Pillow's arithmetic, so a level may differ)."""
+    incoming = session / "images" / "incoming"
+    incoming.mkdir(parents=True, mode=0o700, exist_ok=True)
+    (incoming / "clip").write_bytes(video.read_bytes())
+    parts = []
+    for piece in CONTROLS.split(meta["rendered_prompt"]):
+        if not piece:
+            continue
+        if VIDEO_RUN.fullmatch(piece):
+            parts.append(b"\x1c" + b"clip" + b"\x1a")
+        elif CONTROLS.fullmatch(piece):
+            parts.append(b"\x1d" + piece.encode() + b"\x1a")
+        else:
+            parts.append(b"\x1e" + piece.encode() + b"\x1a")
+    run = subprocess.run([frontend, "--session-id", session_id, "--raw"], input=b"\x02" + b"".join(parts) + b"\x03",
+                         capture_output=True, timeout=120)
+    if run.stdout[:1] != b"\x06":
+        raise RuntimeError("the frontend refused the prompt: " + run.stderr.decode(errors="replace"))
+    first = oracle["prompt_ids"].tolist().index(248057)
+    written = (session / "images" / f"{first}.patches").read_bytes()
+    grid = struct.unpack("<3I", written[8:20])
+    patches = np.frombuffer(written[32:], "<f2").reshape(-1, 1536).astype(np.float32)
+    expected = oracle["pixel_values_videos"].astype(np.float32)
+    if grid != tuple(int(v) for v in oracle["video_grid_thw"]) or patches.shape != expected.shape:
+        raise RuntimeError("the frontend's grid is not the video processor's")
+    difference = np.abs(patches - expected)
+    if difference.max() > 0.05 or (difference > 1e-3).mean() > 0.05:
+        raise RuntimeError(f"the frontend's patches are not the video processor's (largest difference "
+                           f"{difference.max():.3f})")
+    if (incoming / "clip").exists():
+        raise RuntimeError("the frontend left the video behind")
+    return len(oracle["prompt_ids"])
 
 
 def submit_image_prompt(frontend, session, session_id, oracle, meta, picture):
@@ -174,7 +214,14 @@ def run_case(oracle_path, timeout, engine, precision, weights):
              "--shutdown-on-complete"], env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         wait_for(session / "backend.sock", 300)
-        if "pixel_values" in oracle.files:
+        if "pixel_values_videos" in oracle.files:
+            video = oracle_path.parent / meta["video"]
+            if not video.is_file():
+                print(f"SKIPPED {oracle_path.name}: the video {video} is missing")
+                return True
+            prompt_count = submit_video_prompt(build / f"{prefix}_input_frontend", session, session_id, oracle, meta,
+                                               video)
+        elif "pixel_values" in oracle.files:
             picture = oracle_path.parent / meta["image"]
             if not picture.is_file():
                 print(f"SKIPPED {oracle_path.name}: the picture {picture} is missing")
