@@ -58,11 +58,13 @@ def run_tower(aot, patches, frames, grid_h, grid_w, config=()):
 
 @unittest.skipUnless(BINARY.exists(), "run `make test_qwen3_5_vision` to build the test binary")
 class VisionTowerTests(unittest.TestCase):
+    OVERRIDES = {}  # entries of the tiny tower's configuration to change
+
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
         root = Path(cls.directory.name)
-        tiny.make_vision_checkpoint(root)
+        tiny.make_vision_checkpoint(root, **cls.OVERRIDES)
         cls.dims = convert.VisionDimensions(json.loads((root / "config.json").read_text()))
         cls.aot = root / "vision.aot"
         convert.convert(root, cls.aot, chunk_values=4096)
@@ -99,6 +101,33 @@ class VisionTowerTests(unittest.TestCase):
         patches = np.zeros((3 * 4, self.dims.patch_values), np.float32)
         with self.assertRaises(AssertionError):
             run_tower(self.aot, patches, 1, 3, 4, self.config)  # 3 is not a multiple of the merge size
+
+
+class WideHeadTowerTests(VisionTowerTests):
+    """Heads of 72, the real tower's size, which have an attention kernel of their own (on the matrix units, in
+    tiles of 32 queries and 32 keys); every test above runs again, and these cover what a tile boundary can hide."""
+    OVERRIDES = dict(num_heads=2, hidden_size=144, intermediate_size=288)
+
+    def test_token_counts_that_are_not_whole_tiles(self):
+        # 14 x 22 = 308 patches (9 tiles and a part); 30 x 2 and 2 x 34 are one block's rows or columns.
+        for frames, grid_h, grid_w in ((1, 14, 22), (1, 30, 2), (1, 2, 34), (1, 8, 4), (1, 62, 4)):
+            with self.subTest(grid=(frames, grid_h, grid_w)):
+                self.check(frames, grid_h, grid_w, 21 + grid_h)
+
+    def test_a_frame_ends_inside_a_tile(self):
+        # 3 frames of 6 x 10 = 60 patches: the second frame starts at 60 and the third at 120, in the middle of tiles.
+        self.check(3, 6, 10, 31)
+        self.check(2, 2, 46, 32)
+
+    def test_many_tiles_with_large_scores(self):
+        # Larger activations make the running maximum change from tile to tile, which rescales the accumulators.
+        patches = np.random.default_rng(5).normal(size=(40 * 24, self.dims.patch_values)) * 8.0
+        patches = patches.astype(np.float16).astype(np.float32)
+        expected = reference.encode(patches, 24, 40, self.weights, self.dims, 1)
+        actual, _ = run_tower(self.aot, patches, 1, 24, 40, self.config)
+        actual = actual.reshape(expected.shape)
+        self.assertLess(np.abs(actual - expected).max(), 0.03 * np.abs(expected).max())
+        self.assertGreater(np.corrcoef(actual.ravel(), expected.ravel())[0, 1], 0.9995)
 
 
 REAL_AOT = MOIRAE / "bin/qwen3.8-27b/qwen3_5_vision_aot.bin"

@@ -264,8 +264,12 @@ int q35v_encode(Q35Vision *v, const uint16_t *patches, uint32_t frames, uint32_t
             (pairs + 255) / 256, 1, 256);
         metal_barrier();
         AttentionParams attention = {n, v->config.heads, per_frame, 1.0f / sqrtf((float)v->head_dim)};
-        run(v->head_dim == 72 ? "v_attention_72" : "v_attention_12", (MetalBinding[]){{v->attn, 0}, {v->qkv, 0}}, 2,
-            &attention, sizeof attention, (n + 63) / 64, v->config.heads, 64);
+        if (v->head_dim == 72)  /* the real tower's, on the matrix units: 32 queries to a threadgroup of 128 */
+            run("v_attention_72", (MetalBinding[]){{v->attn, 0}, {v->qkv, 0}}, 2, &attention, sizeof attention,
+                (n + 31) / 32, v->config.heads, 128);
+        else
+            run("v_attention_12", (MetalBinding[]){{v->attn, 0}, {v->qkv, 0}}, 2, &attention, sizeof attention,
+                (n + 63) / 64, v->config.heads, 64);
         metal_barrier();
         gemm(v, GEMM_RESIDUAL, v->attn, k->out_w, k->out_b, NULL, v->x, n, v->hidden, v->hidden);
         layer_norm(v, v->norm, v->x, k->ln2_w, k->ln2_b, n);

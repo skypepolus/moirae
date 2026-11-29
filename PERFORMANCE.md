@@ -824,3 +824,21 @@ trials, so their medians do not establish performance parity. Because the
 prompt text differed from the earlier test and the FP16/Q8_0 results were
 unstable, treat this as a runtime smoke benchmark rather than a conclusive
 before/after comparison.
+
+### Qwen3.8 vision tower (27 blocks, 1,152 wide, FP16 on Apple M5 Max)
+
+The tower (`engines/qwen3.5/backend/qwen3_5_vision.c`) turns an image's patches (four to a token the model sees)
+into features; `tests/test_qwen3_5_vision.c` times a second pass after a warm-up. The 2.7 TFLOP of matrix products
+run in about 0.27 s at 4,096 patches (a 64 x 64 grid). The rest is attention within the image, which grows with
+the square of the patch count:
+
+| Patches (tokens) | Scalar attention | Matrix-unit attention |
+| --- | ---: | ---: |
+| 1,024 (256) | 153 ms | 79 ms |
+| 4,096 (1,024) | 2,048 ms | 431 ms |
+| 9,216 (2,304) | 9,386 ms | 1,436 ms |
+
+The matrix-unit kernel (`v_attention_72`) sends the scores through threadgroup memory instead of reading the 8 x 8
+matrices' elements from registers (`thread_elements`), which was several times slower in a first version of it.
+Its output matches the NumPy reference, and so Hugging Face, to the tolerance of the FP16 activations
+(`make test_qwen3_5_vision`). The default limit of 1,310,720 pixels is 5,120 patches.

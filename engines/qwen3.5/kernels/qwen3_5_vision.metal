@@ -243,5 +243,147 @@ static inline void attention_body(device half *out, device const half *qkv, cons
         attention_body<HD>(out, qkv, p, group, tid, keys, values);                                               \
     }
 
-ATTENTION_KERNEL(v_attention_72, 72)
 ATTENTION_KERNEL(v_attention_12, 12)
+
+/*
+ * The real tower's head size, on the matrix units. One SIMD group owns 8 queries and a threadgroup of four
+ * owns 32; the keys and values of a head stream through threadgroup memory in tiles of 32. Per tile a SIMD
+ * group forms S = Q K^T as 8 x 8 matrix products and stores it to a small buffer of its own, where its lanes
+ * mask it, take each row's maximum (four lanes to a row) and write P = exp(S - max) as half. The output
+ * accumulators stay in registers: when a row's maximum grew they are scaled by a diagonal matrix of the
+ * corrections (one more matrix product, and only for the tiles where some row's maximum changed), then P V
+ * is added. Softmax runs in base 2. The matrices' elements are never read from registers: that lowering
+ * (thread_elements) made the kernel several times slower than going through threadgroup memory.
+ */
+#define FLASH_HD 72u
+#define FLASH_DBLOCKS 9u  /* FLASH_HD / 8 */
+#define FLASH_KEYS 32u
+#define FLASH_SIMDS 4u
+#define FLASH_QUERIES (FLASH_SIMDS * 8u)
+
+kernel void v_attention_72(device half *out [[buffer(0)]], device const half *qkv [[buffer(1)]],
+                           constant AttentionParams &p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half kv[2 * FLASH_KEYS * FLASH_HD] __attribute__((aligned(16)));  /* keys, then values */
+    threadgroup float scores[FLASH_SIMDS * 8 * FLASH_KEYS];
+    threadgroup half weights[FLASH_SIMDS * 8 * FLASH_KEYS];
+    threadgroup float diagonals[FLASH_SIMDS * 64];
+    threadgroup half *keys = kv, *values = kv + FLASH_KEYS * FLASH_HD;
+    const uint head = group.y, width = p.heads * FLASH_HD, stride = 3 * width;
+    const uint row = lane / 4, part = lane % 4;  /* four lanes share a query row, eight keys of a tile each */
+    const uint block_first = group.x * FLASH_QUERIES;
+    const uint query = block_first + simd * 8 + row;
+    const bool active = query < p.tokens, simd_active = block_first + simd * 8 < p.tokens;
+    const uint my_first = active ? (query / p.frame_tokens) * p.frame_tokens : 0;  /* a query sees its own frame */
+    const uint my_last = active ? min(my_first + p.frame_tokens, p.tokens) : 0;
+
+    /* The block's queries come through the key buffer, so that none is read past the end of qkv. */
+    for (uint i = tid; i < FLASH_QUERIES * FLASH_DBLOCKS; i += FLASH_SIMDS * 32) {
+        const uint r = i / FLASH_DBLOCKS, chunk = i % FLASH_DBLOCKS;
+        uint4 v = uint4(0);
+        if (block_first + r < p.tokens)
+            v = *(device const uint4 *)(qkv + (ulong)(block_first + r) * stride + head * FLASH_HD + chunk * 8);
+        *(threadgroup uint4 *)(keys + r * FLASH_HD + chunk * 8) = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 q[FLASH_DBLOCKS];
+    simdgroup_float8x8 o[FLASH_DBLOCKS];
+    for (uint d = 0; d < FLASH_DBLOCKS; d++) {
+        simdgroup_load(q[d], keys + simd * 8 * FLASH_HD + d * 8, FLASH_HD);
+        o[d] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    diagonals[simd * 64 + lane] = 0.0f;  /* only the diagonal is ever written */
+    diagonals[simd * 64 + 32 + lane] = 0.0f;
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float running_max = -INFINITY, running_sum = 0.0f;
+    const float scale = p.scale * 1.4426950408889634f;
+    const uint frame_first = (block_first / p.frame_tokens) * p.frame_tokens;
+    const uint last_query = min(block_first + FLASH_QUERIES, p.tokens) - 1;
+    const uint frame_last = min((last_query / p.frame_tokens + 1) * p.frame_tokens, p.tokens);
+    threadgroup float *mine = scores + simd * 8 * FLASH_KEYS;
+    threadgroup half *probabilities = weights + simd * 8 * FLASH_KEYS;
+
+    for (uint first = frame_first; first < frame_last; first += FLASH_KEYS) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < FLASH_KEYS * FLASH_DBLOCKS; i += FLASH_SIMDS * 32) {
+            const uint key = i / FLASH_DBLOCKS, chunk = i % FLASH_DBLOCKS, at = first + key;
+            uint4 k = uint4(0), v = uint4(0);
+            if (at < p.tokens) {
+                k = *(device const uint4 *)(qkv + (ulong)at * stride + width + head * FLASH_HD + chunk * 8);
+                v = *(device const uint4 *)(qkv + (ulong)at * stride + 2 * width + head * FLASH_HD + chunk * 8);
+            }
+            *(threadgroup uint4 *)(keys + key * FLASH_HD + chunk * 8) = k;
+            *(threadgroup uint4 *)(values + key * FLASH_HD + chunk * 8) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!simd_active) continue;
+
+        simdgroup_float8x8 s[FLASH_KEYS / 8];
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) s[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0; d < FLASH_DBLOCKS; d++) {
+            for (uint j = 0; j < FLASH_KEYS / 8; j++) {
+                simdgroup_half8x8 k;
+                simdgroup_load(k, keys + j * 8 * FLASH_HD + d * 8, FLASH_HD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s[j], q[d], k, s[j]);
+            }
+        }
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) simdgroup_store(s[j], mine + j * 8, FLASH_KEYS);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float x[8], tile_max = -INFINITY;
+        for (uint e = 0; e < 8; e++) {
+            const uint at = first + part * 8 + e;
+            x[e] = (at >= my_first && at < my_last) ? mine[row * FLASH_KEYS + part * 8 + e] * scale : -INFINITY;
+            tile_max = max(tile_max, x[e]);
+        }
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+        const float new_max = max(running_max, tile_max);
+        const float reference = new_max == -INFINITY ? 0.0f : new_max;  /* a row with nothing to see yet */
+        const float correction = exp2(running_max - reference);
+        running_max = new_max;
+        float sum = 0.0f;
+        for (uint e = 0; e < 8; e++) {
+            const float weight = exp2(x[e] - reference);
+            sum += weight;
+            probabilities[row * FLASH_KEYS + part * 8 + e] = half(weight);
+        }
+        running_sum = running_sum * correction + sum;  /* this lane's share; the four are added at the end */
+        const bool rescale = simd_any(correction != 1.0f);
+        if (rescale && part == 0) diagonals[simd * 64 + row * 9] = correction;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (rescale) {
+            simdgroup_float8x8 diagonal;
+            simdgroup_load(diagonal, diagonals + simd * 64, 8);
+            for (uint d = 0; d < FLASH_DBLOCKS; d++) simdgroup_multiply_accumulate(o[d], diagonal, o[d], zero);
+        }
+        for (uint j = 0; j < FLASH_KEYS / 8; j++) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, probabilities + j * 8, FLASH_KEYS);
+            for (uint d = 0; d < FLASH_DBLOCKS; d++) {
+                simdgroup_half8x8 v;
+                simdgroup_load(v, values + j * 8 * FLASH_HD + d * 8, FLASH_HD);
+                simdgroup_multiply_accumulate(o[d], pm, v, o[d]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  /* the staging below reuses the key and value buffer */
+    if (!simd_active) return;
+    running_sum += simd_shuffle_xor(running_sum, 1);
+    running_sum += simd_shuffle_xor(running_sum, 2);
+    if (part == 0) diagonals[simd * 64 + row * 9] = active ? 1.0f / running_sum : 0.0f;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 diagonal;
+    simdgroup_load(diagonal, diagonals + simd * 64, 8);
+    threadgroup float *stage = (threadgroup float *)kv + simd * 8 * FLASH_HD;
+    for (uint d = 0; d < FLASH_DBLOCKS; d++) {
+        simdgroup_multiply_accumulate(o[d], diagonal, o[d], zero);
+        simdgroup_store(o[d], stage + d * 8, FLASH_HD);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active) return;
+    for (uint c = 0; c < FLASH_HD / 4; c++) {
+        const uint col = part * (FLASH_HD / 4) + c;
+        out[(ulong)query * width + head * FLASH_HD + col] = half(stage[row * FLASH_HD + col]);
+    }
+}
