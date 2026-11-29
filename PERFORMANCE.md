@@ -921,4 +921,7 @@ prompt of the given length (Apple M5 Max); greedy output after a 2K-token prompt
 
 That is faster than the FP16 weights (530 tok/s at 3.4K), which I have not explained: the scratch is hot in the cache
 after its write, where the FP16 weights are read from memory.
-The same kernel sources exist in the Qwen2.5 and DeepSeek-R1-Distill-Qwen-32B engines, whose bridges are separate copies.
+The same kernels and dispatch are in the Qwen2.5 and DeepSeek-R1-Distill-Qwen-32B engines, whose bridges are separate
+copies. Their prefill of 3,602 tokens (Q4_K_M, greedy, 32 generated tokens identical with and without it, oracles unchanged):
+Qwen2.5-32B 16.9 s to 14.6 s (213 to 247 tok/s), DeepSeek-R1-Distill-Qwen-32B 18.6 s to 15.8 s (194 to 229 tok/s). The gain is
+The gain is smaller than on Qwen3.8; I did not profile where the rest of their prefill goes.

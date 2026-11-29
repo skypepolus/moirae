@@ -44,6 +44,10 @@ static id<MTLComputePipelineState> pso_gemm_batched_metal4 = nil;
 static id<MTLComputePipelineState> pso_gemm_batched_metal4_direct = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_weight_stationary = nil;
 static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
+// Q4_K_M prefill: dequantize a matrix once to FP16 scratch, then multiply with the FP16 kernel.
+static id<MTLComputePipelineState> pso_dequant_q4_f16 = nil;
+static id<MTLComputePipelineState> pso_gemm_q4_f16 = nil;
+static id<MTLBuffer> q4_f16_scratch = nil;
 static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
 static id<MTLComputePipelineState> pso_rope_batched = nil;
 static id<MTLComputePipelineState> pso_kv_append_batched = nil;
@@ -199,6 +203,8 @@ int metal_build_pipelines(const char* metallib_path) {
             (!weight_stationary_setting || strcmp(weight_stationary_setting, "0") != 0)) {
             pso_gemm_q4_weight_stationary =
                 load_pipeline(device, lib, @"qwen_gemm_q4_k_m_batched_metal4_weight_stationary");
+            pso_dequant_q4_f16 = load_pipeline(device, lib, @"qwen_dequant_q4_k_m_f16");
+            pso_gemm_q4_f16 = load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct");
         }
         const char* q8_weight_stationary_setting =
             getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
@@ -501,6 +507,52 @@ void metal_dispatch_gemm_batched(
     }
 #endif
     ensure_encoder();
+    const char* predecode_setting = getenv("MOIRAE_QWEN_Q4_PREDECODE");
+    uint32_t predecode_min = predecode_setting ? (uint32_t)strtoul(predecode_setting, NULL, 10) : 256;
+    static BOOL predecode_unavailable = NO;
+    BOOL use_predecode = !predecode_unavailable && pso_dequant_q4_f16 && pso_gemm_q4_f16 &&
+                         use_q4_weight_stationary && predecode_min > 0 && M >= predecode_min &&
+                         (weight_type == 12 || weight_type == 14) && K % 256 == 0 && !has_bias;
+    NSUInteger scratch_bytes = (NSUInteger)N * K * sizeof(uint16_t);
+    if (use_predecode && (!q4_f16_scratch || q4_f16_scratch.length < scratch_bytes)) {
+        q4_f16_scratch = [device newBufferWithLength:scratch_bytes options:MTLResourceStorageModePrivate];
+        if (!q4_f16_scratch) {
+            NSLog(@"[Metal Bridge] Cannot allocate %lu bytes for Q4_K_M predecoding; using the weight-stationary kernel",
+                  (unsigned long)scratch_bytes);
+            predecode_unavailable = YES;
+            use_predecode = NO;
+        }
+    }
+    if (use_predecode) {
+        static BOOL logged_predecode = NO;
+        if (!logged_predecode) {
+            NSLog(@"[Metal Bridge] Batched GEMM dispatch: Q4_K_M predecoded to FP16 (M>=%u)", predecode_min);
+            logged_predecode = YES;
+        }
+        uint32_t type = weight_type;
+        [active_encoder setComputePipelineState:pso_dequant_q4_f16];
+        [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:0];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
+        [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:2];
+        [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
+        [active_encoder setBytes:&type length:sizeof(uint32_t) atIndex:4];
+        NSUInteger groups = (NSUInteger)N * (K / 32);
+        [active_encoder dispatchThreads:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [active_encoder setComputePipelineState:pso_gemm_q4_f16];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
+        [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:2];
+        [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:3];
+        [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+        [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
+        [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
+        [active_encoder setThreadgroupMemoryLength:64 * 64 * sizeof(float) atIndex:0];
+        [active_encoder dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     static BOOL logged_gemm_dispatch = NO;
     if (!logged_gemm_dispatch) {
         NSLog(@"[Metal Bridge] Batched GEMM dispatch: %@ (M=%u)",
