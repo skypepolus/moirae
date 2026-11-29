@@ -1476,6 +1476,8 @@ clean:
 	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -rf $(RWKV7_BUILD_DIR)
+	rm -rf build/qwen3.8-27b build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
+		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
 	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \

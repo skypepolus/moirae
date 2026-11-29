@@ -130,6 +130,7 @@ all five native greedy oracle cases.
 | BitNet b1.58 2B | dense GQA, ternary weights | `bitnet` | `bitnet_all` | ternary | 4K |
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
+| Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 64K (build option) |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -583,6 +584,7 @@ plain `make` uses them:
 | DeepSeek-V2-Lite-Chat | 0.3 | off | off |
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
+| Qwen3.8-27B | 1.0 | 0.95 | 20 |
 | Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
 | BitNet b1.58 2B | 0.6 | 0.9 | off |
 | Falcon3 10B 1.58bit | 0 (greedy; it publishes no settings) | off | off |
@@ -930,6 +932,59 @@ full 262,144 tokens would need 88 GB of KV cache and does not fit; use
 The prompt is `<s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT][INST]user[/INST]` with the chat template's long
 default system prompt (a coding-agent prompt) unless a system message replaces it. Generation stops
 at `</s>` (2), and the sampling default is the model's temperature 0.15.
+
+## Qwen3.8-27B (FP16, Q4_K_M; 64K; pictures and videos)
+
+`Qwen/Qwen3.8-27B` has the Qwen3.5 architecture, which the `qwen3.5` engine implements: 64 layers, hidden size 5,120,
+three Gated DeltaNet layers (16 query/key heads and 48 value heads of 128, a 4-tap convolution) to every gated
+full-attention layer (24 query and 4 key/value heads of 256, rotary on 64 of them with the three sections of the
+multimodal rotary embedding 11, 11 and 10, theta 10^7, an output gate), MLP width 17,408 and a 248,320-token vocabulary.
+Only 16 layers keep a KV cache, 64 KiB a token; the DeltaNet state is a fixed 144 MiB, so a conversation's memory
+barely grows with its length. The sizes are compile-time constants (`include/qwen3_5_config.h`) and the converter checks
+a checkpoint against them.
+
+```bash
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/qwen3.8-27b/tokenizer.json \
+  --output ~/.moirae/bin/qwen3.8-27b/qwen_vocab_aot.bin \
+  --control-tokens-output engines/qwen3.5/frontend/qwen3_5_tokens.c
+python3 ../ananke/tools/qwen35_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/qwen3.8-27b \
+  --output ~/.moirae/bin/qwen3.8-27b/fp16/qwen3_5_weights_aot.bin
+python3 ../ananke/tools/qwen35_export/convert_vision_aot.py \
+  --input-dir ~/.moirae/models/qwen3.8-27b \
+  --output ~/.moirae/bin/qwen3.8-27b/qwen3_5_vision_aot.bin
+make moirae_quantize qwen3_5_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/qwen3.8-27b/fp16/qwen3_5_weights_aot.bin \
+  --output ~/.moirae/bin/qwen3.8-27b/q4_k_m/qwen3_5_weights_aot.bin
+```
+
+The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
+tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
+The default context is 65,536 tokens (`make QWEN35_27B_CONTEXT=...` changes it; the model's own is 262,144, which
+would reserve 16 GiB of KV cache, and was not tried). Sampling defaults are the model's `generation_config.json`
+(temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or `<|endoftext|>` (248044).
+
+**Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
+Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see
+`FS name SUB` in [PROTOCOL.md](../ananke/docs/PROTOCOL.md). Prefill and decode speeds are in
+[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 14 to 20 tok/s).
+
+**Checked against Hugging Face** (`make test_qwen3_5_oracle`, FP16, greedy, 32 generated tokens each): text prompts in
+English, Korean and code, a picture, and a video all match token for token; the Q4_K_M build follows within the
+quantization's usual drift. Tokenization matches the reference over 8,642 texts (`tests/test_bpe_tokenizer.py`).
+
+**Compatibility notes.**
+
+- The checkpoint's `config.json` says `output_gate_type: "swish"`, but Transformers computes the attention output
+  gate as `sigmoid`, and so does the engine. The weights agree with that: the mean next-token loss on 1,274 tokens of
+  text is 2.39 nats with the sigmoid gate and 13.7 with a swish gate.
+- The other Qwen3.5 models are not built in. Qwen3.5-27B's published `config.json` has the same dimensions, so it
+  should load after a conversion, but it has not been run here and its chat template is not in the catalog. The
+  smaller dense sizes (0.8B, 2B, 4B, 9B) need their own dimensions and vision towers, and the three mixture-of-experts
+  models (35B-A3B, 122B-A10B, 397B-A17B) need an expert layer, which the engine does not have.
+- A Q8_0 backend builds, but no Q8_0 weights or oracle exist for this model.
 
 Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on
 the GPU and the rest read from disk, about two minutes per token): the 408 prompt tokens and the
