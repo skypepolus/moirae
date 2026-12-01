@@ -10,6 +10,7 @@ typedef struct {
     uint32_t token_id;
 } ControlToken;
 
+/* In ascending token_id order: print_token searches them by id. */
 static const ControlToken control_tokens[] = {
     {"<unk>", 0u},
     {"<s>", 1u},
@@ -2018,7 +2019,13 @@ static const size_t control_token_lengths[] = {
     13u,
 };
 
+#define CONTROL_TOKEN_COUNT 1000u
+#define CONTROL_MIN_LENGTH 3
+#define CONTROL_MAX_LENGTH 18
+
 uint32_t control_tokenize(const char* text, int text_len) {
+    /* Nearly all text is not the length of any control token. */
+    if (text_len < CONTROL_MIN_LENGTH || text_len > CONTROL_MAX_LENGTH) return 0;
     for (size_t i = 0; control_tokens[i].text; i++) {
         if (control_token_lengths[i] == (size_t)text_len &&
             memcmp(text, control_tokens[i].text, (size_t)text_len) == 0) {
@@ -2028,20 +2035,34 @@ uint32_t control_tokenize(const char* text, int text_len) {
     return 0;
 }
 
+/* The control token with this id, or NULL. Almost every token is an ordinary one, so the range of ids the table
+ * covers is checked first, and a table of thousands (Falcon3 has 2,022) is searched by halves. */
+static const ControlToken* find_control_token(uint32_t token_id) {
+    if (token_id < control_tokens[0].token_id || token_id > control_tokens[CONTROL_TOKEN_COUNT - 1].token_id) {
+        return NULL;
+    }
+    size_t low = 0, high = CONTROL_TOKEN_COUNT;
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (control_tokens[middle].token_id < token_id) low = middle + 1;
+        else high = middle;
+    }
+    return low < CONTROL_TOKEN_COUNT && control_tokens[low].token_id == token_id ? &control_tokens[low] : NULL;
+}
+
 void print_token(uint32_t token_id, const AOTVocabHeader* header,
                  const uint32_t* offset_table, const uint8_t* string_pool, int color) {
-    for (const ControlToken* token = control_tokens; token->text; token++) {
-        if (token->token_id == token_id) {
-            moirae_wire_flush();
-            if (color) {
-                printf("%s%s\033[0m", token->text[1] == '|' ? "\033[31m" : "\033[32m", token->text);
-            } else {
-                /* GS name SUB, the protocol's control-token segment. */
-                printf("\x1D%s\x1A", token->text);
-            }
-            fflush(stdout);
-            return;
+    const ControlToken* token = find_control_token(token_id);
+    if (token) {
+        moirae_wire_flush();
+        if (color) {
+            printf("%s%s\033[0m", token->text[1] == '|' ? "\033[31m" : "\033[32m", token->text);
+        } else {
+            /* GS name SUB, the protocol's control-token segment. */
+            printf("\x1D%s\x1A", token->text);
         }
+        fflush(stdout);
+        return;
     }
     if (token_id < header->vocab_size) {
         uint64_t start = offset_table[token_id];
