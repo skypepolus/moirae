@@ -104,7 +104,7 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 
 * **Milestone Target**: End-to-end token round-trip latency $< 15\ \mu\text{s}$.
 
-*Status: the echo harness was superseded by the real engines. There is no echo backend and no SHM ring buffers: the input frontend appends token IDs to the session's file-backed `history.tokens` (with `context.meta`) under `~/.moirae/session/<id>/` and sends a `UDSControlFrame` (`include/shm_ipc_protocol.h`) over UDS; the backend streams `UDS_CMD_ECHO_TOKEN` frames to the output frontend. `tests/test_ipc_echo.c` is an empty file and no Makefile target builds it, and `create_shared_memory()` in `shared/shm_utils.c` has no callers. The vocabulary AOT (`qwen_vocab_aot.bin`) is still produced by `ananke/tools/qwen_export/convert_vocab_aot.py` and mapped by the frontends. The latency figures were not re-measured.*
+**Abandoned (superseded).** *Status: the echo harness was superseded by the real engines. There is no echo backend and no SHM ring buffers: the input frontend appends token IDs to the session's file-backed `history.tokens` (with `context.meta`) under `~/.moirae/session/<id>/` and sends a `UDSControlFrame` (`include/shm_ipc_protocol.h`) over UDS; the backend streams `UDS_CMD_ECHO_TOKEN` frames to the output frontend. `tests/test_ipc_echo.c` is an empty file and no Makefile target builds it, and `create_shared_memory()` in `shared/shm_utils.c` has no callers. The vocabulary AOT (`qwen_vocab_aot.bin`) is still produced by `ananke/tools/qwen_export/convert_vocab_aot.py` and mapped by the frontends. The latency figures were not re-measured.*
 
 
 
@@ -119,7 +119,7 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 * Pad each tensor start byte offset to exact 16 KB boundaries (`0x4000`).
 
 
-* Re-order FP16 weight matrices into SIMDgroup-friendly execution tiles ($8 \times 8$ or $16 \times 16$), eliminating quantization block-scale metadata. *Not done and no longer planned: the converters keep each tensor row-major (the quantized types keep their block scales), and the kernels read it that way.*
+* Re-order FP16 weight matrices into SIMDgroup-friendly execution tiles ($8 \times 8$ or $16 \times 16$), eliminating quantization block-scale metadata. **Abandoned.** *Not done and no longer planned: the converters keep each tensor row-major (the quantized types keep their block scales), and the kernels read it that way.*
 
 
 * [X] **C Model Mapper**:
@@ -156,7 +156,7 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 * Track `active_session_id` and `current_seq_len` inside the backend engine loop.
 
 
-* Implement differential logic: bypass pre-fill for continuous identical-session tokens; trigger $O(1)$ index reset and full pre-fill when a new session ID is detected over UDS.
+* Implement differential logic: bypass pre-fill for continuous identical-session tokens; trigger $O(1)$ index reset and full pre-fill when a new session ID is detected over UDS. **(Second half abandoned: see the status below.)**
 
 *Status: the first half is as built (`processed_history_end` and `current_seq_len` in `qwen_engine.c`; only the tokens appended since the last reply are prefilled). The second half changed: a backend is started for one session (`--session-id`), claims it with a lock, and ignores frames for any other session id, so a new session gets its own backend (started by Moirai) that prefills the session's `history.tokens` when it starts, and there is no in-process session switch to reset. The $< 10\ \mu\text{s}$ figure was not measured.*
 
@@ -247,7 +247,7 @@ Goal: Enable massive agent concurrency and unbounded state retention by moving c
 * [X] **Bulk Context Transfer Pipeline**:
 
 
-* Wire the frontend to stream full concatenated sequences into the POSIX SHM Input Ring Buffer upon session switch. *Replaced: there are no ring buffers; the backend reads the token IDs in place from the mapped history file (`history_buffer` in `qwen_engine.c`) and prefills them in chunks of up to 2,048 tokens.*
+* Wire the frontend to stream full concatenated sequences into the POSIX SHM Input Ring Buffer upon session switch. **Abandoned (replaced).** *Replaced: there are no ring buffers; the backend reads the token IDs in place from the mapped history file (`history_buffer` in `qwen_engine.c`) and prefills them in chunks of up to 2,048 tokens.*
 
 
 * Validate stability of continuous, full-sequence parallel pre-fills on the backend Metal engine without memory fragmentation. *Every engine reserves its worst-case memory once at start-up (see "Fixed memory in every engine" below); no separate stability test exists.*

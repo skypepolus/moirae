@@ -7,6 +7,9 @@ the history of each phase, followed by the original plan. Only the 1.5B checkpoi
 (`RWKV/RWKV7-1.5B-20260805`, the only entry in `ananke/tools/rwkv7_export/models.json`) is
 supported, in FP16 and Q8_0, on Apple silicon only (Intel Macs are not supported).
 
+- Gateways: RWKV-7 is served by both Moirai gateways (managed client tools and MCP orchestration are in both). `make install`
+  installs the C gateway, which is the runtime; the Python gateway stays in the repository as the reference and the test oracle
+  (the Phase 5 Continue CLI evidence below was gathered through it; the C gateway ran the seven-turn reset check).
 - Done: converter, `RWKVAOT7` and `RWKT` formats, pinned installer, NumPy reference and oracles,
   Metal decoder, GPU forward pass and batched prefill, session tools, backend, frontends,
   state snapshots (`RWKVST03`), history reset, Makefile targets, Moirai configuration, and a Continue CLI
