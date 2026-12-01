@@ -4,6 +4,8 @@
 
 The engine is built bottom-up. Each milestone proves a critical system property—IPC, virtual memory alignment, zero-copy buffer bindings, and Metal compute—before moving to the next.
 
+Phases 1 to 5 are the original plan, written for Qwen 2.5 32B; the later engines (see the README) reuse the same three-process layout. The diagram below is the original plan, and the notes under each phase say where the code differs from it. Moirae runs on Apple silicon only: Intel Macs are not supported (the engines bind file mappings into Metal buffers with `newBufferWithBytesNoCopy`, which relies on Apple silicon's unified memory; the root `make` refuses to run on an Intel Mac).
+
 ```text
 +-------------------------------------------------------------------------------+
 | Phase 1: Foundation & IPC Harness (The "Echo" Pipeline)                       |
@@ -102,6 +104,8 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 
 * **Milestone Target**: End-to-end token round-trip latency $< 15\ \mu\text{s}$.
 
+*Status: the echo harness was superseded by the real engines. There is no echo backend and no SHM ring buffers: the input frontend appends token IDs to the session's file-backed `history.tokens` (with `context.meta`) under `~/.moirae/session/<id>/` and sends a `UDSControlFrame` (`include/shm_ipc_protocol.h`) over UDS; the backend streams `UDS_CMD_ECHO_TOKEN` frames to the output frontend. `tests/test_ipc_echo.c` is an empty file and no Makefile target builds it, and `create_shared_memory()` in `shared/shm_utils.c` has no callers. The vocabulary AOT (`qwen_vocab_aot.bin`) is still produced by `ananke/tools/qwen_export/convert_vocab_aot.py` and mapped by the frontends. The latency figures were not re-measured.*
+
 
 
 ## Phase 2: AOT Model Compiler & Memory-Mapped Weights
@@ -111,11 +115,11 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 *Goal: Achieve microsecond model load times using 16 KB page-aligned read-only FP16 binaries.*
 
 * [X] **AOT FP16 Layout Compiler**:
-* Build Python compiler to export Qwen 2.5 32B ($32.76\text{B}$ parameter) weights into contiguous IEEE 754 FP16 (`half`) tensors.
+* Build Python compiler to export Qwen 2.5 32B ($32.76\text{B}$ parameter) weights into contiguous IEEE 754 FP16 (`half`) tensors (`ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py`, from the Safetensors checkpoint; Q8_0 and Q4_K_M files come from GGUF shards through `convert_weights_aot.py`).
 * Pad each tensor start byte offset to exact 16 KB boundaries (`0x4000`).
 
 
-* Re-order FP16 weight matrices into SIMDgroup-friendly execution tiles ($8 \times 8$ or $16 \times 16$), eliminating quantization block-scale metadata.
+* Re-order FP16 weight matrices into SIMDgroup-friendly execution tiles ($8 \times 8$ or $16 \times 16$), eliminating quantization block-scale metadata. *Not done and no longer planned: the converters keep each tensor row-major (the quantized types keep their block scales), and the kernels read it that way.*
 
 
 * [X] **C Model Mapper**:
@@ -140,7 +144,7 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 * [X] **Monolithic Linear KV Allocator**:
 
 
-* Allocate the current contiguous $8.00\text{ GiB}$ POSIX SHM pool (supporting up to $32,768$ tokens in FP16 at $256\text{ KiB/token}$) bound directly via `newBufferWithBytesNoCopy`.
+* Allocate the current contiguous $8.00\text{ GiB}$ pool (supporting up to $32,768$ tokens in FP16 at $256\text{ KiB/token}$) bound directly via `newBufferWithBytesNoCopy`. The pool is now a temporary file-backed `mmap` (`create_temp_kv_cache` in `shared/shm_utils.c`, under `$MOIRAE_TMP`), not POSIX SHM; the Qwen 2.5 32B default context is `MOIRAE_CONTEXT_LIMIT` = 32,768 tokens (131,072 for the DeepSeek-R1 build).
 * Remove complex Paged Block Table abstractions to allow direct sequential memory access by the GPU.
 
 
@@ -153,6 +157,8 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 
 
 * Implement differential logic: bypass pre-fill for continuous identical-session tokens; trigger $O(1)$ index reset and full pre-fill when a new session ID is detected over UDS.
+
+*Status: the first half is as built (`processed_history_end` and `current_seq_len` in `qwen_engine.c`; only the tokens appended since the last reply are prefilled). The second half changed: a backend is started for one session (`--session-id`), claims it with a lock, and ignores frames for any other session id, so a new session gets its own backend (started by Moirai) that prefills the session's `history.tokens` when it starts, and there is no in-process session switch to reset. The $< 10\ \mu\text{s}$ figure was not measured.*
 
 
 
@@ -178,11 +184,11 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 * MSL compute shader reading sequentially from the monolithic zero-copy KV SHM buffer.
 
-* GQA 5:1 kernels for Qwen 2.5 32B geometry, using a SIMD group per query head and avoiding per-key threadgroup reductions.
+* GQA 5:1 kernels for Qwen 2.5 32B geometry, using a SIMD group per query head and avoiding per-key threadgroup reductions. (Decode attention is now three kernels, `qwen_gqa_decode_scores`, `_softmax` and `_values`; prefill uses `qwen_causal_gqa_batched`.)
 
 * [X] **Precision-Specialized Builds**:
 
-* Build separate FP16 and Q8_0 executables with precision-specific AOT weight formats and kernel providers.
+* Build separate FP16 and Q8_0 executables with precision-specific AOT weight formats and kernel providers. A Q4_K_M executable (Q4_K and Q6_K tensors, `qwen_backend_q4_k_m`) is built the same way; `make qwen_all` builds all three, and `make` with no target builds `qwen_all`. Q4_K_M prefill batches of 256 tokens or more are predecoded to FP16 (`MOIRAE_QWEN_Q4_PREDECODE`, `0` turns it off).
 
 * [X] **Metal 4 Prefill GEMM**:
 
@@ -201,7 +207,7 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 
 
-* **Milestone Target (not yet met)**: Achieve $> 80\%$ of theoretical DRAM memory bandwidth (approximately $9.37\text{ tokens/sec}$ at $614\text{ GB/s}$) during single-stream FP16 decode ($> 7.5\text{ tokens/sec}$ for $61.03\text{ GiB}$ weights). Recent runs measured approximately 7.1–7.3 tokens/sec; see [PERFORMANCE.md](PERFORMANCE.md).
+* **Milestone Target (met only at short context)**: Achieve $> 80\%$ of theoretical DRAM memory bandwidth (approximately $9.37\text{ tokens/sec}$ at $614\text{ GB/s}$) during single-stream FP16 decode ($> 7.5\text{ tokens/sec}$ for $61.03\text{ GiB}$ weights). Earlier runs measured approximately 7.1–7.3 tokens/sec; after the decode kernel rework, FP16 measured 7.7 tokens/sec with short prompts and 7.12–7.52 with a 1,452-token context (single runs, M5 Max); see [PERFORMANCE.md](PERFORMANCE.md).
 
 ### Phase 4 Performance Follow-Up
 
@@ -209,13 +215,13 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 * On an M5 Max, a 418-token prompt measured a 306.36 tok/s median with direct MPP weight reads versus 205.88 tok/s with staged weights (1.49×). This is an exploratory result with a slow staged outlier; rerun under controlled thermal conditions before treating the exact gain as stable.
 
-* [ ] **Tiled MPP Attention**:
+* [X] **Tiled MPP Attention (opt-in, experimental)**:
 
-* Replace serial per-query key traversal during prefill with tiled QKᵀ/PV products and online softmax, preserving causal masking and the legacy fallback.
+* Replace serial per-query key traversal during prefill with tiled QKᵀ/PV products and online softmax, preserving causal masking and the legacy fallback. Implemented as `qwen_causal_gqa_batched_metal4`; it runs only with `MOIRAE_QWEN_MPP_ATTENTION=1` for prefill batches of at least 64 tokens, because the measured prefill gain was about 1.3% (183.97 to 186.37 tok/s), within run variation.
 
 * [ ] **Controlled Performance Suite**:
 
-* Warm up the GPU, alternate variants, use at least five repetitions at multiple prompt lengths, fix decode length, and report medians separately for prefill and decode.
+* Warm up the GPU, alternate variants, use at least five repetitions at multiple prompt lengths, fix decode length, and report medians separately for prefill and decode. *Partly in place: `tests/decode_regression.py` (fixed prompts, greedy-token comparison and decode tok/s) and `tests/benchmark_log.py` (one 1.4K-token prompt, one trial per row, appended to `BENCHMARK.md`); neither does the warm-up, alternation and five repetitions, and the PERFORMANCE.md comparisons were run by hand.*
 
 
 
@@ -225,34 +231,35 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 Goal: Enable massive agent concurrency and unbounded state retention by moving context management entirely out of the GPU backend.
 
-* [ ] **Frontend State Orchestrator**:
+*Status: built, but not in the form planned. Session state lives in files under `~/.moirae/session/<16-hex-id>/` (`context.meta`, `history.tokens`; `shared/qwen_session.c`, `tools/qwen_session_create.c`), every backend serves one session, and Moirai starts and stops backends per session.*
+
+* [X] **Frontend State Orchestrator**:
 
 
-* Update the Input Frontend process to persist chat histories and tool-use contexts for all dormant agents.
+* Update the Input Frontend process to persist chat histories and tool-use contexts for all dormant agents. *The input frontend appends each prompt's tokens to the session's `history.tokens`; tool-use context and conversation records stay in Moirai, by design.*
 
 
-* Implement automatic token concatenation (Context + New Prompt) when waking a dormant agent.
-
-
-
-
-* [ ] **Bulk Context Transfer Pipeline**:
-
-
-* Wire the frontend to stream full concatenated sequences into the POSIX SHM Input Ring Buffer upon session switch.
-
-
-* Validate stability of continuous, full-sequence parallel pre-fills on the backend Metal engine without memory fragmentation.
+* Implement automatic token concatenation (Context + New Prompt) when waking a dormant agent. *The history file is the concatenation: a prompt is appended, and a backend started for a dormant session prefills the stored history (or resumes from a checkpoint, see below).*
 
 
 
 
-* **Milestone Target**: Support unlimited persistent dormant agent contexts managed by the host filesystem, with backend re-prefill functioning as the sole gating latency.
+* [X] **Bulk Context Transfer Pipeline**:
 
-## Follow-up: reliability and verification (proposed)
 
-These items come from live runs of the Moirai C gateway against real models and
-are not yet scheduled. They keep inference in Moirae and leave orchestration in Moirai.
+* Wire the frontend to stream full concatenated sequences into the POSIX SHM Input Ring Buffer upon session switch. *Replaced: there are no ring buffers; the backend reads the token IDs in place from the mapped history file (`history_buffer` in `qwen_engine.c`) and prefills them in chunks of up to 2,048 tokens.*
+
+
+* Validate stability of continuous, full-sequence parallel pre-fills on the backend Metal engine without memory fragmentation. *Every engine reserves its worst-case memory once at start-up (see "Fixed memory in every engine" below); no separate stability test exists.*
+
+
+
+
+* **Milestone Target**: Support unlimited persistent dormant agent contexts managed by the host filesystem, with backend re-prefill as the sole gating latency. *Met up to the context window: a session's history file holds `MOIRAE_CONTEXT_LIMIT` tokens. Beyond that Moirai compacts (transformers) or the history starts over (RWKV-7, Mamba-Codestral), see below.*
+
+## Follow-up: reliability and verification
+
+These items come from live runs of the Moirai C gateway against real models. Most are done; the unchecked ones are still open. They keep inference in Moirae and leave orchestration in Moirai.
 
 * [x] **Recurrent models: history reset instead of compaction**: transformers
   keep memory compaction; recurrent models rewind their history once a saved
@@ -290,6 +297,34 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   - Cost: a checkpoint writes the Mamba state (151 MB for Granite-H, 148 MB for Zamba2, 15 MB
     for Jamba) plus the cache pages written since the last one, a fraction of a second every
     interval.
+  - The checkpoint code lives in `granite_h_engine.c`, one copy for these three and for Codestral
+    (`checkpoint_save`/`checkpoint_load`, `MOIRAE_STATE_CHECKPOINT` or `MOIRAE_HISTORY_CHECKPOINT`).
+    The Qwen3.5/3.8 engine has its own copy (next item); only the file format,
+    `include/mamba_checkpoint.h`, is shared.
+* [x] **Qwen3.5/3.8 (27B, Gated DeltaNet plus gated attention): KV cache and state checkpoint, and a
+  context limit per precision**: this engine (`engines/qwen3.5/`, `make qwen3_5_all`; `make
+  qwen3_5_v35_all` builds Qwen3.5-27B under its own name into `build/qwen3.5-27b`) is a hybrid
+  too, so it gets a restart checkpoint rather than a history reset.
+  - *Context limit.* It is compiled into the backend, the session tools and both frontends of a
+    precision, which are built together in `build/qwen3.8-27b/<precision>/` so they agree.
+    `tools/qwen_context.py` picks the largest of 16K, 32K, 64K, 128K and 256K tokens whose KV
+    cache (64 KiB a token, a sparse file) fits in 75% of the Mac's memory beside that precision's
+    weights, so FP16 gets less than Q4_K_M on the same Mac. Override with `QWEN35_27B_CONTEXT=N`
+    (all precisions) or `QWEN35_27B_CONTEXT_fp16`, `_q8_0`, `_q4_k_m` in the Makefile;
+    `tests/test_qwen_context.py` (`make test_qwen_context`) checks the arithmetic.
+  - *Checkpoint.* On by default (`MOIRAE_QWEN_CHECKPOINT=0` turns it off). The backend keeps the
+    cache in `<session>/attention.kv` and, every `MOIRAE_HISTORY_CHECKPOINT_TOKENS` tokens (default
+    8,192) and when it stops, writes `mamba.state` once the cache is on disk; a restarted backend
+    that finds both for this history resumes there. The cache rows are written with `write` and
+    `fsync`, because pages the GPU wrote are not dirty to `msync`. Conversations with pictures are
+    not checkpointed. A restart was measured at 2.2 s against 65 s for 22,068 tokens (commit
+    `b942bbf`; not re-measured).
+  - *Disk limit.* The kept caches are only a backup of what the history can rebuild, so those over
+    `MOIRAE_KV_CACHE_LIMIT_BYTES` (default 32 GiB, `0` for no limit) are removed least recently
+    used first, never the running session's (`shared/kv_cache_limit.c`, `make test_kv_cache_limit`).
+  - Exact: `tests/test_qwen3_5_checkpoint.py` (`make test_qwen3_5_checkpoint`, greedy build, needs
+    the Q4_K_M weights) restarts or kills the backend before every turn and requires the history of
+    one uninterrupted backend.
 * [x] **Recurrent models: details of the reset**
   - *RWKV-7* saves its state (about 13 MB) after every reply. When the history
     holds at least half its capacity (`MOIRAE_RWKV7_HISTORY_RESET_TOKENS`
@@ -326,7 +361,8 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   `[23325]`, and Codestral answered "your message is unclear" to every prompt
   tokenized by the frontends or the Moirai gateway. The other 13 tokenizers do
   not use that lookup. Now `tests/test_bpe_tokenizer.py` passes for all 16
-  installed tokenizers (0 mismatches over about 8,500 texts each) and also
+  installed tokenizers (0 mismatches over about 8,500 texts each; it covers every
+  `$MOIRAE_PATH/models/*/tokenizer.json`, so the count follows what is installed) and also
   always runs a synthetic SentencePiece tokenizer, so it fails without any model
   installed. Binaries and installed vocabularies from before the bug are
   unaffected; those built since need rebuilding.
@@ -340,9 +376,12 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   `--color`, and EOT only with `--stream`. RWKV's tokenizer no longer turns the text
   `<|endoftext|>` into token 0. A prompt sent with `--raw` for a new RWKV session now begins with
   `GS <|endoftext|>`.
-  **Review of all 14 built frontends** (the suite covered 3 of them): it now runs 22 cases against
+  **Review of all 14 built frontends** (the suite covered 3 of them): it now runs 24 cases (22 when
+  this review was written; two more came with the full-session and raw-prompt phrases below) against
   every family: Qwen 32B and 72B, DeepSeek-R1 (Qwen and Llama), DeepSeek-V2, Kanana, BitNet,
-  Falcon3, Granite-H, Zamba2 and Jamba as well. All passed, and the output frontend's escaping
+  Falcon3, Granite-H, Zamba2 and Jamba as well. The Qwen3.5/3.8 frontend (`qwen3_5_input_frontend`,
+  the same `input_qwen.c` with picture and video input) is not in that suite; `make
+  test_qwen3_5_input_images` and `test_qwen3_5_input_video` cover its extra input. All passed, and the output frontend's escaping
   matches the protocol (a held incomplete character is written as `US \xXX` before a control
   token or the end, bytes that are not text are escaped). It found two defects, both fixed:
   * **Out-of-bounds write.** In the template path of `input_qwen.c` the template's own control
@@ -360,6 +399,14 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   both now say the prompt exceeds the context window. The RWKV tokenizer prints its size phrase too.
   The phrases a CAN uses for a prompt that is too large are now part of the protocol, because the
   gateways map them to HTTP 400 `context_length_exceeded`; every frontend's tests check them.
+  * **Control-token tables.** Each frontend's `*_tokens.c` (the Qwen3.5/3.8 one included) is
+    generated by `ananke/tools/qwen_export/convert_vocab_aot.py`. `control_tokenize` returns at once
+    for a text whose length no control token has (`control_token_lengths[]`), and `print_token`,
+    which runs for every generated token, checks the table's id range and then searches the
+    id-sorted table by halves instead of scanning it (Falcon3 has 2,022 entries).
+    `ananke/tests/test_control_tokens_source.py` compiles the generated C and compares it with a
+    linear reference for every id and every text length. Commit `d73ef53` regenerated the 14
+    frontend sources.
 * [x] **Message length limit per model (done)**: the frontends refused any message or segment
   over 16 KB, so a file a coding client reads failed with HTTP 502. The limit is now four bytes of
   text per token of the model's context window, 16 KB to 1 MB, and is a build setting of the
@@ -369,8 +416,8 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   (`ANANKE_BPE_WORK_SIZE`, 130 bytes per byte of text) and text that does not fit it fails. Its
   merge step is a heap, not a quadratic scan. A frontend measured 6.5 MB resident for a 1 KB
   message and 19 MB for a 300 KB one.
-  Not done: when a message is over the limit the gateways still answer 502, not the
-  `context_length_exceeded` error clients know.
+  Done since: a message over the limit is refused by the frontend and both gateways now answer
+  HTTP 400 `context_length_exceeded` instead of 502 (see `moirai/CHANGELOG.md`).
 * [x] **Fixed memory in every engine (done)**: a backend works out its worst case from the
   model and reserves it once, so nothing allocates while it runs. `include/moirae_memory.h`
   has `moirae_reserve()` (anonymous, zeroed, page-aligned `mmap`) and `moirae_budget_check()`.
@@ -390,7 +437,8 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
     batch, on the matrix units for FP16. On an M5 Max, FP16: decode 35 to 142 tokens/s, prefill 35 to
     about 1,490 tokens/s (Q8_0: decode 205, prefill 1,360). Greedy IDs and logits match the earlier path (at most 1e-4 over 300
     tokens), batched prefill matches one-token-at-a-time (`test_rwkv7_decode`), and a Continue
-    case takes 6 s instead of 54 s. Details and the benchmark (`tests/bench_rwkv7.c`) are in
+    case takes 6 s instead of 54 s. Details and the benchmark (`tests/bench_rwkv7.c`, which has no
+    Makefile target) are in
     `PERFORMANCE.md`. Two things found on the way: the Metal fast-math `tanh` returns NaN for
     large inputs, which greedy decoding reads as token 0 (an empty reply) - a real tool prompt
     triggered it, so the kernel clamps its input, the forward pass refuses non-finite logits, and
@@ -415,6 +463,9 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
     scores each), and no longer free and recreate them while prefilling.
   * **Granite-H family, BitNet family**: they already created everything at start-up, so they
     only gained the budget.
+  * **Qwen3.5/3.8**: it also gained the budget check (`moirae_budget_check` over the mapped
+    weights, the KV pool and the Metal buffers); its context limit is chosen per precision so
+    that the budget fits (see the Qwen3.5/3.8 item above). It does not use `moirae_reserve`.
   Alignment: the reservations are only wrapped in Metal buffers where they already were (the
   mapped weights and key/value cache); the scratch buffers come from `newBufferWithLength`. The
   RWKV arena slots keep their 16-byte alignment, which is enough because the kernels read them
@@ -422,10 +473,13 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   Not changed: MiniLM and TinyRoBERTa, which are small stand-alone tools with fixed buffers.
 * [x] **Oracle runs differed on every run because the backends sampled (not an engine bug)**:
   the default builds sample with each model's recommended temperature and a new seed on every
-  start (Qwen 0.7, DeepSeek-R1 0.6, Kanana 0.6, BitNet 0.6, DeepSeek-V2 0.3, Granite 4.2 its
-  own default); only the Granite-H family defaults to greedy. `tests/test_greedy_oracle.py`
+  start (Qwen 0.7, DeepSeek-R1 0.6, Kanana 0.6, BitNet 0.6, DeepSeek-V2 0.3, Qwen3.5/3.8 1.0 or
+  0.6 for the Qwen3.5-27B build, Granite 4.2 its own default); only the Granite-H family defaults
+  to greedy. `tests/test_greedy_oracle.py`
   compares tokens with a greedy reference, so it needs `SAMPLING=-DMOIRAE_TEMPERATURE=0`,
-  which every `make test_*_oracle` target sets. Running the script by hand against the default
+  which every `make test_*_oracle` target sets except `test_qwen3_5_oracle` and
+  `test_qwen3_5_v35_oracle` (they are not in the Makefile's override list, so pass
+  `SAMPLING=-DMOIRAE_TEMPERATURE=0` by hand). Running the script by hand against the default
   builds gave different tokens each run, which I first took for non-determinism in the
   engines. Built greedy, every engine passes with this change in place (Granite 4.2 8B,
   Qwen, DeepSeek-R1, DeepSeek-V2, Kanana, BitNet, Falcon3, Granite-H, Codestral and Zamba2;
@@ -450,6 +504,9 @@ are not yet scheduled. They keep inference in Moirae and leave orchestration in 
   engine or output frontend if it returns with a clean prompt.
 * [ ] **ThreadSanitizer and fuzzing**: run the frontends and backends' shared
   state paths under TSan, and fuzz the wire parser and AOT header readers.
+  (Nothing of this exists in Moirae yet. Moirai has `make tsan` and `make fuzz`, with libFuzzer
+  harnesses in `moirai/tests/fuzz/` for the BPE, RWKV and WordPiece tokenizers among others; they
+  do not cover Moirae's frontends, backends, wire parser or AOT header readers.)
 * [ ] **Warm embedding process**: the MiniLM process is started for every
   history search. Evaluate a long-lived embedding session with the same
   weight-identity checks.

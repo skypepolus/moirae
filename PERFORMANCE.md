@@ -90,7 +90,7 @@ serialized `pread` sizes on the same M5 Max, with warm filesystem cache and
 three runs per size. The FP16 AOT took 1.008–1.018 s with 64 KiB reads and
 0.992–0.995 s with 256 KiB reads; Q8_0 took 0.631–0.634 s and 0.622–0.625 s,
 respectively. All digests matched. The 256 KiB buffer is temporary, increasing
-buffer memory by 192 KiB; cold-cache and end-to-end startup were not measured.
+buffer memory by 192 KiB (the shipped code in `rwkv7_model.m` reads in 16 KiB pieces); cold-cache and end-to-end startup were not measured.
 A separate mmap-based benchmark was only slightly faster and raised the
 standalone process's peak RSS to approximately the file size, so the engine
 retains buffered reads. These timings are indicative, not a general guarantee.

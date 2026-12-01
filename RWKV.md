@@ -1,5 +1,21 @@
 # RWKV-7 Moirae support plan
 
+## Status summary
+
+Phases 1 to 4 are complete and Phase 5 is complete for its exit criterion; the sections below keep
+the history of each phase, followed by the original plan. Only the 1.5B checkpoint
+(`RWKV/RWKV7-1.5B-20260805`, the only entry in `ananke/tools/rwkv7_export/models.json`) is
+supported, in FP16 and Q8_0, on Apple silicon only (Intel Macs are not supported).
+
+- Done: converter, `RWKVAOT7` and `RWKT` formats, pinned installer, NumPy reference and oracles,
+  Metal decoder, GPU forward pass and batched prefill, session tools, backend, frontends,
+  state snapshots (`RWKVST03`), history reset, Makefile targets, Moirai configuration, and a Continue CLI
+  read-only tool round trip.
+- Not done: Q4_K_M (`make rwkv7_q4_k_m` exits with an error on purpose), the 0.1B/0.4B research
+  fixtures and the 2.9B follow-up model (no installer entry), a separate benchmark against Qwen 32B
+  and Granite-H on equivalent workloads (PERFORMANCE.md has RWKV-7's own numbers), and, with a real
+  client, Q8_0 through the Continue CLI, multi-step tool use and the Continue IDE extension.
+
 ## Phase 1 implementation status
 
 Phase 1 work is implemented under `ananke/tools/rwkv7_export/`. The product checkpoint is
@@ -152,9 +168,8 @@ Phase 3 is complete for the supported FP16 and Q8_0 paths:
 Q4_K_M is deliberately not enabled. The repository has no pinned RWKV-specific
 Q4_K_M converter/precision contract or independent oracle, and the quantization
 policy forbids silently reusing a transformer layout. Q4_K_M therefore remains
-a separate future checkpoint after a verified RWKV converter exists. Batched
-prefill is likewise deferred until deterministic recurrence semantics are
-implemented and tested.
+a separate future checkpoint after a verified RWKV converter exists. (Batched
+prefill, deferred at this point, was added later; see the next section.)
 
 ### GPU forward pass and batched prefill
 
@@ -167,20 +182,24 @@ requires; everything else is parallel over tokens, and the FP16 projections of a
 matrix units. FP16 decode went from 35 to about 142 tokens/second and prefill from 35 to about
 1,490; see `PERFORMANCE.md`. Exact greedy IDs, the Phase 2
 logit tolerances, and agreement between batched and one-token-at-a-time runs are asserted by
-`test_rwkv7_decode`. The CPU-orchestrated path remains in the bridge for `test_rwkv7_state`.
+`test_rwkv7_decode`, which also asserts one command buffer per token, at most 21 dispatches per
+layer (plus 3) and no new Metal buffers after start-up; the dispatch and buffer counts quoted in
+the Phase 3 paragraphs above describe the earlier CPU-orchestrated path. That path remains in the
+bridge for `test_rwkv7_state`.
 
 ## Phase 4 implementation status
 
 RWKV now has dedicated managed-session executables while retaining the existing
 Moirae session/history ownership and UDS prompt/reply protocol:
 
-- `rwkv7_session_create`, `rwkv7_session_status`, `rwkv7_backend`,
-  `rwkv7_input`, `rwkv7_output`, and `rwkv7_shutdown` targets.
+- `rwkv7_session_create` and `rwkv7_session_status` (target `rwkv7_session_tools`),
+  `rwkv7_backend`, `rwkv7_input` and `rwkv7_output` (target `rwkv7_frontends`), and
+  `rwkv7_shutdown`, built into `build/rwkv7/`; `rwkv7_send_stop` is a test helper.
 - A native Ananke `RWKT` trie tokenizer runtime with C parity fixtures.
 - A catalogued `rwkv` prompt style using the official 1.5B template shape and
   automatic BOS insertion for the first turn.
-- A versioned `RWKVST02` snapshot containing seen-token count, fixed channel,
-  time-shift, FP32 WKV, and first-value state.
+- A versioned snapshot (`RWKVST02` when this phase was written, now `RWKVST03`; see "History
+  reset") containing seen-token count, fixed channel, time-shift, FP32 WKV, and first-value state.
 - Snapshot saves are atomic; loads verify dimensions, FP32 dtype, the SHA-256
   of the complete converted AOT, and trailing length before mutating state.
   FP16 and Q8 snapshots cannot be interchanged, even when their source is the
@@ -189,19 +208,22 @@ Moirae session/history ownership and UDS prompt/reply protocol:
 - Legacy `RWKVST01` snapshots are rejected because they do not identify the
   converted AOT. They cannot be safely upgraded automatically; retain them for
   use with the previous backend and start a new session with this backend.
+  `RWKVST02` snapshots still load.
 - AOT hashing reads the entire file once per backend process on first snapshot
   save or load, adding disk I/O and startup or first-turn latency. The digest is
   cached for that process; AOT files must remain unchanged while it is running.
-  Hashing uses a temporary 256 KiB read buffer; see `PERFORMANCE.md` for the
-  warm-cache measurements and memory trade-off.
+  Hashing first used a temporary 256 KiB read buffer; the backend no longer allocates, so it
+  now reads through a 16 KiB stack buffer (the 64 KiB and 256 KiB figures in `PERFORMANCE.md` were
+  measured on a separate benchmark).
 - A managed two-turn test stops the backend between turns and proves restored
   recurrent state, unchanged snapshot size, model ownership, and output
   delivery.
 
 The backend restores state from a clean gateway/backend handoff, rejects state
 that is ahead of persisted history, and clears backend identity during normal
-shutdown. The snapshot remains constant at `12,984,464` bytes for the 1.5B
-model (`144`-byte header plus `12,984,320` bytes of recurrent state). This
+shutdown. The snapshot remains constant at `12,984,472` bytes for the 1.5B
+model (`152`-byte `RWKVST03` header plus `12,984,320` bytes of recurrent state;
+`12,984,464` bytes with the `144`-byte `RWKVST02` header). This
 completes the Phase 4 session/lifecycle exit. Tool calls and workspace action
 policy remain outside the engine in Moirai, as required.
 
@@ -210,7 +232,11 @@ policy remain outside the engine in Moirai, as required.
 Product integration has started:
 
 - `rwkv7_all`, `rwkv7_fp16`, `rwkv7_q8_0`, `rwkv7_q4_k_m`,
-  `test_rwkv7_oracle`, and `rwkv7_weights` targets are available.
+  `test_rwkv7_oracle`, and `rwkv7_weights` targets are available. `rwkv7_fp16` and
+  `rwkv7_q8_0` are the same build (the precision is the AOT weight file the backend opens: by
+  default `<moirae root>/weights/rwkv7-1.5b-20260805-fp16.aot`, or `MOIRAE_RWKV7_WEIGHTS`,
+  converted with `--precision fp16|q8_0`; `make rwkv7_weights RWKV7_PRECISION=q8_0` installs the
+  Q8_0 one).
   `rwkv7_q4_k_m` exits explicitly until a pinned RWKV-specific converter and
   oracle exist.
 - `rwkv7_all` is part of `models_all`, and `make install` picks up the
@@ -222,7 +248,7 @@ Product integration has started:
 - `moirai.rwkv7.json` configures the managed `rwkv7-1.5b-fp16` model without
   moving tokenizer, tool, or workspace ownership into Moirae.
 - The compatibility matrix identifies RWKV/Continue Chat as an integration
-  target; live client evidence is still pending rather than claimed.
+  target; the live client evidence is at the end of this section.
 
 Installed-path configuration, live Moirai chat, and the read-only tool
 round-trip infrastructure are validated. The base model's voluntary
@@ -313,6 +339,10 @@ Use official Apache-2.0 RWKV-7 checkpoints:
 2. **First supported product target:** `RWKV/RWKV7-1.5B-20260805`.
 3. **Follow-up scale:** `RWKV/RWKV7-2.9B-20260805`.
 
+*Status: only the 1.5B checkpoint is pinned and installable (`ananke/tools/rwkv7_export/models.json`,
+`aot_install.py`); the oracles and fixtures were captured from it. The 0.1B/0.4B fixtures and the
+2.9B model were not added.*
+
 The 1.5B target has 24 layers, hidden/intermediate sizes 2048/8192, 32 heads
 with head dimension 64, a 65,536-token vocabulary, and BF16 source weights.
 The source weights are approximately 3.1 GB; the initial supported runtime
@@ -397,9 +427,10 @@ Implement and benchmark a dedicated RWKV-7 Metal path:
 2. Matrix-vector projections for embedding/output and FFN/attention weights.
 3. Optimized time-state update with exact numerical policy.
 4. FP16 weight path.
-5. Q8_0 and Q4_K_M weight paths after FP16 correctness.
+5. Q8_0 and Q4_K_M weight paths after FP16 correctness. *(Q8_0 done; Q4_K_M not started.)*
 6. Batched prefill only if the recurrence preserves deterministic state
-   semantics; single-stream recurrence is the first target.
+   semantics; single-stream recurrence is the first target. *(Done later: up to 16 tokens
+   per batch, `rwkv7_model_prefill`.)*
 
 Record:
 
@@ -430,20 +461,22 @@ multiple turns and continue after a clean gateway handoff.
 ## Phase 5: product integration
 
 - Add installer support for 1.5B first, with 0.1B/0.4B research fixtures
-  optional.
-- Add Makefile targets:
+  optional. *(1.5B done; the fixtures were not added.)*
+- Add Makefile targets: *(all exist; `rwkv7_q4_k_m` only reports that it is blocked)*
   - `rwkv7_all`
   - `rwkv7_fp16`
   - `rwkv7_q8_0`
   - `rwkv7_q4_k_m`
   - `test_rwkv7_oracle`
-- Add Moirai example model configuration and compatibility matrix entry.
+- Add Moirai example model configuration and compatibility matrix entry. *(Done:
+  `moirai/moirai.rwkv7.json`, `moirai/COMPATIBILITY.md`.)*
 - Benchmark against Qwen 32B/Granite-H on equivalent local workloads,
-  separating model quality, memory, TTFT, and decode throughput.
+  separating model quality, memory, TTFT, and decode throughput. *(Not done as a comparison;
+  RWKV-7's prefill and decode numbers are in `PERFORMANCE.md`.)*
 
 **Exit:** one documented RWKV-7 checkpoint is installable, builds from pinned
 sources, passes native oracles, and completes a real Moirai/Continue chat and
-read-only tool round trip.
+read-only tool round trip. *(Met for the FP16 1.5B model with the Continue CLI, see above.)*
 
 ## Quantization policy
 
@@ -481,6 +514,8 @@ absorbed now precedes the history) and continues from offset 0.
   still ends with `HISTORY_FULL`.
 - State files are version 3 (`RWKVST03`, adds `history_base`); version 2 files
   load with a base of zero.
+- The RWKV-7 build compiles in a 16,384-token context limit (`MOIRAE_CONTEXT_LIMIT=16384u` in
+  the Makefile), which is also the history capacity, so the default threshold is 8,192 tokens.
 - Verified: replies are byte-identical with and without resets, with a backend
   restarted every turn and with one persistent backend
   (`tests/test_rwkv7_session_e2e.sh`), and through the C gateway over seven
