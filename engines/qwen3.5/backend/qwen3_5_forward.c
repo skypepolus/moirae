@@ -115,6 +115,11 @@ void q35_reset(Q35Forward *f) {
     memset(metal_buffer_contents(f->delta_state), 0, DELTA_STATE_BYTES * Q35_DELTA_LAYERS);
 }
 
+size_t q35_conv_state_bytes(void) { return CONV_STATE_BYTES * Q35_DELTA_LAYERS; }
+size_t q35_delta_state_bytes(void) { return DELTA_STATE_BYTES * Q35_DELTA_LAYERS; }
+void *q35_conv_state(const Q35Forward *f) { return metal_buffer_contents(f->conv_state); }
+void *q35_delta_state(const Q35Forward *f) { return metal_buffer_contents(f->delta_state); }
+
 void q35_copy_rows(Q35Forward *f, void *source, uint64_t source_offset, uint32_t dst_row, uint32_t rows) {
     CopyParams p = {Q35_HIDDEN, rows, dst_row};
     const uint32_t groups[3] = {(Q35_HIDDEN + 255) / 256, rows, 1}, threads[3] = {256, 1, 1};

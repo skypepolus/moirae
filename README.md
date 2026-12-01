@@ -377,8 +377,9 @@ The backend finishes any in-flight prompt, synchronously flushes its active
 `history.tokens` and `context.meta` mappings with `msync(MS_SYNC)`, then signals
 the output frontend through the session's `output.sock` to flush and exit.
 The command waits for both socket files to be removed. Each backend uses a
-uniquely named `/tmp/moirae-kv-<session-id>-*` file (under `$MOIRAE_TMP` instead, when it is set) for its 8 GiB KV mapping;
-the file is discarded on clean exit and rebuilt from history on restart.
+uniquely named `/tmp/moirae-kv-<session-id>-*` file (under `$MOIRAE_TMP` instead, when it is set) for its KV mapping;
+the file is discarded on clean exit and rebuilt from history on restart. (A Qwen3.5/3.8 backend keeps its cache in the
+session directory instead, with a checkpoint: see "Checkpoints of a Qwen3.8 session".)
 An abrupt crash or forced termination may leave the temporary file and socket
 files behind: after confirming the corresponding processes have stopped, remove
 those stale files before restarting. Unix socket paths have a platform length
@@ -982,6 +983,31 @@ placed early in it was answered correctly, after a prefill of 35 minutes at 99 t
 91,335-token prompt through the gateway took 451 s at 203 tok/s. Sampling defaults are the model's
 `generation_config.json` (temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or
 `<|endoftext|>` (248044).
+
+**Checkpoints of a Qwen3.8 session.** A restarted backend used to read the whole history again: 65 s for 22,000
+tokens, about 8 minutes near 64K. Now it keeps what it would rebuild. The KV cache of the attention layers is
+`<session>/attention.kv` (64 KiB a token, the file is sparse), and the state of the Gated DeltaNet layers (151 MB, however
+long the conversation) is written to `<session>/mamba.state`, the file and header (`include/mamba_checkpoint.h`) that the
+hybrid Mamba engines use. The backend writes a checkpoint after a reply once 8,192 tokens have passed since the last
+one (`MOIRAE_HISTORY_CHECKPOINT_TOKENS` sets the number) and when it stops with at least 256 tokens beyond the last. It
+writes the KV rows since the last checkpoint with write calls and `fsync` (the GPU wrote them: msync writes nothing for
+pages that only the GPU touched, and the file stayed empty on disk), then the state, to a temporary file that it renames,
+so a reader sees a whole checkpoint or the old one. A restarted backend that finds both resumes at the tokens they cover
+and prefills only what followed: it checks that the state names this cache (the file's size is that of the build's
+context limit), that the model, precision, weights and context limit are the same, and that the history it covers is
+unchanged (a SHA-256 over it), and otherwise reads the history again as before. Measured on Qwen3.8-27B Q4_K_M: a
+22,068-token conversation resumed in 2.2 s (60 tokens prefilled in 1.3 s) against 65.5 s for a restart without the
+checkpoint, and a checkpoint of 22,068 tokens took 0.18 s to write; the history after a restart that was killed
+before every turn equals that of one backend that served the whole conversation (`make test_qwen3_5_checkpoint`).
+
+- **Limits.** A conversation with a picture or a video is not checkpointed (the walk that finds the rotary position of the
+  next token needs the pictures); it is read again as before. Nothing is kept for a session whose context is full.
+- **Disk.** The caches are a backup of what the session's token history can rebuild, so when they take more than
+  `MOIRAE_KV_CACHE_LIMIT_BYTES` (32 GiB by default; 0 for no limit) of disk, at the start of a backend and after each
+  checkpoint, the least recently used ones go first (the cache and the checkpoint, never the session; one that a running
+  backend holds, or that is the session in use, stays), and that session is read again when it next runs
+  (`include/kv_cache_limit.h`, `make test_kv_cache_limit`).
+- **Switch.** `MOIRAE_QWEN_CHECKPOINT=0` turns it off: the cache is then a temporary file that goes with the backend.
 
 **Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
 Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see

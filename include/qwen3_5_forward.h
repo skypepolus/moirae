@@ -45,4 +45,15 @@ void q35_copy_rows(Q35Forward *f, void *source, uint64_t source_offset, uint32_t
 /* Zeroes the recurrent state, to start a new sequence. */
 void q35_reset(Q35Forward *f);
 
+/*
+ * The recurrent state of the Gated DeltaNet layers, which is all that a conversation keeps besides the KV cache of
+ * the attention layers: FP32 convolution state [layer][channel][taps - 1] and delta-rule state [layer][v head]
+ * [v dim][k dim]. The sizes are fixed (they do not grow with the context). The pointers are the CPU view of Metal
+ * buffers: read or write them only after metal_commit_and_wait(), and write them only between sequences' passes.
+ */
+size_t q35_conv_state_bytes(void);
+size_t q35_delta_state_bytes(void);
+void *q35_conv_state(const Q35Forward *f);
+void *q35_delta_state(const Q35Forward *f);
+
 #endif

@@ -188,6 +188,8 @@ frontend starts it over at offset 0 with the next prompt and increments
 `history_epoch`; the backend keeps the state it has (`RWKV.md`, "History reset").
 A pure Mamba2 model (Mamba-Codestral) does the same once its backend has saved
 `mamba.state`, which the frontend checks before it rewinds (`include/mamba_checkpoint.h`).
+A Qwen3.5/3.8 backend resumes instead: it keeps the KV cache in `attention.kv` and writes its recurrent state to
+`mamba.state` every few thousand tokens and when it stops (README, "Checkpoints of a Qwen3.8 session").
 The atomic owner field packs the current writer role and PID. Input claims it
 while appending; the backend atomically takes it before inference. A coordinator
 recovering a crashed process must clear a stale owner while the backend is

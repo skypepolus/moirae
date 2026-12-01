@@ -1038,6 +1038,18 @@ build/test_qwen3_5_video_decode: tests/test_qwen3_5_video_decode.c engines/qwen3
 test_qwen3_5_video_decode: build/test_qwen3_5_video_decode
 	$(PYTHON) -m unittest tests.test_qwen3_5_video_decode
 
+# A restarted Qwen3.8 backend resumes from its checkpoint and the history is what one backend that served it all makes
+# (the backend is built greedy for it; the next build without SAMPLING builds it back).
+.PHONY: test_qwen3_5_checkpoint
+test_qwen3_5_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen3_5_checkpoint: qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m
+	$(PYTHON) -m unittest tests.test_qwen3_5_checkpoint
+
+.PHONY: test_kv_cache_limit
+test_kv_cache_limit: tests/test_kv_cache_limit.c shared/kv_cache_limit.c include/kv_cache_limit.h | prep
+	$(CC) $(CFLAGS) tests/test_kv_cache_limit.c shared/kv_cache_limit.c -o $(BUILD_DIR)/test_kv_cache_limit
+	$(BUILD_DIR)/test_kv_cache_limit
+
 .PHONY: test_qwen_context
 test_qwen_context:
 	$(PYTHON) -m unittest tests.test_qwen_context
@@ -1075,7 +1087,7 @@ QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MO
 	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_QWEN3_5_WEIGHTS\"
 QWEN35_ENGINE_SOURCES = $(SRC_QWEN35)/backend/qwen3_5_engine.c $(QWEN35_BACKEND) $(SRC_SHARED)/uds_server.c \
-	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c $(SRC_SHARED)/kv_cache_limit.c
 QWEN35_SESSION_HEADERS = include/qwen_session.h include/qwen_model_config.h
 QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
 
