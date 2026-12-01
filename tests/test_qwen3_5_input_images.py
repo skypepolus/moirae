@@ -19,7 +19,7 @@ except ImportError:
     raise unittest.SkipTest("Pillow is required")
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / "build/qwen3.8-27b"
+BUILD = ROOT / "build/qwen3.8-27b/q4_k_m"
 REAL = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 STX, ETX, SUB, FS, RS = (bytes([b]) for b in (2, 3, 0x1A, 0x1C, 0x1E))
 ACK, NAK, CAN = b"\x06", b"\x15", b"\x18"

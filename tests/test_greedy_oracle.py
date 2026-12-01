@@ -66,13 +66,13 @@ ENGINES = {
     "devstral-123b": dict(build="build/devstral-2-123b-instruct-2512", prefix="devstral",
                           backend="build/devstral-2-123b-instruct-2512/{precision}/devstral_backend",
                           aot="devstral-2-123b-instruct-2512", weights_env="MOIRAE_GRANITE_WEIGHTS"),
-    "qwen3.8-27b": dict(build="build/qwen3.8-27b", prefix="qwen3_5",
+    "qwen3.8-27b": dict(build="build/qwen3.8-27b", prefix="qwen3_5", tools_per_precision=True,
                         backend="build/qwen3.8-27b/{precision}/qwen3_5_backend",
                         aot="qwen3.8-27b", weights_env="MOIRAE_QWEN3_5_WEIGHTS",
                         weights_file="qwen3_5_weights_aot.bin"),
     # Qwen3.5-27B has the same architecture and sizes, so the same sources run it (make qwen3_5_v35_all). Its prompts
     # are submitted raw (the frontend's own layout is Qwen3.8's).
-    "qwen3.5-27b": dict(build="build/qwen3.5-27b", prefix="qwen3_5",
+    "qwen3.5-27b": dict(build="build/qwen3.5-27b", prefix="qwen3_5", tools_per_precision=True,
                         backend="build/qwen3.5-27b/{precision}/qwen3_5_backend",
                         aot="qwen3.5-27b", weights_env="MOIRAE_QWEN3_5_WEIGHTS",
                         weights_file="qwen3_5_weights_aot.bin"),
@@ -220,6 +220,8 @@ def run_case(oracle_path, timeout, engine, precision, weights):
     expected = oracle["generated_ids"].tolist()
     limit = len(expected) if not meta["ended_with_eos"] else min(512, len(expected) + 8)
     build, prefix = Path(engine["build"]), engine["prefix"]
+    if engine.get("tools_per_precision"):    # the tools carry the precision's context limit
+        build = build / precision
     env = dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(limit))
     if "weights_env" in engine:
         env[engine["weights_env"]] = str(weights or (

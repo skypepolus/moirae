@@ -1038,18 +1038,29 @@ build/test_qwen3_5_video_decode: tests/test_qwen3_5_video_decode.c engines/qwen3
 test_qwen3_5_video_decode: build/test_qwen3_5_video_decode
 	$(PYTHON) -m unittest tests.test_qwen3_5_video_decode
 
+.PHONY: test_qwen_context
+test_qwen_context:
+	$(PYTHON) -m unittest tests.test_qwen_context
+
 # The Qwen3.8 input frontend with pictures (dummy backend sockets; needs the vocabulary under $MOIRAE_PATH).
 .PHONY: test_qwen3_5_input_images
-test_qwen3_5_input_images: qwen3_5_input_frontend qwen3_5_session_create
+test_qwen3_5_input_images: qwen3_5_tools_q4_k_m
 	$(PYTHON) -m unittest tests.test_qwen3_5_input_images
 
 .PHONY: test_qwen3_5_input_video
-test_qwen3_5_input_video: qwen3_5_input_frontend qwen3_5_session_create
+test_qwen3_5_input_video: qwen3_5_tools_q4_k_m
 	$(PYTHON) -m unittest tests.test_qwen3_5_input_video
 
 # The backend, session tools and frontends of Qwen3.8-27B. Weights: ~/.moirae/bin/qwen3.8-27b/<precision>/
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
-QWEN35_27B_CONTEXT ?= 65536
+# The context limit, in tokens, is compiled into every program of an engine, and each precision has its own: the largest of
+# 16K to 256K whose KV cache (64 KiB a token, a sparse file) fits this Mac's memory beside that precision's weights (see
+# tools/qwen_context.py). The session tools and frontends are built beside the backend of the precision, in
+# build/qwen3.8-27b/<precision>/, so that all of them agree on the limit. QWEN35_27B_CONTEXT=65536 (or another number)
+# sets one limit for every precision, and QWEN35_27B_CONTEXT_fp16, _q8_0 or _q4_k_m sets one.
+QWEN35_27B_CONTEXT_fp16 ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision fp16))
+QWEN35_27B_CONTEXT_q8_0 ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision q8_0))
+QWEN35_27B_CONTEXT_q4_k_m ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision q4_k_m))
 # Qwen3.5-27B is the same engine built under its own name, so that its vocabulary, vision weights and AOT weights are
 # looked for under ~/.moirae/bin/qwen3.5-27b (see qwen3_5_v35_all).
 QWEN35_27B_MODEL ?= qwen3.8-27b
@@ -1060,7 +1071,7 @@ QWEN35_27B_TEMPLATE ?= 1
 QWEN35_27B_DIR = build/qwen3.8-27b
 QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" -DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_MODEL)\" \
 	-DQWEN35_DEFAULT_TEMPERATURE=$(QWEN35_27B_TEMPERATURE) \
-	-DMOIRAE_CONTEXT_LIMIT=$(QWEN35_27B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
+	-DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
 	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_QWEN3_5_WEIGHTS\"
 QWEN35_ENGINE_SOURCES = $(SRC_QWEN35)/backend/qwen3_5_engine.c $(QWEN35_BACKEND) $(SRC_SHARED)/uds_server.c \
@@ -1074,7 +1085,8 @@ $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANIT
 		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h \
 		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
 		$$(SAMPLING_STAMP)
-	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) \
+	@echo "[$$(QWEN35_27B_MODEL)] $(1): context limit $$(QWEN35_27B_CONTEXT_$(1)) tokens (QWEN35_27B_CONTEXT=N sets it)"
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u \
 		-DMOIRAE_METALLIB_PATH=\"$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib\" \
 		-DMOIRAE_METALLIB_METAL4_PATH=\"$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib\" \
 		$$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c $$(LDFLAGS) -o $$@
@@ -1083,40 +1095,47 @@ qwen3_5_backend_$(1): $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend
 endef
 $(foreach p,fp16 q8_0 q4_k_m,$(eval $(call QWEN35_BACKEND_RULES,$(p))))
 
-qwen3_5_session_create: tools/qwen_session_create.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
-	mkdir -p $(QWEN35_27B_DIR)
-	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_session_create
-qwen3_5_session_status: tools/qwen_session_status.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
-	mkdir -p $(QWEN35_27B_DIR)
-	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_session_status
-qwen3_5_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $(QWEN35_SESSION_HEADERS)
-	mkdir -p $(QWEN35_27B_DIR)
-	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) tools/qwen_shutdown.c $(SRC_SHARED)/uds_client.c shared/qwen_session.c \
-		-o $(QWEN35_27B_DIR)/qwen3_5_shutdown
+# The session tools and the frontends of a precision, built with its context limit beside its backend.
 QWEN35_FRONTEND_IMAGES = $(SRC_QWEN35)/frontend/qwen3_5_image_prep.c $(SRC_QWEN35)/frontend/qwen3_5_image_decode.c \
 	$(SRC_QWEN35)/frontend/qwen3_5_video_prep.c $(SRC_QWEN35)/frontend/qwen3_5_video_decode.m
-qwen3_5_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h \
-		$(QWEN35_FRONTEND_IMAGES) $(SRC_QWEN35)/frontend/qwen3_5_input_images.h include/input_protocol.h \
+QWEN35_TOOLS = qwen3_5_session_create qwen3_5_session_status qwen3_5_shutdown qwen3_5_input_frontend qwen3_5_output_frontend
+define QWEN35_TOOL_RULES
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_session_create: tools/qwen_session_create.c shared/qwen_session.c $$(QWEN35_SESSION_HEADERS)
+	mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u tools/qwen_session_create.c shared/qwen_session.c -o $$@
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_session_status: tools/qwen_session_status.c shared/qwen_session.c $$(QWEN35_SESSION_HEADERS)
+	mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u tools/qwen_session_status.c shared/qwen_session.c -o $$@
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c $$(QWEN35_SESSION_HEADERS)
+	mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u tools/qwen_shutdown.c $$(SRC_SHARED)/uds_client.c shared/qwen_session.c -o $$@
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_input_frontend: $$(SRC_QWEN)/frontend/input_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h \
+		$$(QWEN35_FRONTEND_IMAGES) $$(SRC_QWEN35)/frontend/qwen3_5_input_images.h include/input_protocol.h \
 		include/qwen3_5_image.h include/qwen3_5_image_prep.h include/qwen3_5_image_decode.h \
 		include/qwen3_5_video_prep.h include/qwen3_5_video_decode.h
-	mkdir -p $(QWEN35_27B_DIR)
-	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) -I$(SRC_QWEN)/frontend -I$(SRC_QWEN35)/frontend $(SRC_QWEN)/frontend/input_qwen.c \
-		$(QWEN35_TOKENS) $(QWEN35_FRONTEND_IMAGES) $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
-		$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
+	mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u -I$$(SRC_QWEN)/frontend -I$$(SRC_QWEN35)/frontend $$(SRC_QWEN)/frontend/input_qwen.c \
+		$$(QWEN35_TOKENS) $$(QWEN35_FRONTEND_IMAGES) $$(ANANKE_BPE) $$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c \
+		$$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
 		-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Foundation -lm \
-		-o $(QWEN35_27B_DIR)/qwen3_5_input_frontend
-qwen3_5_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c $(QWEN35_TOKENS) include/qwen_model_config.h
-	mkdir -p $(QWEN35_27B_DIR)
-	$(CC) $(CFLAGS) $(QWEN35_27B_FLAGS) -I$(SRC_QWEN)/frontend $(SRC_QWEN)/frontend/output_qwen.c $(QWEN35_TOKENS) \
-		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/uds_server.c \
-		$(SRC_SHARED)/qwen_session.c -o $(QWEN35_27B_DIR)/qwen3_5_output_frontend
-qwen3_5_all: qwen3_5_backend_fp16 qwen3_5_backend_q8_0 qwen3_5_backend_q4_k_m qwen3_5_input_frontend \
-	qwen3_5_output_frontend qwen3_5_session_create qwen3_5_session_status qwen3_5_shutdown
-.PHONY: qwen3_5_all qwen3_5_session_create qwen3_5_session_status qwen3_5_shutdown qwen3_5_input_frontend \
-	qwen3_5_output_frontend test_qwen3_5_oracle
+		-o $$@
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h
+	mkdir -p $$(@D)
+	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) \
+		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
+		$$(SRC_SHARED)/qwen_session.c -o $$@
+qwen3_5_tools_$(1): $$(foreach t,$$(QWEN35_TOOLS),$$(QWEN35_27B_DIR)/$(1)/$$(t))
+.PHONY: qwen3_5_tools_$(1)
+endef
+$(foreach p,fp16 q8_0 q4_k_m,$(eval $(call QWEN35_TOOL_RULES,$(p))))
+# Each tool for every precision.
+$(foreach t,$(QWEN35_TOOLS),$(eval $(t): $(foreach p,fp16 q8_0 q4_k_m,$(QWEN35_27B_DIR)/$(p)/$(t))))
+qwen3_5_all: qwen3_5_backend_fp16 qwen3_5_backend_q8_0 qwen3_5_backend_q4_k_m qwen3_5_tools_fp16 qwen3_5_tools_q8_0 \
+	qwen3_5_tools_q4_k_m
+.PHONY: qwen3_5_all $(QWEN35_TOOLS) test_qwen3_5_oracle
 
 # Greedy backend against the Hugging Face oracles (tools/qwen_export/capture_hf_oracle.py --engine qwen3_5).
-test_qwen3_5_oracle: qwen3_5_backend_fp16 qwen3_5_input_frontend qwen3_5_output_frontend qwen3_5_session_create
+test_qwen3_5_oracle: qwen3_5_backend_fp16 qwen3_5_tools_fp16
 	python3 tests/test_greedy_oracle.py --engine qwen3.8-27b
 
 # Qwen3.5-27B: the same sources built under its own name into build/qwen3.5-27b.
@@ -1126,7 +1145,7 @@ qwen3_5_v35_all:
 	$(MAKE) qwen3_5_all $(QWEN35_V35)
 
 test_qwen3_5_v35_oracle:
-	$(MAKE) qwen3_5_backend_fp16 qwen3_5_input_frontend qwen3_5_output_frontend qwen3_5_session_create $(QWEN35_V35)
+	$(MAKE) qwen3_5_backend_fp16 qwen3_5_tools_fp16 $(QWEN35_V35)
 	python3 tests/test_greedy_oracle.py --engine qwen3.5-27b
 
 granite_all: granite_8b_all granite_30b_all

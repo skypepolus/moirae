@@ -130,8 +130,8 @@ all five native greedy oracle cases.
 | BitNet b1.58 2B | dense GQA, ternary weights | `bitnet` | `bitnet_all` | ternary | 4K |
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
-| Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 64K (build option) |
-| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M | 64K (build option) |
+| Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M | 16K to 256K, per precision, from the Mac's memory (build option) |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -935,7 +935,7 @@ The prompt is `<s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT][INST]user[/INST]` with the 
 default system prompt (a coding-agent prompt) unless a system message replaces it. Generation stops
 at `</s>` (2), and the sampling default is the model's temperature 0.15.
 
-## Qwen3.8-27B (FP16, Q4_K_M; 64K; pictures and videos)
+## Qwen3.8-27B (FP16, Q4_K_M; 16K to 256K; pictures and videos)
 
 `Qwen/Qwen3.8-27B` has the Qwen3.5 architecture, which the `qwen3.5` engine implements: 64 layers, hidden size 5,120,
 three Gated DeltaNet layers (16 query/key heads and 48 value heads of 128, a 4-tap convolution) to every gated
@@ -967,9 +967,19 @@ tokenizer are the three files the engine reads; the checkpoint's multi-token-pre
 Without downloading the 54 GB checkpoint first, `python3 ../ananke/tools/aot_install.py qwen3.8-27b --precision fp16
 --precision q4_k_m --accept-license apache-2.0 --quantizer build/moirae_quantize` streams and converts the same files
 (also from the dashboard's Models tab, which shows the license first).
-The default context is 65,536 tokens (`make QWEN35_27B_CONTEXT=...` changes it; the model's own is 262,144, which
-reserves 16 GiB of KV cache and works: a 204,605-token prompt with a passphrase placed early in it was answered
-correctly, after a prefill of 35 minutes at 99 tok/s, 8.8 tok/s decoding). Sampling defaults are the model's
+**The context limit** is fixed when the engine is built, and each precision has its own. `tools/qwen_context.py` picks
+the largest of 16K, 32K, 64K, 128K and 256K tokens whose KV cache (64 KiB a token) fits 75% of this Mac's memory beside
+that precision's weights and the engine's other buffers (about 0.75 GiB): on a 128 GB Mac both FP16 and Q4_K_M get 256K,
+on a 64 GB Mac Q4_K_M gets 256K and FP16 16K (it does not fit at all), on a 32 GB Mac Q4_K_M gets 128K. The KV cache is
+a sparse file, so a limit that a conversation does not reach costs nothing. Because the limit is compiled into the
+backend, the session tools and the frontends alike, a precision's tools are built beside its backend
+(`build/qwen3.8-27b/<precision>/qwen3_5_session_create`, `..._input_frontend` and the rest) and installed there; the
+gateways use them in place of the shared set an older install has in `bin/qwen3.8-27b/`, which they still use for a
+precision that has none of its own. The build log prints each limit. `make QWEN35_27B_CONTEXT=65536` sets one for every
+precision and `QWEN35_27B_CONTEXT_fp16`, `_q8_0` or `_q4_k_m` one precision's (the tools are not rebuilt when only the
+limit changes: remove them, or `make -B`). The model's own limit is 262,144: a 204,605-token prompt with a passphrase
+placed early in it was answered correctly, after a prefill of 35 minutes at 99 tok/s (8.8 tok/s decoding), and an
+91,335-token prompt through the gateway took 451 s at 203 tok/s. Sampling defaults are the model's
 `generation_config.json` (temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or
 `<|endoftext|>` (248044).
 

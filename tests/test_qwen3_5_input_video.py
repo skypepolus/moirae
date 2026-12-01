@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import video_reference as reference  # noqa: E402
 from test_qwen3_5_video_decode import synthetic_frame  # noqa: E402
 
-BUILD = ROOT / "build/qwen3.8-27b"
+BUILD = ROOT / "build/qwen3.8-27b/q4_k_m"
 REAL = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 MODEL = Path.home() / ".moirae/models/qwen3.8-27b"
 STX, ETX, SUB, FS, RS = (bytes([b]) for b in (2, 3, 0x1A, 0x1C, 0x1E))
