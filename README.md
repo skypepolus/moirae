@@ -228,6 +228,10 @@ MOIRAE_PATH=/tmp/sandbox/moirae make install
 MOIRAE_PATH=/tmp/sandbox/moirae MOIRAI_PATH=/tmp/sandbox/moirai python3 -m moirai --config sandbox.json
 ```
 
+`MYTH_OF_ER_HOME` (an absolute path) moves all of the suite's trees at once, as a stand-in for `$HOME`: without
+`MOIRAE_PATH`, the tree is `$MYTH_OF_ER_HOME/.moirae` (`MOIRAE_PATH` wins). It lets the quick start be rehearsed in one
+directory; see QUICKSTART.md.
+
 `MOIRAI_PATH` does the same for Moirai's own records (default `~/.moirai`, with `session/` below it); see
 the Moirai README. A `session_root` or `ownership_root` in a gateway configuration still wins over both.
 

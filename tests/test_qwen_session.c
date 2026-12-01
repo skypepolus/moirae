@@ -73,13 +73,53 @@ static int check_moirae_path(const char* home) {
     return 0;
 }
 
+/* MYTH_OF_ER_HOME stands in for HOME for the suite's tree, loses to MOIRAE_PATH, and is refused when not absolute. */
+static int check_suite_home(const char* home) {
+    char suite[4096], expected[4096], found[4096], real[4096];
+    snprintf(suite, sizeof suite, "%s/suite//", home);
+    setenv("MYTH_OF_ER_HOME", suite, 1);
+    snprintf(expected, sizeof expected, "%s/suite/.moirae", home);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("MYTH_OF_ER_HOME did not give $MYTH_OF_ER_HOME/.moirae");
+
+    QwenSession session;
+    uint64_t id = 0;
+    if (qwen_session_create_unique(&id, &session) != 0) return fail("no session under MYTH_OF_ER_HOME");
+    qwen_session_close(&session);
+    snprintf(expected, sizeof expected, "%s/suite/.moirae/session/%016llX/context.meta", home, (unsigned long long)id);
+    struct stat info;
+    if (stat(expected, &info) != 0) return fail("the session is not under MYTH_OF_ER_HOME");
+    snprintf(real, sizeof real, "%s/.moirae", home);
+    if (stat(real, &info) == 0) return fail("a session was also made under HOME");
+
+    snprintf(expected, sizeof expected, "%s/elsewhere", home);
+    setenv("MOIRAE_PATH", expected, 1);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("MOIRAE_PATH did not win over MYTH_OF_ER_HOME");
+    unsetenv("MOIRAE_PATH");
+
+    setenv("MYTH_OF_ER_HOME", "relative/suite", 1);
+    if (moirae_path(found, sizeof found) == 0) return fail("a relative MYTH_OF_ER_HOME was accepted");
+    if (stat(real, &info) == 0) return fail("a relative MYTH_OF_ER_HOME fell back to HOME");
+
+    setenv("MYTH_OF_ER_HOME", "", 1);
+    snprintf(expected, sizeof expected, "%s/.moirae", home);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("an empty MYTH_OF_ER_HOME did not give $HOME/.moirae");
+    unsetenv("MYTH_OF_ER_HOME");
+    snprintf(real, sizeof real, "rm -rf '%s/suite'", home);
+    return system(real) == 0 ? 0 : fail("could not remove the MYTH_OF_ER_HOME tree");
+}
+
 int main(void) {
     char home[] = "/tmp/moirae-session-test.XXXXXX";
     if (!mkdtemp(home) || setenv("HOME", home, 1) != 0) {
         return fail("could not create isolated HOME");
     }
     unsetenv("MOIRAE_PATH");
+    unsetenv("MYTH_OF_ER_HOME");
     if (check_moirae_path(home) != 0) return 1;
+    if (check_suite_home(home) != 0) return 1;
 
     const uint64_t session_id = UINT64_C(0x0123456789ABCDEF);
     QwenSession writer;

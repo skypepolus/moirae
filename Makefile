@@ -3,7 +3,7 @@
 SDKROOT = $(shell xcrun --sdk macosx --show-sdk-path)
 CC = xcrun --sdk macosx clang
 ANANKE ?= ../ananke
-PREFIX ?= $(if $(MOIRAE_PATH),$(MOIRAE_PATH),$(HOME)/.moirae)
+PREFIX ?= $(if $(MOIRAE_PATH),$(MOIRAE_PATH),$(if $(MYTH_OF_ER_HOME),$(MYTH_OF_ER_HOME),$(HOME))/.moirae)
 PYTHON ?= python3
 CFLAGS = -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) -fobjc-arc
 LDFLAGS = -framework Foundation -framework Metal

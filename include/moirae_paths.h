@@ -11,12 +11,35 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* The suite's own home, $MYTH_OF_ER_HOME: an absolute path that stands in for $HOME for the suite's trees (.moirae,
+ * .moirai, .ananke), so that a whole installation can live in one directory, for a rehearsal or a test, without a second
+ * account. Returns 1 with the path (no trailing slash) in buf, 0 when it is unset or empty, -1 with the reason on stderr
+ * when it is not absolute or too long (never replaced by the real home). */
+static inline int moirae_suite_home(char *buf, size_t size) {
+    const char *set = getenv("MYTH_OF_ER_HOME");
+    int n;
+    if (!set || !*set) return 0;
+    if (set[0] != '/') {
+        fprintf(stderr, "MYTH_OF_ER_HOME must be an absolute path, not \"%s\".\n", set);
+        return -1;
+    }
+    n = snprintf(buf, size, "%s", set);
+    if (n < 0 || (size_t)n >= size) {
+        fprintf(stderr, "The MYTH_OF_ER_HOME path is too long.\n");
+        return -1;
+    }
+    while (n > 1 && buf[n - 1] == '/') buf[--n] = '\0';
+    return 1;
+}
+
 /* Where Moirae keeps its binaries (bin/), models, weights and sessions (session/): $MOIRAE_PATH, an absolute
- * path that lets a debugging, sandboxed or test run keep clear of the real tree, else $HOME/.moirae.
- * Returns 0, or -1 with the reason on stderr; a bad MOIRAE_PATH is never replaced by the default. */
+ * path that lets a debugging, sandboxed or test run keep clear of the real tree, else $MYTH_OF_ER_HOME/.moirae,
+ * else $HOME/.moirae.
+ * Returns 0, or -1 with the reason on stderr; a bad MOIRAE_PATH or MYTH_OF_ER_HOME is never replaced by the default. */
 static inline int moirae_path(char *buf, size_t size) {
     const char *set = getenv("MOIRAE_PATH");
-    int n;
+    char suite[PATH_MAX];
+    int n, found;
     if (set && *set) {
         if (set[0] != '/') {
             fprintf(stderr, "MOIRAE_PATH must be an absolute path, not \"%s\".\n", set);
@@ -24,6 +47,9 @@ static inline int moirae_path(char *buf, size_t size) {
         }
         n = snprintf(buf, size, "%s", set);
         while (n > 1 && buf[n - 1] == '/') buf[--n] = '\0';
+    } else if ((found = moirae_suite_home(suite, sizeof suite)) != 0) {
+        if (found < 0) return -1;
+        n = snprintf(buf, size, "%s/.moirae", suite);
     } else {
         const char *home = getenv("HOME");
         if (!home || !*home) {
