@@ -322,6 +322,10 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   - *Disk limit.* The kept caches are only a backup of what the history can rebuild, so those over
     `MOIRAE_KV_CACHE_LIMIT_BYTES` (default 32 GiB, `0` for no limit) are removed least recently
     used first, never the running session's (`shared/kv_cache_limit.c`, `make test_kv_cache_limit`).
+    At each checkpoint and resume, the Qwen3.5/3.8 backend also punches holes in
+    each cache block beyond the positions covered by the checkpoint
+    (`moirae_kv_release_tail`), so an inflated sparse file's apparent tail does
+    not remain allocated on disk.
   - Exact: `tests/test_qwen3_5_checkpoint.py` (`make test_qwen3_5_checkpoint`, greedy build, needs
     the Q4_K_M weights) restarts or kills the backend before every turn and requires the history of
     one uninterrupted backend.
@@ -479,9 +483,11 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   compares tokens with a greedy reference, so it needs `SAMPLING=-DMOIRAE_TEMPERATURE=0`,
   which every `make test_*_oracle` target sets except `test_qwen3_5_oracle` and
   `test_qwen3_5_v35_oracle` (they are not in the Makefile's override list, so pass
-  `SAMPLING=-DMOIRAE_TEMPERATURE=0` by hand). Running the script by hand against the default
+  `SAMPLING=-DMOIRAE_TEMPERATURE=0` by hand). The individual commands also need
+  that explicit override. Running the script by hand against the default
   builds gave different tokens each run, which I first took for non-determinism in the
-  engines. Built greedy, every engine passes with this change in place (Granite 4.2 8B,
+  engines. Built greedy, every engine with captured oracle evidence passes
+  with this change in place (Granite 4.2 8B,
   Qwen, DeepSeek-R1, DeepSeek-V2, Kanana, BitNet, Falcon3, Granite-H, Codestral and Zamba2;
   46 of 51 cases match exactly and the other five are near-ties). The script now stops with a
   message when the backend log shows it is sampling.

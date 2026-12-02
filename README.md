@@ -6,12 +6,12 @@ See [RWKV.md](RWKV.md) for the implemented RWKV-7 recurrent-state engine.
 
 ## Architectural Philosophy: Simplicity and Raw Throughput
 
-To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture** with a linear KV cache. The backend keeps one active KV context at a time; each session's token history and context offsets persist for coordinator-managed restart and replay.
+To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture**. Transformer and hybrid engines use a bounded attention cache when their architecture needs one; RWKV uses fixed recurrent state, and pure Mamba has no attention cache. Each session's token history and context offsets persist for coordinator-managed restart and replay.
 
 1. **Shared IPC & Memory Primitives**: UDS carries control notifications; session-specific, memory-mapped token histories carry prompt and generated tokens.
 
 
-2. **Dedicated Backend Engines**: Each model family gets its own bespoke C backend and Metal MSL kernels. There are seven engines; closely related models are builds of one engine with different compile-time dimensions.
+2. **Dedicated Backend Engines**: Each model family gets its own bespoke C backend and Metal MSL kernels. Moirae has nine generation-engine source trees; closely related models are builds of one engine with different compile-time dimensions. MiniLM and TinyRoBERTa are separate auxiliary native processes rather than generation engines.
 
 
 3. **Acceptable Duplication**: We aggressively duplicate C code and Metal shaders between model engines if abstracting them would cost a single microsecond of dispatch overhead or cause suboptimal memory alignment.
@@ -26,7 +26,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
 * **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules through Ananke's shared tokenizer runtime and appends tokens to the session history.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
-* **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
+* **Precision-Specialized Backends**: Transformer engines generally build separate FP16, Q8_0, and Q4_K_M executables; some families instead reuse one backend across weight formats, and the ternary and RWKV engines have their own supported precision sets.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
 
 
@@ -40,7 +40,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: the 14 models listed under [Supported models](#supported-models)
+* **Current Targets**: the 18 generation models listed under [Supported models](#supported-models)
 
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
@@ -89,9 +89,9 @@ then the batch size (1–16), then that many `(count, token IDs)` records. Batch
 requests use padded Metal dispatch while attention and pooling mask padded
 tokens per sequence. Moirai's native embedder submits indexing batches in one
 request instead of one process round trip per chunk. On the M5 Max development
-machine, a 16-item short-sequence benchmark improved from about 136 to 177
-embeddings/second; long-sequence throughput is compute-bound and improves more
-modestly.
+machine, one recorded 16-item short-sequence run improved from about 136 to
+177 embeddings/second; that is not a universal speed claim, and long-sequence
+throughput is compute-bound and improves more modestly.
 
 `~/.moirae/bin/tinyroberta/tinyroberta` accepts framed token IDs and writes
 start/end QA logits. It uses the same isolated Metal process pattern as MiniLM. Moirai
@@ -131,21 +131,22 @@ all five native greedy oracle cases.
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
 | Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
-| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
 [PERFORMANCE.md](PERFORMANCE.md) has the measurements. `make models_all`
-builds every model's binaries.
+builds the default model identities; build Qwen3.5-27B separately with
+`make qwen3_5_v35_all`.
 
-Every model is checked against a reference implementation by comparing
-greedy token IDs. `make test_all_oracles` runs all of them, with every
-precision, and prints one line for each; it needs each model's weights and
-captured references and reports what is missing as skipped. The result is
-decided by each model's most precise build; quantized builds are reported
-for information, since a quantized model is expected to leave an FP16
-reference. The target rebuilds the backends for greedy decoding, so run
-`make models_all` afterwards to get the sampling builds back.
+Reference coverage differs by model and is documented in each section.
+`make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
+aggregate suite at their configured precisions and reports missing backends,
+weights, or captures as skipped. It does not cover RWKV-7; use
+`make test_rwkv7_oracle` for its native reference checks. The aggregate target
+rebuilds its dependencies for greedy decoding, but Qwen3.5/Qwen3.8's individual
+oracle targets require `SAMPLING=-DMOIRAE_TEMPERATURE=0` explicitly. Rebuild
+the desired sampling configuration afterwards.
 
 ## Directory Structure
 
@@ -345,12 +346,12 @@ directory, and removes it on clean exit. A crash can leave a stale link; check
 the target session with `qwen_session_status` before removing it. Existing PID
 links are never overwritten, including when a PID is reused.
 
-Metadata versions 2 and 3 are upgraded automatically when a stopped session is opened.
-Stop all older backend and frontend binaries before upgrading; existing session
-socket files must be removed after their processes stop. Session history and
-offsets are preserved, as are version 3 backend PID and KV-cache recovery data.
-Upgraded sessions are labeled `qwen2.5-32b`; their previous precision is unknown
-until a backend starts successfully.
+Metadata versions 2 and 3 are upgraded to version 4 when a stopped session is
+opened. Stop all older backend and frontend binaries before upgrading; existing
+session socket files must be removed after their processes stop. Session
+history, offsets and recovery data are preserved. Upgraded sessions are
+labeled `qwen2.5-32b`; their previous precision is unknown until a backend
+starts successfully.
 
 Create an empty, unique session before sending prompts. The helper creates the
 session directory and initializes both files, then prints the 16-digit
@@ -611,8 +612,11 @@ the same prompt reproduces the same tokens. Changing `SAMPLING` rebuilds the
 backends. Sampling runs on the CPU over the logits and costs under 1% of decode
 speed.
 
-The oracle test targets rebuild the backends greedy, so run `make` again
-afterwards to get the sampling build back. Benchmarks in
+The aggregate `test_all_oracles` target and the older per-model oracle targets
+rebuild their dependencies greedy. The Qwen3.5/Qwen3.8 targets are exceptions:
+run `make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0` or
+`make test_qwen3_5_v35_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`. Rebuild without
+that override afterwards to restore a sampling build. Benchmarks in
 [PERFORMANCE.md](PERFORMANCE.md) were measured with greedy decoding.
 
 `MOIRAE_REPETITION_PENALTY` (1 is off) is applied before temperature, as in
@@ -1022,7 +1026,7 @@ Hugging Face processors do (Pillow's bicubic byte for byte), and the backend run
 `FS name SUB` in [PROTOCOL.md](../ananke/docs/PROTOCOL.md). Prefill and decode speeds are in
 [PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 14 to 20 tok/s).
 
-**Checked against Hugging Face** (`make test_qwen3_5_oracle`, FP16, greedy, 32 generated tokens each): text prompts in
+**Checked against Hugging Face** (`make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`, FP16, 32 generated tokens each): text prompts in
 English, Korean and code, a picture, and a video all match token for token; the Q4_K_M build follows within the
 quantization's usual drift. Tokenization matches the reference over 8,642 texts (`tests/test_bpe_tokenizer.py`).
 
@@ -1036,7 +1040,8 @@ quantization's usual drift. Tokenization matches the reference over 8,642 texts 
   `config.json` has the same dimensions as Qwen3.8's, and its checkpoint converts with the same converters to files of
   the same size. Against Hugging Face (`make test_qwen3_5_v35_oracle`, oracles in `~/.moirae/bin/qwen3.5-27b/oracles`),
   all seven cases (text in English, Korean and code, a picture and a video) match token for token in FP16, and in
-  Q4_K_M (one near-tie). Its chat template differs from Qwen3.8's: no reasoning-effort line, and an earlier reply keeps
+  Q4_K_M (one near-tie); use `SAMPLING=-DMOIRAE_TEMPERATURE=0` with the
+  oracle target to force greedy decoding. Its chat template differs from Qwen3.8's: no reasoning-effort line, and an earlier reply keeps
   its reasoning only after the last user message. The Qwen3.5 build's input frontend renders `--prompt` with its
   template (`QWEN35_27B_TEMPLATE=2`, the layout in `moirae_chat_templates.h`), which matches the oracles' prompts; the
   oracles are submitted as raw prompts all the same, and the gateways render the right template for each model
@@ -1163,7 +1168,7 @@ itself.
 
 **The tokenizer** is SentencePiece-style rather than byte-level: spaces become
 `▁`, the whole text is merged as one piece, and a character without a token
-becomes the byte tokens of its UTF-8 encoding. `shared/moirae_bpe.c` supports
+becomes the byte tokens of its UTF-8 encoding. `../ananke/src/ananke_bpe.c` supports
 this, including the variants that never or always prepend `▁` (Jamba, Zamba2).
 
 Against that reference (`make test_codestral_oracle`), FP16 and Q8_0 match all
@@ -1341,7 +1346,7 @@ Prompts follow each model's chat template without a system message:
 
 Falcon3's tokenizer splits punctuation runs and then isolates digits *after*
 the byte-level step, so a digit-like byte is split off even inside a
-multi-byte character; `shared/moirae_bpe.c` reproduces this.
+multi-byte character; `../ananke/src/ananke_bpe.c` reproduces this.
 
 Prompts are processed in chunks of up to 128 tokens
 (`MOIRAE_BITNET_PREFILL_CHUNK` lowers it; 1 is token by token) by the same
@@ -1439,7 +1444,7 @@ prefill writes each quantized matrix out as FP16 first, as for Q8_0.
 `--as-fp16` makes the quantizer write the quantized values back as FP16, so
 the FP16 backend can serve as a reference for the K-quant kernels.
 
-## Measured Performance
+## Selected historical measurements
 
 On an M5 Max, a 418-token FP16 prefill measured a median of **306.36 tok/s**
 with direct MPP weight reads versus **205.88 tok/s** with staged weights
@@ -1447,7 +1452,9 @@ with direct MPP weight reads versus **205.88 tok/s** with staged weights
 prefill gains of 24% for FP16 and 134% for Q8_0. Recent FP16 decode runs were
 about 7.1–7.3 tok/s; direct MPP reads improve prefill, not decode.
 
-These are exploratory measurements, not hardware-independent guarantees. See
+These are exploratory measurements from the runs described here, not current
+hardware-independent guarantees or a promise that later code has the same
+figures. See
 [PERFORMANCE.md](PERFORMANCE.md) for run details, caveats, and optimization
 priorities.
 

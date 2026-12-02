@@ -296,7 +296,8 @@ mocked and restart-based tests could not see:
 Back-to-back turns and the stop request are covered by
 `test_rwkv7_session_e2e`.
 
-Phase 5 evidence for the read-only round trip: a real Moirai HTTP gateway
+Phase 5 evidence for the read-only round trip, recorded before the gateways'
+HTTP surface was removed: a real Moirai HTTP gateway
 (`python -m moirai`) running the FP16 and Q8_0 1.5B models received an
 OpenAI-style request with a `Read` function tool; the model emitted
 `{"name": "Read", "arguments": {"filepath": "README.md"}}`, the gateway
@@ -307,15 +308,16 @@ reliability across prompts is unmeasured; the client was a script using the
 same request shape as Continue, not the Continue application itself; and the
 model keeps generating after its answer until the token limit.
 
-Follow-up evidence with the real client: the Continue CLI 1.5.47 (headless,
+Follow-up evidence with the real client, from the same historical HTTP setup:
+the Continue CLI 1.5.47 (headless,
 read-only, `Read` allowed) ran against the FP16 1.5B model through the Python
-gateway with `tests/e2e_continue.py`. Two file-reading prompts, three runs each,
+gateway with `../moirai/tests/e2e_continue.py`. Two file-reading prompts, three runs each,
 passed 6 of 6: the model emitted a `Read` call with the right `filepath`, the
 client executed it, and the answer contained the file's value. A control prompt
 that needs no tool ("What is 2 plus 2? Answer with just the number.") made no
 tool call, as intended, but the model answered "2" in 3 of 3 runs, so arithmetic
 is wrong on this 1.5B checkpoint. Raw results are in
-`moirai/benchmarks/results/e2e-continue-rwkv.jsonl`. Still unmeasured: Q8_0
+`../moirai/benchmarks/results/e2e-continue-rwkv.jsonl`. Still unmeasured: Q8_0
 through the Continue CLI, multi-step tool use, and the Continue IDE extension.
 
 ## Goal
@@ -382,7 +384,7 @@ The recurrent state must:
 
 - Add a pinned RWKV checkpoint manifest with license, file, and SHA-256
   metadata.
-- Add `tools/rwkv7_export/convert_safetensors_aot.py`.
+- Add `ananke/tools/rwkv7_export/convert_safetensors_aot.py`.
 - Validate every tensor name and shape against a versioned RWKV-7 contract.
 - Stream large shards and preserve deterministic tensor order.
 - Convert the RWKV World tokenizer into a supported shared AOT tokenizer

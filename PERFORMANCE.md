@@ -1,8 +1,8 @@
 # Performance
 
-This document records measured performance work on Moirae's Qwen 2.5 32B
-Metal backends and the optimizations worth pursuing next. Results are specific
-to the hardware and prompts stated below; they are not general model rankings.
+This document records measured performance work across Moirae's native Metal
+engines and the optimizations worth pursuing next. Results are specific to the
+hardware and prompts stated below; they are not general model rankings.
 
 ## Test setup and caveats
 
@@ -11,6 +11,9 @@ to the hardware and prompts stated below; they are not general model rankings.
   the direct-read experiment below used FP16 weights.
 - **Metrics:** prefill throughput and TTFT are measured by the backend; decode
   throughput is measured separately.
+- **Evidence policy:** numbers are historical snapshots of the named run and
+  code state, not current universal results. Later kernel, compiler, weight, or
+  thermal conditions can supersede them.
 - Runs can vary with GPU clock, thermal state, prompt length, and startup state.
   Treat small changes from separate runs as indicative, not definitive.
 - Unless stated otherwise, generated-token counts can differ because generation
