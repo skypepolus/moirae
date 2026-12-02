@@ -22,4 +22,14 @@ uint64_t moirae_kv_cache_limit(void);
  */
 int moirae_trim_kv_caches(uint64_t limit, uint64_t keep_session_id);
 
+/*
+ * Gives the disk back that a cache file holds beyond its valid rows. The file is laid out in `blocks` blocks of
+ * `block_bytes`, each holding a row of `row_bytes` per position, and only the first `valid_rows` rows of each block are
+ * worth keeping; the file is otherwise sparse, so a cache takes about valid_rows * row_bytes * blocks on disk. When it
+ * takes more than that and `slack_bytes` (whatever allocated the rest), the unused tails are punched out. Returns the
+ * bytes given back (0 when it is within the slack), or -1 on an error (the file is left as it was).
+ */
+int64_t moirae_kv_release_tail(const char* path, uint64_t valid_rows, uint64_t row_bytes, uint64_t block_bytes,
+                               unsigned blocks, uint64_t slack_bytes);
+
 #endif

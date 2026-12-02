@@ -1010,7 +1010,11 @@ before every turn equals that of one backend that served the whole conversation 
   `MOIRAE_KV_CACHE_LIMIT_BYTES` (32 GiB by default; 0 for no limit) of disk, at the start of a backend and after each
   checkpoint, the least recently used ones go first (the cache and the checkpoint, never the session; one that a running
   backend holds, or that is the session in use, stays), and that session is read again when it next runs
-  (`include/kv_cache_limit.h`, `make test_kv_cache_limit`).
+  (`include/kv_cache_limit.h`, `make test_kv_cache_limit`). The cache file is sparse: about 64 KiB a position on disk
+  (1.3 GiB for 22,000 tokens) in a file that is 16 GiB long. The limit counts the blocks on disk, so a file that a file
+  system allocated ahead of its writes would count as 16 GiB; the backend therefore gives back what lies beyond the
+  positions of its checkpoint (`moirae_kv_release_tail`: a hole is punched in the unused tail of each of the 32 blocks) at
+  each checkpoint and when it resumes, and says so (`Gave back N MiB of the cache file ...`).
 - **Switch.** `MOIRAE_QWEN_CHECKPOINT=0` turns it off: the cache is then a temporary file that goes with the backend.
 
 **Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the

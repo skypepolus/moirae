@@ -98,6 +98,33 @@ int main(void) {
     unsetenv("MOIRAE_KV_CACHE_LIMIT_BYTES");
     assert(moirae_kv_cache_limit() == (uint64_t)32 << 30);
 
+    /* A cache file that took more disk than its rows need gives the rest back, and keeps the rows. */
+    {
+        const uint64_t row = 2048, block = 16 * MIB, rows = block / row;
+        snprintf(path, sizeof path, "%s/tail.kv", root);
+        fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+        assert(fd >= 0 && ftruncate(fd, (off_t)(4 * block)) == 0);
+        char* fill = malloc(MIB);
+        memset(fill, 'z', MIB);
+        for (uint64_t at = 0; at < 4 * block; at += MIB) assert(pwrite(fd, fill, MIB, (off_t)at) == (ssize_t)MIB);
+        fsync(fd);
+        struct stat info;
+        assert(fstat(fd, &info) == 0 && (uint64_t)info.st_blocks * 512 >= 4 * block);       /* all of it is allocated */
+        assert(moirae_kv_release_tail(path, rows, row, block, 4, 0) == 0);                  /* every row is valid: nothing to give */
+        assert(moirae_kv_release_tail(path, 1000, row, block, 4, 64 * MIB) == 0);           /* within the slack: left alone */
+        int64_t given = moirae_kv_release_tail(path, 1000, row, block, 4, 1 * MIB);
+        assert(given > (int64_t)(4 * block - 4 * 1000 * row - 4 * MIB));                    /* all but the rows and a block's rounding */
+        assert(fstat(fd, &info) == 0 && (uint64_t)info.st_blocks * 512 < 4 * 1000 * row + 4 * MIB);
+        char head[4] = "";
+        for (unsigned b = 0; b < 4; b++) {                                                    /* the rows are what they were */
+            assert(pread(fd, head, 4, (off_t)(b * block + 999 * row)) == 4 && !memcmp(head, "zzzz", 4));
+            assert(pread(fd, head, 4, (off_t)(b * block + 1000 * row + 8192)) == 4 && !memcmp(head, "\0\0\0\0", 4));
+        }
+        assert(moirae_kv_release_tail("/nonexistent/cache", 1, row, block, 4, 0) == -1);
+        free(fill);
+        close(fd);
+    }
+
     char command[700];
     snprintf(command, sizeof command, "rm -rf %s", root);
     (void)!system(command);

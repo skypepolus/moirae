@@ -247,6 +247,20 @@ static int kv_flush_rows(const char* path, const void* kv, uint64_t from_row, ui
     return result;
 }
 
+/* The cache file is sparse and takes about 64 KiB a position on disk; when something allocated more (a file system that
+ * allocated ahead of its writes), the unused tail of every block is given back, so that the disk limit counts what the
+ * conversation needs and a cache that was fully allocated does not push its neighbours out. */
+static void release_unused_cache(const char* kv_file, uint64_t valid_rows) {
+    const uint64_t row_bytes = (uint64_t)Q35_KV_WIDTH * 2, block_bytes = (uint64_t)MOIRAE_CONTEXT_LIMIT * row_bytes;
+    int64_t given = moirae_kv_release_tail(kv_file, valid_rows, row_bytes, block_bytes, (unsigned)Q35_ATTENTION_LAYERS * 2,
+                                           256ull << 20);
+    if (given > 0) {
+        printf("[Backend] Gave back %.0f MiB of the cache file that lay beyond its %llu positions.\n",
+               (double)given / (1 << 20), (unsigned long long)valid_rows);
+        fflush(stdout);
+    }
+}
+
 /* Writes a checkpoint of the state after `covers_end` tokens of the history. The cache rows since the last checkpoint
  * (`from_row` on) reach the disk before the state that names them. Returns 0, or -1 (and the history is kept: a
  * restart replays it). */
@@ -259,6 +273,7 @@ static int checkpoint_now(Q35Forward* f, void* kv, const char* kv_file, uint64_t
         perror("[Backend] Cannot write the KV cache to disk; the history is kept and a restart replays it");
         return -1;
     }
+    release_unused_cache(kv_file, covers_end - start);
     checkpoint_fingerprint(base, tokens, start, covers_end, fingerprint);
     if (checkpoint_save(id, covers_end, fingerprint, q35_delta_state(f), q35_delta_state_bytes(), q35_conv_state(f),
                         q35_conv_state_bytes()) != 0) {
@@ -500,6 +515,7 @@ int main(int argc, char** argv) {
                 scanned_end = saved.covers_end;
                 saved_end = saved.covers_end;
                 checkpoint_kept = 1;
+                release_unused_cache(kv_path, saved.covers_end - context_start_offset);
                 /* No pictures before this point, so the positions are plain: walk the cursor to where the state ends. */
                 for (uint64_t at = context_start_offset; at < saved.covers_end;) {
                     uint64_t count = saved.covers_end - at < Q35_MAX_TOKENS ? saved.covers_end - at : Q35_MAX_TOKENS;
