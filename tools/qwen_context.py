@@ -9,7 +9,9 @@ the engine of the precision and into its session tools and frontends, so each pr
 Q4_K_M on the same Mac. The KV cache is a sparse file whose pages cost nothing until written, so a limit that a
 conversation does not reach costs nothing.
 
-The Makefile calls this for QWEN35_27B_CONTEXT_<precision>, which can still be set by hand.
+The Makefile uses a shell-native copy of this calculation for
+QWEN35_27B_CONTEXT_<precision> so a clean build needs no Python. This script is
+the reference and test oracle; any precision can still be set by hand.
 """
 import argparse
 import subprocess

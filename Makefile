@@ -1067,12 +1067,16 @@ test_qwen3_5_input_video: qwen3_5_tools_q4_k_m
 # qwen3_5_weights_aot.bin, or $MOIRAE_QWEN3_5_WEIGHTS.
 # The context limit, in tokens, is compiled into every program of an engine, and each precision has its own: the largest of
 # 16K to 256K whose KV cache (64 KiB a token, a sparse file) fits this Mac's memory beside that precision's weights (see
-# tools/qwen_context.py). The session tools and frontends are built beside the backend of the precision, in
+# tools/qwen_context.py for the reference calculation). The session tools and frontends are built beside the backend of the precision, in
 # build/qwen3.8-27b/<precision>/, so that all of them agree on the limit. QWEN35_27B_CONTEXT=65536 (or another number)
 # sets one limit for every precision, and QWEN35_27B_CONTEXT_fp16, _q8_0 or _q4_k_m sets one.
-QWEN35_27B_CONTEXT_fp16 ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision fp16))
-QWEN35_27B_CONTEXT_q8_0 ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision q8_0))
-QWEN35_27B_CONTEXT_q4_k_m ?= $(or $(QWEN35_27B_CONTEXT),$(shell $(PYTHON) tools/qwen_context.py --precision q4_k_m))
+qwen35_context = $(shell mem=$$(sysctl -n hw.memsize 2>/dev/null) && awk -v m="$$mem" -v w="$(1)" '\
+BEGIN { room=m*0.75-w-805306368; n=split("262144 131072 65536 32768 16384", c, " "); \
+        for (i=1; i<=n; i++) if (c[i]*65536 <= room) { print c[i]; exit } print 16384 }' \
+	|| printf '%s\n' 65536)
+QWEN35_27B_CONTEXT_fp16 ?= $(or $(QWEN35_27B_CONTEXT),$(call qwen35_context,53801746432))
+QWEN35_27B_CONTEXT_q8_0 ?= $(or $(QWEN35_27B_CONTEXT),$(call qwen35_context,28584000000))
+QWEN35_27B_CONTEXT_q4_k_m ?= $(or $(QWEN35_27B_CONTEXT),$(call qwen35_context,16250716160))
 # Qwen3.5-27B is the same engine built under its own name, so that its vocabulary, vision weights and AOT weights are
 # looked for under ~/.moirae/bin/qwen3.5-27b (see qwen3_5_v35_all).
 QWEN35_27B_MODEL ?= qwen3.8-27b
