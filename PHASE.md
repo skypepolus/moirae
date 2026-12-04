@@ -516,7 +516,8 @@ These items come from live runs of the Moirai C gateway against real models. Mos
 * [ ] **Warm embedding process**: the MiniLM process is started for every
   history search. Evaluate a long-lived embedding session with the same
   weight-identity checks.
-* [ ] **Test hygiene**: stale `fake_moirae.py` backend and output-frontend
-  processes from interrupted test runs were found still running after many
-  hours. Make the fixture reap its children on abnormal exit.
+* [x] **Test hygiene**: `fake_moirae.py` backend and output-frontend processes
+  now exit when their gateway parent disappears, including when adoption by
+  PID 1 happens before fixture initialization. A regression test deliberately
+  orphans both roles and verifies that they terminate.
 
