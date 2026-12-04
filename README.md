@@ -1,6 +1,8 @@
 # Bare-Metal Multi-Tenant LLM Engine for Apple Silicon UMA
 
-A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon using file-backed shared token histories and Unix Domain Socket (UDS) notifications.
+A high-performance, multi-process LLM inference engine written in C and Metal. Engineered for low-latency sequential
+execution on Apple Silicon using coordinator-managed, one-backend-per-session file-backed token histories and Unix
+Domain Socket (UDS) notifications.
 
 See [RWKV.md](RWKV.md) for the implemented RWKV-7 recurrent-state engine.
 
@@ -23,8 +25,10 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Zero-Copy Memory Pipeline**: Binds shared mappings directly to Metal GPU buffers (`newBufferWithBytesNoCopy`) on Apple Silicon Unified Memory Architecture (UMA) for zero host-to-device memory transfers.
 
 
-* **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules through Ananke's shared tokenizer runtime and appends tokens to the session history.
+* **One Backend Per Session**: A backend is bound to one session ID. The coordinator starts or resumes the matching
+  backend; it does not multiplex several sessions through one engine process.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; transformer/hybrid generation
+  frontends use Ananke's shared BPE runtime, while RWKV-7 uses the dedicated `ananke_rwkv` sparse-trie tokenizer.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
 * **Precision-Specialized Backends**: Transformer engines generally build separate FP16, Q8_0, and Q4_K_M executables; some families instead reuse one backend across weight formats, and the ternary and RWKV engines have their own supported precision sets.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
@@ -174,7 +178,7 @@ Ananke is checked out beside it as `../ananke`.
      moirae_sampler.c     # Temperature, top-k, top-p, repetition penalty
      kernels/             # Metal code shared by engines (K-quant decoding)
  engines/                 # Dedicated per-model implementations
-     qwen2.5/             # Qwen 2.5 32B, and the frontends every model uses
+     qwen2.5/             # Qwen 2.5 and shared transformer-family frontends
          frontend/
              input_qwen.c     # Chat templates, tokenization, prompt transport
              output_qwen.c    # Detokenizer and reply framing
@@ -186,6 +190,10 @@ Ananke is checked out beside it as `../ananke`.
      kanana-2-30b-a3b/        # MLA + experts
      granite-4.0-h-small/     # Mamba: Granite 4.0 H, Codestral, Zamba2, Jamba
      bitnet/                  # Ternary weights: BitNet b1.58, Falcon3 1.58bit
+     qwen3.5/              # Qwen3.5/Qwen3.8 hybrids, vision and checkpoint state
+     rwkv7/                # RWKV-7 recurrent engine and session state
+     minilm/               # MiniLM embedding process
+     tinyroberta/          # TinyRoBERTa evidence process
  tools/                   # Converters to AOT files, quantizer, session tools
      moirae_quantize.c    # FP16 AOT -> Q4_K_M
      (converters: ../ananke/tools/*_export)
@@ -231,7 +239,8 @@ MOIRAE_PATH=/tmp/sandbox/moirae MOIRAI_PATH=/tmp/sandbox/moirai python3 -m moira
 
 `MYTH_OF_ER_HOME` (an absolute path) moves all of the suite's trees at once, as a stand-in for `$HOME`: without
 `MOIRAE_PATH`, the tree is `$MYTH_OF_ER_HOME/.moirae` (`MOIRAE_PATH` wins). It lets the quick start be rehearsed in one
-directory; see QUICKSTART.md.
+directory; see [the umbrella quickstart](../QUICKSTART.md). The absolute-path rule in this section is enforced by the
+runtime tools and the umbrella Makefile; this component's standalone Makefile does not validate it.
 
 `MOIRAI_PATH` does the same for Moirai's own records (default `~/.moirai`, with `session/` below it); see
 the Moirai README. A `session_root` or `ownership_root` in a gateway configuration still wins over both.
@@ -244,13 +253,17 @@ scratch files follow the standard `TMPDIR`.
 
 ## Quick Start (Qwen Inference)
 
+This section is the standalone developer path for Qwen 2.5. For the current
+end-user suite build (Qwen3.8/3.5, gateway, client and dashboard), start with
+the [umbrella quickstart](../QUICKSTART.md).
+
 The quick start runs the Qwen tokenizer, IPC pipeline, Metal inference backend, and output detokenizer. The backend requires the AOT vocabulary and matching FP16, Q8_0, or Q4_K_M weights.
 
 ### 1. Build Qwen Backends
 
 ```bash
-git clone https://github.com/skypepolus/moirae.git
-cd moirae
+git clone --recurse-submodules https://github.com/skypepolus/myth-of-er.git
+cd myth-of-er/moirae
 make qwen_all
 # Or build either backend independently:
 make qwen_backend_fp16
@@ -593,11 +606,16 @@ plain `make` uses them:
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
 | Qwen3.8-27B | 1.0 | 0.95 | 20 |
 | Qwen3.5-27B | 0.6 | 0.95 | 20 |
+| Devstral 2 123B | 0.15 | 1 (off) | 0 (off) |
 | Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
+| Mamba-Codestral | 0 (greedy) | off | off |
+| Zamba2 / Jamba | 0 (greedy through the Granite-H engine) | off | off |
 | BitNet b1.58 2B | 0.6 | 0.9 | off |
 | Falcon3 10B 1.58bit | 0 (greedy; it publishes no settings) | off | off |
+| RWKV-7 | 0 (hard-coded greedy) | N/A | N/A |
 
-Override any of them through `make`; the rest keep their defaults:
+Override any sampler-based value through `make`; the rest keep their defaults.
+RWKV-7 remains hard-coded greedy:
 
 ```sh
 make kanana_all SAMPLING="-DMOIRAE_TEMPERATURE=0.8 -DMOIRAE_SEED=7"
@@ -944,14 +962,20 @@ The prompt is `<s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT][INST]user[/INST]` with the 
 default system prompt (a coding-agent prompt) unless a system message replaces it. Generation stops
 at `</s>` (2), and the sampling default is the model's temperature 0.15.
 
+Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on
+the GPU and the rest read from disk, about two minutes per token): the 408 prompt tokens and the
+first three generated tokens match. That is all the reference evidence there is: three tokens, one
+prompt, and no long-context reference. The tokenizer (`make test_bpe_tokenizer`, 8,622 texts) and the
+chat template (against the model's own Jinja template) are checked separately.
+
 ## Qwen3.8-27B (FP16, Q4_K_M; 16K to 256K; pictures and videos)
 
 `Qwen/Qwen3.8-27B` has the Qwen3.5 architecture, which the `qwen3.5` engine implements: 64 layers, hidden size 5,120,
 three Gated DeltaNet layers (16 query/key heads and 48 value heads of 128, a 4-tap convolution) to every gated
 full-attention layer (24 query and 4 key/value heads of 256, rotary on 64 of them with the three sections of the
 multimodal rotary embedding 11, 11 and 10, theta 10^7, an output gate), MLP width 17,408 and a 248,320-token vocabulary.
-Only 16 layers keep a KV cache, 64 KiB a token; the DeltaNet state is a fixed 144 MiB, so a conversation's memory
-barely grows with its length. The sizes are compile-time constants (`include/qwen3_5_config.h`) and the converter checks
+Only 16 layers keep a KV cache, 64 KiB a token; the DeltaNet state is fixed, while the sparse attention cache grows
+linearly with context length. The sizes are compile-time constants (`include/qwen3_5_config.h`) and the converter checks
 a checkpoint against them.
 
 ```bash
@@ -978,7 +1002,8 @@ Without downloading the 54 GB checkpoint first, `../ananke/build/ananke-aot-inst
 --quantizer build/moirae_quantize` streams and converts the same files with no Python process
 (`~/.moirai/bin/ananke-aot-install` is the installed command)
 (also from the dashboard's Models tab, which shows the license first).
-**The context limit** is fixed when the engine is built, and each precision has its own. `tools/qwen_context.py` picks
+**The context limit** is fixed when the engine is built, and each precision has its own. The Makefile's shell-native
+calculation (kept in parity with the reference `tools/qwen_context.py`) picks
 the largest of 16K, 32K, 64K, 128K and 256K tokens whose KV cache (64 KiB a token) fits 75% of this Mac's memory beside
 that precision's weights and the engine's other buffers (about 0.75 GiB): on a 128 GB Mac both FP16 and Q4_K_M get 256K,
 on a 64 GB Mac Q4_K_M gets 256K and FP16 16K (it does not fit at all), on a 32 GB Mac Q4_K_M gets 128K. The KV cache is
@@ -1047,18 +1072,12 @@ quantization's usual drift. Tokenization matches the reference over 8,642 texts 
   its reasoning only after the last user message. The Qwen3.5 build's input frontend renders `--prompt` with its
   template (`QWEN35_27B_TEMPLATE=2`, the layout in `moirae_chat_templates.h`), which matches the oracles' prompts; the
   oracles are submitted as raw prompts all the same, and the gateways render the right template for each model
-  (`qwen3.5-27b` in `ananke/chat_templates.json`). Sampling defaults are its `generation_config.json` (temperature
+  (`qwen3.5-27b` in `../ananke/chat_templates.json`). Sampling defaults are its `generation_config.json` (temperature
   0.6, top-p 0.95, top-k 20).
 - The other Qwen3.5 models are not built in. The smaller dense sizes (0.8B, 2B, 4B, 9B) need their own dimensions and
   vision towers, and the three mixture-of-experts models (35B-A3B, 122B-A10B, 397B-A17B) need an expert layer, which
   the engine does not have.
 - A Q8_0 backend builds, but no Q8_0 weights or oracle exist for this model.
-
-Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on
-the GPU and the rest read from disk, about two minutes per token): the 408 prompt tokens and the
-first three generated tokens match. That is all the reference evidence there is: three tokens, one
-prompt, and no long-context reference. The tokenizer (`make test_bpe_tokenizer`, 8,622 texts) and the
-chat template (against the model's own Jinja template) are checked separately.
 
 ## Granite 4.0 H Small (Mamba2 hybrid; FP16, Q8_0, Q4_K_M; 131K)
 

@@ -74,7 +74,7 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 
 
 
-* [X] **Echo Backend Engine**:
+* [ ] **Historical echo backend (abandoned)**:
 
 
 * Receive `UDSControlFrame` over UDS in $< 3\ \mu\text{s}$.
@@ -104,7 +104,7 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 
 * **Milestone Target**: End-to-end token round-trip latency $< 15\ \mu\text{s}$.
 
-**Abandoned (superseded).** *Status: the echo harness was superseded by the real engines. There is no echo backend and no SHM ring buffers: the input frontend appends token IDs to the session's file-backed `history.tokens` (with `context.meta`) under `~/.moirae/session/<id>/` and sends a `UDSControlFrame` (`include/shm_ipc_protocol.h`) over UDS; the backend streams `UDS_CMD_ECHO_TOKEN` frames to the output frontend. `tests/test_ipc_echo.c` is an empty file and no Makefile target builds it, and `create_shared_memory()` in `shared/shm_utils.c` has no callers. The vocabulary AOT (`qwen_vocab_aot.bin`) is still produced by `ananke/tools/qwen_export/convert_vocab_aot.py` and mapped by the frontends. The latency figures were not re-measured.*
+**Abandoned (superseded).** *Status: the echo harness was superseded by the real engines. There is no echo backend and no SHM ring buffers: the input frontend appends token IDs to the session's file-backed `history.tokens` (with `context.meta`) under `~/.moirae/session/<id>/` and sends a `UDSControlFrame` (`include/shm_ipc_protocol.h`) over UDS; the backend streams `UDS_CMD_ECHO_TOKEN` frames to the output frontend. `tests/test_ipc_echo.c` is an empty file and no Makefile target builds it, and `create_shared_memory()` in `shared/shm_utils.c` has no callers. The vocabulary AOT (`qwen_vocab_aot.bin`) is still produced by `../ananke/tools/qwen_export/convert_vocab_aot.py` and mapped by the frontends. The latency figures were not re-measured.*
 
 
 
@@ -115,7 +115,7 @@ Goal: Validate complete multi-process IPC framing, zero-copy SHM ring buffers, a
 *Goal: Achieve microsecond model load times using 16 KB page-aligned read-only FP16 binaries.*
 
 * [X] **AOT FP16 Layout Compiler**:
-* Build Python compiler to export Qwen 2.5 32B ($32.76\text{B}$ parameter) weights into contiguous IEEE 754 FP16 (`half`) tensors (`ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py`, from the Safetensors checkpoint; Q8_0 and Q4_K_M files come from GGUF shards through `convert_weights_aot.py`).
+* Build Python compiler to export Qwen 2.5 32B ($32.76\text{B}$ parameter) weights into contiguous IEEE 754 FP16 (`half`) tensors (`../ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py`, from the Safetensors checkpoint; Q8_0 and Q4_K_M files come from GGUF shards through `convert_weights_aot.py`).
 * Pad each tensor start byte offset to exact 16 KB boundaries (`0x4000`).
 
 
@@ -150,13 +150,15 @@ Goal: Build a high-throughput, fragmentation-free KV cache that optimizes for si
 
 
 
-* [X] **MRU (Size 1) Session Tracking**:
+* [X] **Single-session backend tracking**:
 
 
-* Track `active_session_id` and `current_seq_len` inside the backend engine loop.
+* Track the backend's bound `session_id` and `current_seq_len` inside the engine loop.
 
 
-* Implement differential logic: bypass pre-fill for continuous identical-session tokens; trigger $O(1)$ index reset and full pre-fill when a new session ID is detected over UDS. **(Second half abandoned: see the status below.)**
+* Reuse the live session's offsets for its next prompt. Switching to another session is performed by the
+  coordinator with a separate backend process, not inside this backend. **(The original in-process MRU plan is abandoned:
+  see the status below.)**
 
 *Status: the first half is as built (`processed_history_end` and `current_seq_len` in `qwen_engine.c`; only the tokens appended since the last reply are prefilled). The second half changed: a backend is started for one session (`--session-id`), claims it with a lock, and ignores frames for any other session id, so a new session gets its own backend (started by Moirai) that prefills the session's `history.tokens` when it starts, and there is no in-process session switch to reset. The $< 10\ \mu\text{s}$ figure was not measured.*
 
@@ -229,7 +231,7 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 
 
-Goal: Enable massive agent concurrency and unbounded state retention by moving context management entirely out of the GPU backend.
+Goal: Retain dormant session state in files and let the coordinator start or resume the owning backend.
 
 *Status: built, but not in the form planned. Session state lives in files under `~/.moirae/session/<16-hex-id>/` (`context.meta`, `history.tokens`; `shared/qwen_session.c`, `tools/qwen_session_create.c`), every backend serves one session, and Moirai starts and stops backends per session.*
 
@@ -357,7 +359,7 @@ These items come from live runs of the Moirai C gateway against real models. Mos
     crashes between moving the end offset and bumping the epoch leaves a session
     the backend refuses to start; delete it, since its prompt was never sent.
 * [x] **Tokenizer regression for SentencePiece-style models (fixed)**: the
-  shared C tokenizer (`ananke/src/ananke_bpe.c`, since `d6735ee`) found a
+  shared C tokenizer (`../ananke/src/ananke_bpe.c`, since `d6735ee`) found a
   character's token with a binary search whose upper bound moved one too far
   (`high = mid - 1` on a half-open range). It skipped entries, and could read
   before the table, so Mamba-Codestral, Jamba and Zamba2 text fell back to byte
@@ -404,11 +406,11 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   The phrases a CAN uses for a prompt that is too large are now part of the protocol, because the
   gateways map them to HTTP 400 `context_length_exceeded`; every frontend's tests check them.
   * **Control-token tables.** Each frontend's `*_tokens.c` (the Qwen3.5/3.8 one included) is
-    generated by `ananke/tools/qwen_export/convert_vocab_aot.py`. `control_tokenize` returns at once
+    generated by `../ananke/tools/qwen_export/convert_vocab_aot.py`. `control_tokenize` returns at once
     for a text whose length no control token has (`control_token_lengths[]`), and `print_token`,
     which runs for every generated token, checks the table's id range and then searches the
     id-sorted table by halves instead of scanning it (Falcon3 has 2,022 entries).
-    `ananke/tests/test_control_tokens_source.py` compiles the generated C and compares it with a
+    `../ananke/tests/test_control_tokens_source.py` compiles the generated C and compares it with a
     linear reference for every id and every text length. Commit `d73ef53` regenerated the 14
     frontend sources.
 * [x] **Message length limit per model (done)**: the frontends refused any message or segment
@@ -421,7 +423,7 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   merge step is a heap, not a quadratic scan. A frontend measured 6.5 MB resident for a 1 KB
   message and 19 MB for a 300 KB one.
   Done since: a message over the limit is refused by the frontend and both gateways now answer
-  HTTP 400 `context_length_exceeded` instead of 502 (see `moirai/CHANGELOG.md`).
+  HTTP 400 `context_length_exceeded` instead of 502 (see `../moirai/CHANGELOG.md`).
 * [x] **Fixed memory in every engine (done)**: a backend works out its worst case from the
   model and reserves it once, so nothing allocates while it runs. `include/moirae_memory.h`
   has `moirae_reserve()` (anonymous, zeroed, page-aligned `mmap`) and `moirae_budget_check()`.
@@ -477,9 +479,10 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   Not changed: MiniLM and TinyRoBERTa, which are small stand-alone tools with fixed buffers.
 * [x] **Oracle runs differed on every run because the backends sampled (not an engine bug)**:
   the default builds sample with each model's recommended temperature and a new seed on every
-  start (Qwen 0.7, DeepSeek-R1 0.6, Kanana 0.6, BitNet 0.6, DeepSeek-V2 0.3, Qwen3.5/3.8 1.0 or
-  0.6 for the Qwen3.5-27B build, Granite 4.2 its own default); only the Granite-H family defaults
-  to greedy. `tests/test_greedy_oracle.py`
+  start (Qwen 0.7, DeepSeek-R1 0.6, Kanana 0.6, BitNet 0.6, DeepSeek-V2 0.3, Devstral 0.15,
+  Qwen3.5/3.8 1.0 or 0.6 for the Qwen3.5-27B build, Granite 4.2 its own default); the Granite-H
+  family, Mamba-Codestral and the other Mamba builds default to greedy, and RWKV-7 is hard-coded greedy.
+  `tests/test_greedy_oracle.py`
   compares tokens with a greedy reference, so it needs `SAMPLING=-DMOIRAE_TEMPERATURE=0`,
   which every `make test_*_oracle` target sets except `test_qwen3_5_oracle` and
   `test_qwen3_5_v35_oracle` (they are not in the Makefile's override list, so pass
@@ -501,17 +504,17 @@ These items come from live runs of the Moirai C gateway against real models. Mos
   96 tokens of `<`, `|`, `im`, `_start` where the frontend makes 26, and
   Codestral never saw `[INST]` as a token. A model that has never seen its end of
   turn as one token does not reliably produce it. The gateways now send those
-  tokens as control tokens and keep message text as text; see `moirai/CHANGELOG.md`.
+  tokens as control tokens and keep message text as text; see `../moirai/CHANGELOG.md`.
 * [ ] **Unterminated tool calls (watch)**: Granite ended a reply inside
   `<tool_call>` without `</tool_call>` (valid JSON followed by `[]}`), but only
   while the Moirai gateway was feeding a "new" session another conversation's
   transcript (fixed in Moirai). It has not recurred in 28 clean runs. Keep the
-  evaluation in `moirai/tests/e2e_granite.py` running and only investigate the
+  evaluation in `../moirai/tests/e2e_granite.py` running and only investigate the
   engine or output frontend if it returns with a clean prompt.
 * [ ] **ThreadSanitizer and fuzzing**: run the frontends and backends' shared
   state paths under TSan, and fuzz the wire parser and AOT header readers.
   (Nothing of this exists in Moirae yet. Moirai has `make tsan` and `make fuzz`, with libFuzzer
-  harnesses in `moirai/tests/fuzz/` for the BPE, RWKV and WordPiece tokenizers among others; they
+  harnesses in `../moirai/tests/fuzz/` for the BPE, RWKV and WordPiece tokenizers among others; they
   do not cover Moirae's frontends, backends, wire parser or AOT header readers.)
 * [ ] **Warm embedding process**: the MiniLM process is started for every
   history search. Evaluate a long-lived embedding session with the same

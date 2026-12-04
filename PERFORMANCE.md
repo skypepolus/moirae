@@ -46,9 +46,11 @@ tok/s. The immediately preceding single-run baselines were 9.08 and 9.62
 tok/s respectively. These short runs are indicative, not a product benchmark.
 Both optimized paths retained exact greedy IDs, 359 dispatches per token,
 and zero new Metal buffers during the measured decode after prefill (down from
-2,864 buffers across eight tokens). Reusable buffers remain resident; snapshot
-loading temporarily allocates a complete state payload to avoid partial
-mutation on failure. Peak RSS was not measured for this comparison.
+2,864 buffers across eight tokens). Reusable buffers remain resident. At that
+benchmark revision, snapshot loading temporarily allocated a complete state
+payload to avoid partial mutation on failure; the current loader validates the
+payload size and reads directly into the reserved state arrays. Peak RSS was
+not measured for this comparison.
 
 Submitting independent projections in one concurrent command buffer, and
 fusing the FFN key, ReLU-square and value projections into a second GPU

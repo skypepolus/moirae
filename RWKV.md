@@ -4,11 +4,12 @@
 
 Phases 1 to 4 are complete and Phase 5 is complete for its exit criterion; the sections below keep
 the history of each phase, followed by the original plan. Only the 1.5B checkpoint
-(`RWKV/RWKV7-1.5B-20260805`, the only entry in `ananke/tools/rwkv7_export/models.json`) is
+(`RWKV/RWKV7-1.5B-20260805`, the only entry in `../ananke/tools/rwkv7_export/models.json`) is
 supported, in FP16 and Q8_0, on Apple silicon only (Intel Macs are not supported).
 
-- Gateways: RWKV-7 is served by both Moirai gateways (managed client tools and MCP orchestration are in both). `make install`
-  installs the C gateway, which is the runtime; the Python gateway stays in the repository as the reference and the test oracle
+- Gateways: RWKV-7 is served by both Moirai gateways (managed client tools and MCP orchestration are in both). From the
+  umbrella root, `make install` installs this engine and the C gateway; a `make -C moirae install` invocation installs
+  only Moirae artifacts. The Python gateway stays in the repository as the reference and the test oracle
   (the Phase 5 Continue CLI evidence below was gathered through it; the C gateway ran the seven-turn reset check).
 - Done: converter, `RWKVAOT7` and `RWKT` formats, pinned installer, NumPy reference and oracles,
   Metal decoder, GPU forward pass and batched prefill, session tools, backend, frontends,
@@ -21,7 +22,7 @@ supported, in FP16 and Q8_0, on Apple silicon only (Intel Macs are not supported
 
 ## Phase 1 implementation status
 
-Phase 1 work is implemented under `ananke/tools/rwkv7_export/`. The product checkpoint is
+Phase 1 work is implemented under `../ananke/tools/rwkv7_export/`. The product checkpoint is
 pinned by revision and SHA-256, and the converter now validates the complete
 798-tensor native Transformers layout before emitting a deterministic FP16
 `RWKVAOT7` file. The RWKV AOT has its own versioned JSON metadata prelude for
@@ -245,10 +246,10 @@ Product integration has started:
 - `rwkv7_all` is part of `models_all`, and `make install` picks up the
   RWKV backend, frontends, kernels, and session tools through the existing
   build-tree installer.
-- `ananke/chat_templates.json` includes the native RWKV catalog entry, and
+- `../ananke/chat_templates.json` includes the native RWKV catalog entry, and
   Moirai renders system/user/assistant/tool history in the official
   role-labelled form.
-- `moirai.rwkv7.json` configures the managed `rwkv7-1.5b-fp16` model without
+- `../moirai/moirai.rwkv7.json` configures the managed `rwkv7-1.5b-fp16` model without
   moving tokenizer, tool, or workspace ownership into Moirae.
 - The compatibility matrix identifies RWKV/Continue Chat as an integration
   target; the live client evidence is at the end of this section.
@@ -344,7 +345,7 @@ Use official Apache-2.0 RWKV-7 checkpoints:
 2. **First supported product target:** `RWKV/RWKV7-1.5B-20260805`.
 3. **Follow-up scale:** `RWKV/RWKV7-2.9B-20260805`.
 
-*Status: only the 1.5B checkpoint is pinned and installable (`ananke/tools/rwkv7_export/models.json`,
+*Status: only the 1.5B checkpoint is pinned and installable (`../ananke/tools/rwkv7_export/models.json`,
 `aot_install.py`); the oracles and fixtures were captured from it. The 0.1B/0.4B fixtures and the
 2.9B model were not added.*
 
@@ -384,7 +385,7 @@ The recurrent state must:
 
 - Add a pinned RWKV checkpoint manifest with license, file, and SHA-256
   metadata.
-- Add `ananke/tools/rwkv7_export/convert_safetensors_aot.py`.
+- Add `../ananke/tools/rwkv7_export/convert_safetensors_aot.py`.
 - Validate every tensor name and shape against a versioned RWKV-7 contract.
 - Stream large shards and preserve deterministic tensor order.
 - Convert the RWKV World tokenizer into a supported shared AOT tokenizer
@@ -474,7 +475,7 @@ multiple turns and continue after a clean gateway handoff.
   - `rwkv7_q4_k_m`
   - `test_rwkv7_oracle`
 - Add Moirai example model configuration and compatibility matrix entry. *(Done:
-  `moirai/moirai.rwkv7.json`, `moirai/COMPATIBILITY.md`.)*
+  `../moirai/moirai.rwkv7.json`, `../moirai/COMPATIBILITY.md`.)*
 - Benchmark against Qwen 32B/Granite-H on equivalent local workloads,
   separating model quality, memory, TTFT, and decode throughput. *(Not done as a comparison;
   RWKV-7's prefill and decode numbers are in `PERFORMANCE.md`.)*

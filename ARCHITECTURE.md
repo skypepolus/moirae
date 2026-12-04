@@ -5,7 +5,10 @@ This document covers Moirae's engine implementation. The
 defines the cross-project boundaries.
 
 
-A multi-process, low-latency LLM inference engine written in C and Metal, designed specifically for rapid sequential execution and frontend-multiplexed orchestration on Apple Silicon (M5 Max, 128 GB UMA, 8 TB NVMe SSD).
+A multi-process, low-latency LLM inference engine written in C and Metal,
+designed for rapid sequential execution on Apple Silicon (M5 Max, 128 GB UMA,
+8 TB NVMe SSD). The coordinator starts one backend per engine session; a
+backend does not multiplex unrelated sessions.
 
 This document describes the design through its first engine, Qwen 2.5 32B.
 The later generation engines reuse the same three-process layout and session
@@ -153,21 +156,14 @@ run-specific figures, not universal throughput guarantees. Historical decode
 runs were about 7.1–7.3 tokens/s. See
 [PERFORMANCE.md](PERFORMANCE.md) for measurements and caveats.
 
-### D. Session-Aware Linear Execution (MRU Cache Size 1)
+### D. Coordinator-Managed Session Execution
 
-
-
-Each backend serves one session and retains its local KV context between prompts.
-On restart it replays the selected history into a new temporary KV cache.
-
-
-
-### E. Frontend-Orchestrated Multiplexing (Design Goal)
-
-
-
-The input frontend appends tokens to the selected session's history and submits
-a UDS control frame to that session's backend.
+Each backend is bound to one `--session-id`, takes that session's lock, and
+retains its local state between prompts. The coordinator starts or resumes the
+matching backend; session switching is a process-level operation. The input
+frontend appends tokens to that session's history and submits a UDS control
+frame. Qwen3.5/3.8 may resume validated attention/recurrent checkpoints; other
+engines replay the required history.
 
 ### F. Grouped-Query Attention
 
