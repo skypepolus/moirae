@@ -316,8 +316,11 @@ Tiled MPP attention is experimental and opt-in with
 64 tokens when Metal 4 and its threadgroup-memory requirements are available.
 Q4_K_M uses the 128-token × 32-output-column MPP tile by default. Set
 `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` to use the 64×64 fallback.
-`MOIRAE_QWEN_MAX_GEN_TOKENS` can cap generated tokens to 1-512 (default 512),
-useful for paired throughput measurements.
+`MOIRAE_QWEN_MAX_GEN_TOKENS` sets a positive 32-bit generation ceiling
+(default 8192). Every backend applying it uses the smaller of that ceiling and
+75% of the remaining model context/history capacity, leaving headroom for tool
+results and the next turn. Set a lower ceiling for paired throughput
+measurements.
 
 ### Session history and context offsets
 

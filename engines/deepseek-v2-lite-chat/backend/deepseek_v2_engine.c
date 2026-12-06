@@ -12,6 +12,7 @@
 #include "deepseek_v2_config.h"
 #include "deepseek_v2_metal.h"
 #include "deepseek_v2_weights.h"
+#include "moirae_generation_limit.h"
 /* Sampling defaults recommended for DeepSeek-V2. Override with -D; temperature 0 is greedy. */
 #ifndef MOIRAE_TEMPERATURE
 #define MOIRAE_TEMPERATURE 0.3
@@ -507,10 +508,18 @@ int main(int argc, char **argv) {
             dump_tensor(&s, "embedding", UINT32_MAX, s.hidden, 2048, sizeof(uint16_t));
             forward(&s, sequence);
         }
-        uint32_t generated = 0, limit = 512, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (limit_env && *limit_env) { char *tail; unsigned long parsed=strtoul(limit_env,&tail,10); if (!*tail && parsed && parsed<=512) limit=(uint32_t)parsed; }
+        if (moirae_parse_generation_limit(limit_env, &limit) != 0) {
+            fprintf(stderr, "[DeepSeek-V2] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; using default %u.\n",
+                    MOIRAE_DEFAULT_GENERATION_LIMIT);
+        }
+        uint64_t capacity = atomic_load(&session.metadata->history_capacity);
+        uint64_t context_remaining = DEEPSEEK_V2_CONTEXT > sequence
+            ? DEEPSEEK_V2_CONTEXT - sequence : 0;
+        uint64_t history_remaining = capacity > end ? capacity - end : 0;
+        limit = moirae_effective_generation_limit(limit, context_remaining, history_remaining);
         int out = connect_uds(output_path), eos = 0, failed = 0;
         if (out >= 0) {
             UDSControlFrame begin = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = id};

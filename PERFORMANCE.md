@@ -794,8 +794,9 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   `M < 64`.
 - Backends accept `--shutdown-on-eos` or `--shutdown-on-complete` for
   benchmark automation.
-  `MOIRAE_QWEN_MAX_GEN_TOKENS` caps generation at 1-512 tokens for controlled
-  decode measurements.
+  `MOIRAE_QWEN_MAX_GEN_TOKENS` sets the controlled decode ceiling (default
+  8192); the effective limit is also at most 75% of remaining context/history
+  headroom.
 
 ## Kernel source reorganization benchmark
 

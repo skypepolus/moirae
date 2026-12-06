@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
+#include "moirae_generation_limit.h"
 #include "moirae_memory.h"
 #include "qwen_weights.h"
 #include "qwen_precision.h"
@@ -654,21 +655,25 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         uint32_t generated_tokens = 0;
-        uint32_t max_gen_tokens = 512;
+        uint32_t max_gen_tokens = 0;
         const char* max_gen_tokens_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (max_gen_tokens_env && max_gen_tokens_env[0]) {
-            char* end = NULL;
-            unsigned long parsed = strtoul(max_gen_tokens_env, &end, 10);
-            if (!end || *end || parsed == 0 || parsed > 512) {
-                fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; expected 1-512.\n");
-                atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
-                                      memory_order_release);
-                release_session_owner(&session, backend_owner);
-                exit_status = 1;
-                goto backend_cleanup;
-            }
-            max_gen_tokens = (uint32_t)parsed;
+        if (moirae_parse_generation_limit(max_gen_tokens_env, &max_gen_tokens) != 0) {
+            fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; "
+                            "expected a positive 32-bit integer.\n");
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
+                                  memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
+        uint64_t history_capacity =
+            atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+        uint64_t context_remaining = session.metadata->context_limit > current_seq_len
+            ? session.metadata->context_limit - current_seq_len : 0;
+        uint64_t history_remaining = history_capacity > history_end
+            ? history_capacity - history_end : 0;
+        max_gen_tokens = moirae_effective_generation_limit(
+            max_gen_tokens, context_remaining, history_remaining);
 
         int out_sock = connect_uds(output_path);
         if (out_sock < 0) {

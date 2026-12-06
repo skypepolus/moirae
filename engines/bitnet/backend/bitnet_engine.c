@@ -11,6 +11,7 @@
 #include "bitnet_config.h"
 #include "bitnet_metal.h"
 #include "bitnet_weights.h"
+#include "moirae_generation_limit.h"
 /* Sampling defaults: BitNet's come from its generation_config.json; Falcon3
  * publishes none, so it decodes greedily. Override with -D; temperature 0 is greedy. */
 #if defined(BN_MODEL_BITNET_2B)
@@ -272,13 +273,17 @@ int main(int argc, char **argv) {
             /* The last chunk's command buffer is completed by next_token. */
             if (processed < end) bn_metal_wait();
         }
-        uint32_t generated = 0, limit = 512, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (limit_env && *limit_env) {
-            char *tail; unsigned long parsed = strtoul(limit_env, &tail, 10);
-            if (!*tail && parsed && parsed <= 512) limit = (uint32_t)parsed;
+        if (moirae_parse_generation_limit(limit_env, &limit) != 0) {
+            fprintf(stderr, TAG " Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; using default %u.\n",
+                    MOIRAE_DEFAULT_GENERATION_LIMIT);
         }
+        uint64_t capacity = atomic_load(&session.metadata->history_capacity);
+        uint64_t context_remaining = BN_CONTEXT > sequence ? BN_CONTEXT - sequence : 0;
+        uint64_t history_remaining = capacity > end ? capacity - end : 0;
+        limit = moirae_effective_generation_limit(limit, context_remaining, history_remaining);
         int out = connect_uds(output_path), eos = 0, failed = 0;
         if (out >= 0) {
             UDSControlFrame begin = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = id};

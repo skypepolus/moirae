@@ -35,6 +35,7 @@ SRC_QWEN = engines/qwen2.5
 SRC_DEEPSEEK = engines/deepseek-r1-distill-qwen-32b
 SRC_SHARED = shared
 ANANKE_BPE = $(ANANKE)/src/ananke_bpe.c
+GENERATION_LIMIT_HEADER = include/moirae_generation_limit.h
 QWEN_KERNEL_DIR = $(SRC_QWEN)/kernels
 DEEPSEEK_KERNEL_DIR = $(SRC_DEEPSEEK)/kernels
 Q4_CPU_PIPELINE_SOURCE_DIR = $(SRC_QWEN)/experiments/q4_cpu_weight_pipeline
@@ -87,7 +88,7 @@ Q4_K_M_GEMM_SOURCE = $(QWEN_KERNEL_DIR)/q4_k_m/qwen_gemm.metal
 	granite_all \
 	qwen_backend_q4_cpu_weight_pipeline qwen_backend_q4_k_m_k64 \
 	qwen_backend_q4_k_m_validate qwen_backend_q4_k_m_k64_validate \
-	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache \
+	test_qwen_cpu_q4_dequant test_qwen_session test_qwen_output test_qwen_kv_cache test_generation_limit \
 	qwen_session_create qwen_session_status qwen_shutdown \
 	qwen_input_frontend qwen_output_frontend qwen_kernels \
 	qwen_kernels_fp16 qwen_kernels_q8_0 install uninstall clean
@@ -357,6 +358,7 @@ $(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_backend: engines/deepseek-v2-lite-chat/backe
 		engines/deepseek-v2-lite-chat/backend/deepseek_v2_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/deepseek-v2-lite-chat/backend/metal_bridge_deepseek_v2.m \
 		include/deepseek_v2_config.h include/deepseek_v2_weights.h include/deepseek_v2_metal.h \
+		$(GENERATION_LIMIT_HEADER) \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels.metallib \
 		$(DEEPSEEK_V2_FP16_DIR)/deepseek_v2_kernels_metal4.metallib | $(DEEPSEEK_V2_FP16_DIR)
@@ -452,7 +454,7 @@ kanana_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c engines/kanana-2-30b-
 $(KANANA_FP16_DIR)/kanana_backend: engines/kanana-2-30b-a3b/backend/kanana_engine.c \
 		engines/kanana-2-30b-a3b/backend/kanana_weights.c $(SRC_SHARED)/moirae_sampler.c \
 		engines/kanana-2-30b-a3b/backend/metal_bridge_kanana.m \
-		include/kanana_config.h include/kanana_weights.h include/kanana_metal.h \
+		include/kanana_config.h include/kanana_weights.h include/kanana_metal.h $(GENERATION_LIMIT_HEADER) \
 		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
 		$(KANANA_FP16_DIR)/kanana_kernels.metallib \
 		$(KANANA_FP16_DIR)/kanana_kernels_metal4.metallib | $(KANANA_FP16_DIR)
@@ -599,7 +601,7 @@ $(Q4_K64_DIR)/qwen_kernels_metal4.metallib: $(QWEN_COMMON_KERNEL_SOURCES) \
 $(FP16_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_fp16.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(FP16_DIR)/qwen_kernels.metallib $(FP16_DIR)/qwen_kernels_metal4.metallib | $(FP16_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -609,7 +611,7 @@ $(FP16_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 $(Q8_0_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q8_0.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q8_0_DIR)/qwen_kernels.metallib $(Q8_0_DIR)/qwen_kernels_metal4.metallib | $(Q8_0_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -630,7 +632,7 @@ DEEPSEEK_CFLAGS = -DMOIRAE_MODEL_ID=\"deepseek-r1-distill-qwen-32b\" \
 $(DEEPSEEK_FP16_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
 		$(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c include/qwen_model_config.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
 		$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
 		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c -o $@
@@ -640,7 +642,7 @@ deepseek_backend_fp16: $(DEEPSEEK_FP16_DIR)/deepseek_backend
 $(DEEPSEEK_Q8_0_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
 		$(SRC_DEEPSEEK)/backend/deepseek_precision_q8_0.c include/qwen_model_config.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h $(DEEPSEEK_Q8_0_DIR)/deepseek_kernels.metallib \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) $(DEEPSEEK_Q8_0_DIR)/deepseek_kernels.metallib \
 		$(DEEPSEEK_Q8_0_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_Q8_0_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
 		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_q8_0.c -o $@
@@ -650,7 +652,7 @@ deepseek_backend_q8_0: $(DEEPSEEK_Q8_0_DIR)/deepseek_backend
 $(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend: $(DEEPSEEK_BACKEND_SOURCES) \
 		$(SRC_DEEPSEEK)/backend/deepseek_precision_q4_k_m.c include/qwen_model_config.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h $(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels.metallib \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) $(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels.metallib \
 		$(DEEPSEEK_Q4_K_M_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_Q4_K_M_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) $(LDFLAGS) \
 		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_q4_k_m.c -o $@
@@ -660,7 +662,7 @@ deepseek_backend_q4_k_m: $(DEEPSEEK_Q4_K_M_DIR)/deepseek_backend
 $(DEEPSEEK_FP16_DIR)/deepseek_backend_validate: $(DEEPSEEK_BACKEND_SOURCES) \
 		$(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c include/qwen_model_config.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) $(DEEPSEEK_FP16_DIR)/deepseek_kernels.metallib \
 		$(DEEPSEEK_FP16_DIR)/deepseek_kernels_metal4.metallib | $(DEEPSEEK_FP16_DIR)
 	$(CC) $(CFLAGS) $(DEEPSEEK_CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
 		$(DEEPSEEK_BACKEND_SOURCES) $(SRC_DEEPSEEK)/backend/deepseek_precision_fp16.c -o $@
@@ -672,7 +674,7 @@ qwen_backend_q8_0: $(Q8_0_DIR)/qwen_backend
 $(Q4_K_M_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q4_K_M_DIR)/qwen_kernels.metallib $(Q4_K_M_DIR)/qwen_kernels_metal4.metallib | $(Q4_K_M_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) \
@@ -684,7 +686,7 @@ qwen_backend_q4_k_m: $(Q4_K_M_DIR)/qwen_backend
 $(Q4_K_M_DIR)/qwen_backend_validate: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m.c include/qwen_precision.h \
 		include/metal_bridge.h include/qwen_weights.h include/shm_ipc_protocol.h \
-		include/qwen_session.h \
+		include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q4_K_M_DIR)/qwen_kernels.metallib $(Q4_K_M_DIR)/qwen_kernels_metal4.metallib | $(Q4_K_M_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
 		$(QWEN_BACKEND_SOURCES) $(SRC_QWEN)/backend/qwen_precision_q4_k_m.c \
@@ -697,7 +699,7 @@ $(Q4_CPU_PIPELINE_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(Q4_CPU_PIPELINE_SOURCE_DIR)/qwen_cpu_q4_dequant.c \
 		$(Q4_CPU_PIPELINE_SOURCE_DIR)/qwen_cpu_q4_dequant.h \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h include/qwen_session.h \
+		include/shm_ipc_protocol.h include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q4_CPU_PIPELINE_DIR)/qwen_kernels.metallib \
 		$(Q4_CPU_PIPELINE_DIR)/qwen_kernels_metal4.metallib | $(Q4_CPU_PIPELINE_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_CPU_WEIGHT_PIPELINE \
@@ -712,7 +714,7 @@ qwen_backend_q4_cpu_weight_pipeline: $(Q4_CPU_PIPELINE_DIR)/qwen_backend
 $(Q4_K64_DIR)/qwen_backend: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m_k64.c \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h include/qwen_session.h \
+		include/shm_ipc_protocol.h include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q4_K64_DIR)/qwen_kernels.metallib \
 		$(Q4_K64_DIR)/qwen_kernels_metal4.metallib | $(Q4_K64_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) \
@@ -725,7 +727,7 @@ qwen_backend_q4_k_m_k64: $(Q4_K64_DIR)/qwen_backend
 $(Q4_K64_DIR)/qwen_backend_validate: $(QWEN_BACKEND_SOURCES) \
 		$(SRC_QWEN)/backend/qwen_precision_q4_k_m_k64.c \
 		include/qwen_precision.h include/metal_bridge.h include/qwen_weights.h \
-		include/shm_ipc_protocol.h include/qwen_session.h \
+		include/shm_ipc_protocol.h include/qwen_session.h $(GENERATION_LIMIT_HEADER) \
 		$(Q4_K64_DIR)/qwen_kernels.metallib \
 		$(Q4_K64_DIR)/qwen_kernels_metal4.metallib | $(Q4_K64_DIR)
 	$(CC) $(CFLAGS) -DQWEN_Q4_K64_VALIDATION $(LDFLAGS) \
@@ -829,6 +831,7 @@ $$($(1)_$(2))/granite_kernels_metal4.metallib: $$($(1)_$(2)_SOURCES) \
 $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		include/moirae_generation_limit.h \
 		$$($(1)_$(2))/granite_kernels.metallib \
 		$$($(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_$(2))
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
@@ -1098,7 +1101,7 @@ QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
 define QWEN35_BACKEND_RULES
 $(call QWEN35_PRECISION_RULES,qwen3_5_27b,QWEN35_27B,$(1),$(QWEN35_27B_DIR))
 $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c \
-		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h \
+		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h \
 		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
 		$$(SAMPLING_STAMP)
 	@echo "[$$(QWEN35_27B_MODEL)] $(1): context limit $$(QWEN35_27B_CONTEXT_$(1)) tokens (QWEN35_27B_CONTEXT=N sets it)"
@@ -1197,6 +1200,7 @@ $$($(1)_FP16)/granite_h_kernels_metal4.metallib: $$(GRANITE_H_KERNEL_DEPS) | $$(
 
 $$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) include/mamba_checkpoint.h \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		include/moirae_generation_limit.h \
 		$$($(1)_FP16)/granite_h_kernels.metallib \
 		$$($(1)_FP16)/granite_h_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
@@ -1320,6 +1324,7 @@ $$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include
 
 $$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
+		include/moirae_generation_limit.h \
 		$$($(1)_FP16)/$(1)_kernels.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(BITNET_BACKEND_SOURCES) -o $$@
 
@@ -1373,6 +1378,11 @@ test_sampler: tests/test_sampler.c $(SRC_SHARED)/moirae_sampler.c include/moirae
 	build/test_sampler
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=-1 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
 	! $(CC) $(SAMPLER_TEST_CFLAGS) -DMOIRAE_TEMPERATURE=1 -DMOIRAE_TOP_P=0 -fsyntax-only $(SRC_SHARED)/moirae_sampler.c 2>/dev/null
+
+test_generation_limit: tests/test_generation_limit.c include/moirae_generation_limit.h
+	mkdir -p build
+	$(CC) $(CFLAGS) tests/test_generation_limit.c -o build/test_generation_limit
+	build/test_generation_limit
 
 # The oracles are greedy, so these targets rebuild the backends without sampling.
 # Every model's binaries, and every oracle test in one run: one line per model
@@ -1531,7 +1541,7 @@ clean:
 	rm -rf $(RWKV7_BUILD_DIR)
 	rm -rf build/qwen3.8-27b build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
 		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
-	rm -f build/bpe_tokenize_cli build/test_sampler build/moirae_quantize $(SAMPLING_STAMP)
+	rm -f build/bpe_tokenize_cli build/test_sampler build/test_generation_limit build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
 		$(BUILD_DIR)/qwen_shutdown $(BUILD_DIR)/test_qwen_kv_cache $(BUILD_DIR)/qwen_session_status
