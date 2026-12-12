@@ -88,10 +88,13 @@ void* map_persistent_kv_cache(const char* path, size_t size, int* reused) {
 }
 
 void* create_shared_memory(const char* name, size_t size, int* fd_out) {
-    int fd = shm_open(name, O_CREAT | O_RDWR, 0666);
+    int fd = shm_open(name, O_CREAT | O_RDWR, 0600);
     if (fd < 0) {
         perror("shm_open failed");
         return NULL;
+    }
+    if (fchmod(fd, 0600) == -1) {
+        fprintf(stderr, "[KV] fchmod failed; shared memory may keep a wider mode\n");
     }
     
     size_t aligned_size = (size + PAGE_SIZE_BYTES - 1) & ~(PAGE_SIZE_BYTES - 1);
