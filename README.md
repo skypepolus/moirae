@@ -312,9 +312,10 @@ testing. Q8_0 stages dequantized weights by default; set
 `MOIRAE_QWEN_Q8_WEIGHT_STATIONARY=1` to use the experimental 128-token ×
 32-output-column prefill tile.
 `MOIRAE_QWEN_DISABLE_METAL4=1` forces the legacy GEMM path.
-Tiled MPP attention is experimental and opt-in with
-`MOIRAE_QWEN_MPP_ATTENTION=1`; it is used only for prefill batches of at least
+Granite 4.2 uses tiled MPP attention by default for prefill batches of at least
 64 tokens when Metal 4 and its threadgroup-memory requirements are available.
+Set `MOIRAE_QWEN_MPP_ATTENTION=0` to force the legacy SIMD attention path;
+other dense models may opt in with `MOIRAE_QWEN_MPP_ATTENTION=1`.
 Q4_K_M uses the 128-token × 32-output-column MPP tile by default. Set
 `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` to use the 64×64 fallback.
 `MOIRAE_QWEN_MAX_GEN_TOKENS` sets a positive 32-bit generation ceiling

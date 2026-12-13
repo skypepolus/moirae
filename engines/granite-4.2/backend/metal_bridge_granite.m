@@ -387,13 +387,18 @@ void metal_dispatch_causal_gqa_batched_split(
 ) {
     ensure_encoder();
     const char* mpp_attention_setting = getenv("MOIRAE_QWEN_MPP_ATTENTION");
+    BOOL mpp_attention_default = NO;
+#if defined(GRANITE_8B) || defined(GRANITE_30B)
+    mpp_attention_default = YES;
+#endif
     const NSUInteger mpp_attention_shared_memory_size = 28 * 1024;
     BOOL use_mpp_attention = pso_causal_gqa_batched_metal4 != nil &&
                              M >= 64 &&
                              mpp_attention_shared_memory_size <=
                                  device.maxThreadgroupMemoryLength &&
-                             mpp_attention_setting &&
-                             strcmp(mpp_attention_setting, "1") == 0;
+                             (mpp_attention_setting
+                                  ? strcmp(mpp_attention_setting, "1") == 0
+                                  : mpp_attention_default);
     static BOOL logged_attention_dispatch = NO;
     if (!logged_attention_dispatch) {
         NSLog(@"[Metal Bridge] Batched attention dispatch: %@ (M=%u)",
@@ -779,7 +784,8 @@ void metal_dispatch_linear_gqa_split(void* attn_out, void* q_heads, void* key_po
     metal_barrier();
     ensure_encoder();
 
-    // Pass 3: weighted value sum.
+    // Pass 3: one SIMD group reads each V head once and updates all Q heads
+    // in that GQA group.
     [active_encoder setComputePipelineState:pso_gqa_values];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
     [active_encoder setBuffer:gqa_scores offset:0 atIndex:1];
@@ -787,8 +793,13 @@ void metal_dispatch_linear_gqa_split(void* attn_out, void* q_heads, void* key_po
     [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
+#if defined(GRANITE_8B) || defined(GRANITE_30B)
+    [active_encoder dispatchThreadgroups:MTLSizeMake(32, GRANITE_KV_HEADS, 1)
+                   threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+#else
     [active_encoder dispatchThreadgroups:MTLSizeMake(32, GRANITE_HEADS, 1)
                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+#endif
 }
 
 void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N) {

@@ -217,9 +217,9 @@ Goal: Implement high-throughput inference kernels written in Metal Shading Langu
 
 * On an M5 Max, a 418-token prompt measured a 306.36 tok/s median with direct MPP weight reads versus 205.88 tok/s with staged weights (1.49×). This is an exploratory result with a slow staged outlier; rerun under controlled thermal conditions before treating the exact gain as stable.
 
-* [X] **Tiled MPP Attention (opt-in, experimental)**:
+* [X] **Tiled MPP Attention (Granite default, experimental elsewhere)**:
 
-* Replace serial per-query key traversal during prefill with tiled QKᵀ/PV products and online softmax, preserving causal masking and the legacy fallback. Implemented as `qwen_causal_gqa_batched_metal4`; it runs only with `MOIRAE_QWEN_MPP_ATTENTION=1` for prefill batches of at least 64 tokens, because the measured prefill gain was about 1.3% (183.97 to 186.37 tok/s), within run variation.
+* Replace serial per-query key traversal during prefill with tiled QKᵀ/PV products and online softmax, preserving causal masking and the legacy fallback. Implemented as `qwen_causal_gqa_batched_metal4`. It is now the default for Granite 4.2 on supporting Metal 4 devices, for prefill batches of at least 64 tokens; other dense engines retain the explicit `MOIRAE_QWEN_MPP_ATTENTION=1` opt-in.
 
 * [ ] **Controlled Performance Suite**:
 

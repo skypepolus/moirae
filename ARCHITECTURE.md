@@ -167,13 +167,15 @@ engines replay the required history.
 
 ### F. Grouped-Query Attention
 
-The Qwen 2.5 32B configuration uses 40 query heads, 8 KV heads, and a head
-dimension of 128. Decode and batched attention use one 32-thread SIMD group per
-query head, with each lane handling four dimensions. This avoids shared-memory
-reductions and per-key threadgroup barriers. The legacy batched kernel still
-traverses visible keys serially; the Metal 4 path also has an opt-in tiled MPP
-implementation, `qwen_causal_gqa_batched_metal4`, selected by
-`MOIRAE_QWEN_MPP_ATTENTION=1`.
+The dense Granite 4.2 configurations use 8 KV heads and a head dimension of
+128. Decode uses one 32-thread SIMD group per KV head and four output
+dimensions. Each group reads a V-cache entry once, then applies it to every
+query head in that GQA group before reducing. This avoids re-reading the same
+V head for every Granite query head; other dense engines retain their existing
+per-query-head value path. The legacy batched kernel still traverses visible
+keys serially; Granite 4.2 defaults to the tiled Metal 4 implementation
+`qwen_causal_gqa_batched_metal4` for batches of at least 64 tokens when the
+device supports it. `MOIRAE_QWEN_MPP_ATTENTION=0` forces the legacy path.
 
 ## 4. Session History and IPC Protocol
 

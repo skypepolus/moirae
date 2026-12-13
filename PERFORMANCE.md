@@ -623,7 +623,7 @@ threadgroups or require more accumulation storage. The 128 × 32 benchmark
 above is therefore a reuse-versus-tiling experiment, not evidence that each
 weight is fetched from DRAM exactly once.
 
-### Tiled MPP attention (experimental)
+### Tiled MPP attention
 
 An opt-in Metal 4 attention kernel uses MPP for tiled QKᵀ and PV products with
 online softmax and causal masking. On the M5 Max, interleaved baseline and
@@ -636,9 +636,17 @@ tokens gave these medians after one warm-up and five measured runs per variant:
 | Tiled MPP | 186.37 | 4,614 | 10.64 |
 
 The measured prefill gain was about 1.3%, small enough to be within run
-variation. Generated text matched for the checked runs. The prototype remains
-opt-in with `MOIRAE_QWEN_MPP_ATTENTION=1`; it requires a 28 KiB threadgroup
-allocation and otherwise falls back to the existing attention kernel.
+variation. Generated text matched for the checked runs. The other dense engines
+retain the opt-in `MOIRAE_QWEN_MPP_ATTENTION=1` path for this reason.
+
+Granite 4.2 is now measured on its own profile rather than using the older
+generic result. On a 1,448-token Granite 30B Q4_K_M prompt, three alternating
+fresh-backend trials after one warm-up gave a 310.23 tok/s median for the
+legacy attention path and 345.40 tok/s for tiled MPP (+11.3%). Median TTFT fell
+from 4,667.5 ms to 4,192.3 ms. Granite therefore selects MPP attention by
+default on a supporting Metal 4 device; `MOIRAE_QWEN_MPP_ATTENTION=0` restores
+the legacy path. Both paths matched the pre-change token streams on all five
+installed Granite 30B oracle cases.
 
 ### Q4_K_M decode GEMV
 
@@ -709,6 +717,21 @@ On a 269-token prompt, three-run medians versus the prior MPP baseline were:
 
 These were separate-run comparisons, so the modest gains are indicative.
 
+Granite's decode value pass was then changed from one SIMD group per query
+head to one SIMD group per KV head. The group reads each V-cache value vector
+once and updates all four Granite query heads that share it. On the 30B
+Q4_K_M 512K profile, otherwise identical runs measured:
+
+| Active context | Decode before | Decode after | Change |
+| ---: | ---: | ---: | ---: |
+| 1,448 | 19.70 tok/s | 20.30 tok/s | +3% |
+| 31,621 | 7.20 tok/s | 9.64 tok/s | +34% |
+| 63,213 | 3.98 tok/s | 5.16 tok/s | +30% |
+
+The output was identical to the pre-change baseline for all five installed
+Granite 30B oracles. The gain grows with context because the optimized path
+removes three redundant reads of every V-cache entry per KV head.
+
 ### Tile-size experiment
 
 Repeated tests showed that widening the legacy prefill tile from 32×32 to
@@ -762,16 +785,16 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
 
 ## Optimization priorities
 
-1. **Profile and tune tiled MPP attention.** The opt-in prototype shows only a
-   modest gain on an 860-token prompt. Measure longer prompts and attention
-   time directly before considering enabling it by default.
+1. **Tune Granite MPP attention by prompt shape.** The default now wins on the
+   measured Granite 30B prompt, but thresholds and tile dimensions should be
+   checked at 64, 128, 256, 512, 1,024 and 2,048 tokens.
 2. **Tune by prompt size and precision.** Benchmark MPP thresholds, tile sizes,
    and direct-versus-staged operands at several prompt lengths (for example
    128, 256, 512, 1,024, and 2,048 tokens). Keep the legacy path for shapes or
    devices where it wins.
 3. **Keep decode bandwidth-focused.** Investigate weight/KV-cache traffic and
-   fusion for the single-token path rather than expecting MPP GEMM alone to
-   accelerate decode.
+   fusion for the single-token path. Shared GQA V reads help, but Q8/Q4 K/V
+   cache quantization is now the larger remaining long-context opportunity.
 4. **Treat Q8_0 separately.** Its per-block scales and dequantization mean the
    FP16 direct-read result does not imply the same gain. Measure Q8_0-specific
    MPP layouts and fused dequantization before changing its current path.
@@ -789,9 +812,9 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   batches and unsupported devices use legacy SIMD-group GEMM.
 - Q4_K_M uses the 128×32 MPP tile by default; set
   `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` for the 64×64 fallback.
-- Tiled MPP attention is experimental, opt-in with
-  `MOIRAE_QWEN_MPP_ATTENTION=1`, and falls back when unavailable or when
-  `M < 64`.
+- Granite 4.2 uses tiled MPP attention by default when Metal 4 supports it and
+  `M >= 64`; `MOIRAE_QWEN_MPP_ATTENTION=0` selects the legacy path. The other
+  dense engines opt in with `MOIRAE_QWEN_MPP_ATTENTION=1`.
 - Backends accept `--shutdown-on-eos` or `--shutdown-on-complete` for
   benchmark automation.
   `MOIRAE_QWEN_MAX_GEN_TOKENS` sets the controlled decode ceiling (default

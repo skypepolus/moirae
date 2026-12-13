@@ -205,8 +205,9 @@ kernel void qwen_gqa_decode_softmax(
     for (uint t = lane; t < seq_len; t += 32) row[t] *= inv;
 }
 
-// Pass 3: one SIMD group per (query head, four value dimensions) splits the
-// cached tokens across its lanes.
+// Pass 3: one SIMD group per (KV head, four value dimensions) splits the
+// cached tokens across its lanes. It reads each value vector once and applies
+// it to every query head in the KV head's GQA group.
 kernel void qwen_gqa_decode_values(
     device half*                 attn_out     [[buffer(0)]], // [40, 128]
     device const float*          scores       [[buffer(1)]],
@@ -218,6 +219,37 @@ kernel void qwen_gqa_decode_values(
     uint                         lane         [[thread_index_in_threadgroup]]
 ) {
     uint chunk = tg_pos.x;
+#if defined(GRANITE_8B) || defined(GRANITE_30B)
+    uint kv_head_idx = tg_pos.y;
+    if (chunk >= 32 || kv_head_idx >= GRANITE_KV_HEADS) return;
+
+    ulong layer_stride = (ulong)max_seq_len * 1024;
+    device const half* value = values + (ulong)layer_idx * layer_stride +
+                               kv_head_idx * 128 + chunk * 4;
+
+    float4 accum[GRANITE_GROUP];
+    for (uint group_head = 0; group_head < GRANITE_GROUP; ++group_head)
+        accum[group_head] = float4(0.0f);
+    for (uint t = lane; t < seq_len; t += 32) {
+        float4 cached_value = float4(
+            *(device const half4*)(value + (ulong)t * 1024));
+        for (uint group_head = 0; group_head < GRANITE_GROUP; ++group_head) {
+            device const float* row = scores +
+                (ulong)(kv_head_idx * GRANITE_GROUP + group_head) * max_seq_len;
+            accum[group_head] += row[t] * cached_value;
+        }
+    }
+    for (uint group_head = 0; group_head < GRANITE_GROUP; ++group_head) {
+        float4 total = float4(
+            simd_sum(accum[group_head].x), simd_sum(accum[group_head].y),
+            simd_sum(accum[group_head].z), simd_sum(accum[group_head].w));
+        if (lane == 0) {
+            uint head_idx = kv_head_idx * GRANITE_GROUP + group_head;
+            *(device half4*)(attn_out + head_idx * 128 + chunk * 4) =
+                half4(total);
+        }
+    }
+#else
     uint head_idx = tg_pos.y;
     if (chunk >= 32 || head_idx >= GRANITE_HEADS) return;
 
@@ -230,10 +262,13 @@ kernel void qwen_gqa_decode_values(
     for (uint t = lane; t < seq_len; t += 32) {
         accum += row[t] * float4(*(device const half4*)(value + (ulong)t * 1024));
     }
-    accum = float4(simd_sum(accum.x), simd_sum(accum.y), simd_sum(accum.z), simd_sum(accum.w));
+    accum = float4(
+        simd_sum(accum.x), simd_sum(accum.y),
+        simd_sum(accum.z), simd_sum(accum.w));
     if (lane == 0) {
         *(device half4*)(attn_out + head_idx * 128 + chunk * 4) = half4(accum);
     }
+#endif
 }
 
 // ==============================================================================
