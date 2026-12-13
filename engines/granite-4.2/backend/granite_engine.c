@@ -131,7 +131,8 @@ typedef struct {
     void* batched_down;
 
     void* mtl_weights_buffer;
-    void* kv_metal_buffer;
+    void* key_metal_buffer;
+    void* value_metal_buffer;
     const QwenModelWeights* model_weights;
 } QwenForwardState;
 
@@ -170,12 +171,14 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
 
         // 2. RoPE & KV Cache Appending: operates in-place on Q/K and appends to KV pool
         metal_dispatch_rope_batched(s->batched_q, s->batched_k, rope_start_pos, GRANITE_HEADS, GRANITE_KV_HEADS, GRANITE_ROPE_THETA, M);
-        metal_dispatch_kv_append_batched(s->kv_metal_buffer, s->batched_k, s->batched_v,
-                                         l, kv_start_seq_len, MOIRAE_CONTEXT_LIMIT, GRANITE_KV_HEADS, M);
+        metal_dispatch_kv_append_batched_split(
+            s->key_metal_buffer, s->value_metal_buffer, s->batched_k, s->batched_v,
+            l, kv_start_seq_len, MOIRAE_ACTIVE_CONTEXT_LIMIT, GRANITE_KV_HEADS, M);
 
         // 3. Batched Causal Attention: reads Q and KV pool, writes batched_attn_out
-        metal_dispatch_causal_gqa_batched(s->batched_attn_out, s->batched_q, s->kv_metal_buffer,
-                                          l, kv_start_seq_len, MOIRAE_CONTEXT_LIMIT, M);
+        metal_dispatch_causal_gqa_batched_split(
+            s->batched_attn_out, s->batched_q, s->key_metal_buffer, s->value_metal_buffer,
+            l, kv_start_seq_len, MOIRAE_ACTIVE_CONTEXT_LIMIT, M);
 
         // 4. Output Projection: M x GRANITE_HIDDEN -> M x GRANITE_HIDDEN
         metal_dispatch_gemm_batched(s->batched_proj_out, s->batched_attn_out, s->mtl_weights_buffer,
@@ -228,11 +231,15 @@ static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq
         metal_barrier();
 
         metal_dispatch_rope(s->q_buf, s->k_buf, rope_position, GRANITE_HEADS, GRANITE_KV_HEADS, GRANITE_ROPE_THETA);
-        metal_dispatch_kv_append(s->kv_metal_buffer, s->k_buf, s->v_buf, l, current_seq_len, MOIRAE_CONTEXT_LIMIT, GRANITE_KV_HEADS);
+        metal_dispatch_kv_append_split(
+            s->key_metal_buffer, s->value_metal_buffer, s->k_buf, s->v_buf,
+            l, current_seq_len, MOIRAE_ACTIVE_CONTEXT_LIMIT, GRANITE_KV_HEADS);
         metal_barrier();
 
         // 2. Attention and Out Projection
-        metal_dispatch_linear_gqa(s->attn_out, s->q_buf, s->kv_metal_buffer, l, current_seq_len + 1, MOIRAE_CONTEXT_LIMIT);
+        metal_dispatch_linear_gqa_split(
+            s->attn_out, s->q_buf, s->key_metal_buffer, s->value_metal_buffer,
+            l, current_seq_len + 1, MOIRAE_ACTIVE_CONTEXT_LIMIT);
         metal_barrier();
 
         metal_dispatch_gemv_offset(s->proj_out, s->attn_out, 0, s->mtl_weights_buffer, lw->wo.offset, GRANITE_HIDDEN, GRANITE_HIDDEN, 
@@ -437,9 +444,11 @@ int main(int argc, char** argv) {
            model_weights.layers[GRANITE_LAYERS - 1].w_down.offset,
            (model_weights.layers[GRANITE_LAYERS - 1].w_down.offset % 16384 == 0) ? "YES" : "NO");
 
-    // 4. Map monolithic KV cache pool. Session token history is file-backed.
-    // Monolithic linear KV cache: layers * KV width * FP16 * K/V.
-    size_t kv_pool_size = (size_t)MOIRAE_CONTEXT_LIMIT * GRANITE_LAYERS * GRANITE_KV_WIDTH * sizeof(uint16_t) * 2;
+    // 4. Map one sparse file as separate key and value buffers.
+    size_t kv_pool_size =
+        (size_t)MOIRAE_ACTIVE_CONTEXT_LIMIT * GRANITE_LAYERS * GRANITE_KV_WIDTH *
+        sizeof(uint16_t) * 2;
+    size_t kv_pool_half_size = kv_pool_size / 2;
     if (prepare_temp_kv_cache_path(active_session_id, kv_path, sizeof(kv_path)) != 0 ||
         qwen_session_set_backend_info(&session, (uint32_t)getpid(), kv_path) != 0) {
         return 1;
@@ -450,12 +459,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    fstate.kv_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_size);
-    if (!fstate.kv_metal_buffer) {
-        fprintf(stderr, "[Backend] Failed to bind KV Metal buffer.\n");
+    fstate.key_metal_buffer = metal_bind_buffer_no_copy(shm_kv_ptr, kv_pool_half_size);
+    fstate.value_metal_buffer =
+        metal_bind_buffer_no_copy((uint8_t*)shm_kv_ptr + kv_pool_half_size, kv_pool_half_size);
+    if (!fstate.key_metal_buffer || !fstate.value_metal_buffer) {
+        fprintf(stderr, "[Backend] Failed to bind split key/value Metal buffers.\n");
         return 1;
     }
-    printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
+    printf("[Backend] Bound split key/value cache to Metal: %.2f GB each, %.2f GB total; "
+           "%u tokens may be active of a %u-token managed context.\n",
+           (double)kv_pool_half_size / (1024 * 1024 * 1024),
+           (double)kv_pool_size / (1024 * 1024 * 1024),
+           (unsigned)MOIRAE_ACTIVE_CONTEXT_LIMIT,
+           (unsigned)MOIRAE_CONTEXT_LIMIT);
 
 	// 5. Allocate Dynamic Activation Buffers in Metal Device Memory
 	fstate.hidden_state     = metal_allocate_buffer(GRANITE_HIDDEN * sizeof(uint16_t));
@@ -497,10 +513,23 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
         return 1;
     }
-    if (metal_reserve(MOIRAE_CONTEXT_LIMIT) != 0 ||
+    if (metal_reserve(MOIRAE_ACTIVE_CONTEXT_LIMIT) != 0 ||
         moirae_budget_check("Backend", weights_size,
                             kv_pool_size + metal_reserved_bytes()) != 0) {
         return 1;
+    }
+    uint32_t prefill_chunk_limit = MOIRAE_PREFILL_CHUNK_LIMIT;
+    const char* prefill_chunk = getenv("MOIRAE_GRANITE_PREFILL_CHUNK");
+    if (prefill_chunk && *prefill_chunk) {
+        char* end = NULL;
+        unsigned long parsed = strtoul(prefill_chunk, &end, 10);
+        if (!*end && parsed >= 1 && parsed <= MOIRAE_PREFILL_CHUNK_LIMIT)
+            prefill_chunk_limit = (uint32_t)parsed;
+        else {
+            fprintf(stderr, "[Backend] Invalid MOIRAE_GRANITE_PREFILL_CHUNK; expected 1-%u.\n",
+                    (unsigned)MOIRAE_PREFILL_CHUNK_LIMIT);
+            return 1;
+        }
     }
 
     // 6. Active session state; absolute history positions are separate from local KV slots.
@@ -571,7 +600,7 @@ int main(int argc, char** argv) {
         uint64_t history_end =
             atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
         if (frame.token_count == 0 ||
-            context_start_offset > UINT64_MAX - session.metadata->context_limit ||
+            context_start_offset > UINT64_MAX - MOIRAE_ACTIVE_CONTEXT_LIMIT ||
             metadata_start != context_start_offset ||
             frame.history_offset > UINT64_MAX - frame.token_count ||
             frame.history_offset < processed_history_end ||
@@ -588,7 +617,7 @@ int main(int argc, char** argv) {
         }
 
         uint64_t context_limit_end =
-            context_start_offset + session.metadata->context_limit;
+            context_start_offset + MOIRAE_ACTIVE_CONTEXT_LIMIT;
         uint64_t prefill_end = history_end < context_limit_end ? history_end : context_limit_end;
         uint64_t prefill_start = processed_history_end;
         uint64_t prefill_token_count = prefill_end - prefill_start;
@@ -598,8 +627,8 @@ int main(int argc, char** argv) {
 
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
-            if (chunk_tokens > MOIRAE_PREFILL_CHUNK_LIMIT) {
-                chunk_tokens = MOIRAE_PREFILL_CHUNK_LIMIT;
+            if (chunk_tokens > prefill_chunk_limit) {
+                chunk_tokens = prefill_chunk_limit;
             }
             uint64_t absolute_position = processed_history_end;
 
@@ -635,7 +664,7 @@ int main(int argc, char** argv) {
             }
 
             if (processed_history_end == prefill_end &&
-                current_seq_len < session.metadata->context_limit) {
+                current_seq_len < MOIRAE_ACTIVE_CONTEXT_LIMIT) {
                 if (chunk_tokens == 1) {
                     next_token = sample_next_token(&fstate, logits, out_token_id,
                                                    &session.tokens[context_start_offset],
@@ -690,8 +719,8 @@ int main(int argc, char** argv) {
         }
         uint64_t history_capacity =
             atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
-        uint64_t context_remaining = session.metadata->context_limit > current_seq_len
-            ? session.metadata->context_limit - current_seq_len : 0;
+        uint64_t context_remaining = MOIRAE_ACTIVE_CONTEXT_LIMIT > current_seq_len
+            ? MOIRAE_ACTIVE_CONTEXT_LIMIT - current_seq_len : 0;
         uint64_t history_remaining = history_capacity > history_end
             ? history_capacity - history_end : 0;
         max_gen_tokens = moirae_effective_generation_limit(
@@ -707,7 +736,7 @@ int main(int argc, char** argv) {
 
         double decode_start = get_time_sec();
         uint32_t final_status = QWEN_SESSION_READY;
-        if (current_seq_len >= session.metadata->context_limit ||
+        if (current_seq_len >= MOIRAE_ACTIVE_CONTEXT_LIMIT ||
             history_end > context_limit_end) {
             final_status = QWEN_SESSION_CONTEXT_FULL;
             has_next_token = 0;
@@ -725,12 +754,12 @@ int main(int argc, char** argv) {
                 atomic_load_explicit(&session.metadata->end_offset, memory_order_acquire);
             uint64_t capacity =
                 atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
-            if (current_seq_len >= session.metadata->context_limit) {
+            if (current_seq_len >= MOIRAE_ACTIVE_CONTEXT_LIMIT) {
                 final_status = QWEN_SESSION_CONTEXT_FULL;
                 break;
             }
             if (output_offset >= capacity ||
-                output_offset - context_start_offset >= session.metadata->context_limit) {
+                output_offset - context_start_offset >= MOIRAE_ACTIVE_CONTEXT_LIMIT) {
                 final_status = output_offset >= capacity ? QWEN_SESSION_HISTORY_FULL
                                                          : QWEN_SESSION_CONTEXT_FULL;
                 break;
@@ -764,7 +793,7 @@ int main(int argc, char** argv) {
             processed_history_end = output_offset + 1;
             generated_tokens++;
 
-            if (current_seq_len >= session.metadata->context_limit) {
+            if (current_seq_len >= MOIRAE_ACTIVE_CONTEXT_LIMIT) {
                 final_status = QWEN_SESSION_CONTEXT_FULL;
                 break;
             }

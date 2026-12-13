@@ -43,7 +43,7 @@ uint32_t decimal_tokenize(const char* text, int text_len) {
 /* Appends the token of a template segment; an unknown name (0) adds nothing. False when the array is full. */
 static int add_template_token(uint32_t* ids, int* count, uint32_t id) {
     if (id == 0) return 1;
-    if (*count >= QWEN_SESSION_CONTEXT_LIMIT) return 0;
+    if (*count >= MOIRAE_ACTIVE_CONTEXT_LIMIT) return 0;
     ids[(*count)++] = id;
     return 1;
 }
@@ -148,7 +148,7 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     formatted_prompt_len += (int)user_length - 1;
 
     // 3. Tokenize Formatted Prompt
-    static uint32_t token_ids[QWEN_SESSION_CONTEXT_LIMIT];
+    static uint32_t token_ids[MOIRAE_ACTIVE_CONTEXT_LIMIT];
 	char state = SOH;
 	int token_count = 0;
 	int i;
@@ -172,7 +172,7 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 					{
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
-						                                QWEN_SESSION_CONTEXT_LIMIT - token_count,
+						                                MOIRAE_ACTIVE_CONTEXT_LIMIT - token_count,
 						                                vocabulary->work, vocabulary->work_size);
 						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;
@@ -200,7 +200,7 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
 				{
 						int added = moirae_bpe_tokenize(vocab_map, vocab_size, text, text_len,
 						                                token_ids + token_count,
-						                                QWEN_SESSION_CONTEXT_LIMIT - token_count,
+						                                MOIRAE_ACTIVE_CONTEXT_LIMIT - token_count,
 						                                vocabulary->work, vocabulary->work_size);
 						if (added < 0) return SUBMIT_REJECTED;
 						token_count += added;

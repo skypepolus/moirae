@@ -44,7 +44,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: the 18 generation models listed under [Supported models](#supported-models)
+* **Current Targets**: the 19 generation profiles listed under [Supported models](#supported-models)
 
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
@@ -122,6 +122,7 @@ all five native greedy oracle cases.
 | DeepSeek-R1-Distill-Qwen-32B | dense GQA | `deepseek-r1-distill-qwen-32b` | `deepseek_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 8B | dense GQA | `granite-4.2` | `granite_8b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Granite 4.2 30B Extended | dense GQA, split file-backed K/V | `granite-4.2` | `granite_30b_512k_q4_k_m` | Q4_K_M | 512K managed; 278,528 active |
 | DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
 | Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
 | Devstral 2 123B | dense GQA, YaRN | `granite-4.2` | `devstral_123b_all` | Q4_K_M | 64K (build option) |
@@ -795,7 +796,8 @@ SESSION_ID=$(./build/granite-4.2/8b/granite_session_create)
 
 For the 30B, replace `8b` with `30b` throughout; both sizes ship the same
 tokenizer, so the vocabulary file and control-token source are identical.
-`make granite_all` builds both sizes. The converter checks the configuration
+`make granite_all` builds both ordinary sizes and the 30B Extended Q4 profile.
+The converter checks the configuration
 and every tensor before writing. Set `MOIRAE_GRANITE_WEIGHTS` to use a weight
 file elsewhere.
 
@@ -821,6 +823,33 @@ make test_granite_8b_oracle    # or test_granite_30b_oracle
 IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. The steps above make FP16;
 see [Q8_0 weights](#q8_0-weights) and [Q4_K_M weights](#q4_k_m-weights) for the others.
+
+### Granite 4.2 30B Extended (512K managed context)
+
+`granite-4.2-30b-512k-q4_k_m` uses the same 30B checkpoint, tokenizer,
+vocabulary and AOT weights as the ordinary 30B profile. It has a 512K session
+history and compaction budget, but a managed conversation is compacted at
+262,144 tokens. The backend enforces a 278,528-token active ceiling so a live
+summary and one last reply have room before the model session is replaced.
+Its split K and V mappings are 34 GiB each; direct sessions that do not use the
+managed compaction configuration cannot claim a full 512K active prompt.
+
+Build the Q4 profile and install the streamed 30B assets with:
+
+```bash
+make -C moirae moirae_quantize
+~/.moirai/bin/ananke-aot-install granite-4.2-30b-512k-q4_k_m \
+  --precision q4_k_m --accept-license apache-2.0 --prefix ~/.moirae
+make -C moirae granite_30b_512k_q4_k_m
+make -C moirae install
+```
+
+`moirai --discover` gives the installed profile this compaction configuration
+automatically when the shared 30B tokenizer and vocabulary are present. The
+engine's K/V cache is split into separate 34 GiB Metal buffers, so neither
+buffer reaches the device's single-buffer limit. `make
+test_granite_30b_512k_oracle` compares the extended Q4 output token for token
+with the ordinary 30B Q4 build on every installed Granite oracle.
 
 ## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
 

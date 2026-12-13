@@ -57,6 +57,9 @@ ENGINES = {
     "granite-30b": dict(build="build/granite-4.2/30b", prefix="granite",
                         backend="build/granite-4.2/30b/{precision}/granite_backend",
                         aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "granite-30b-512k": dict(build="build/granite-4.2/30b-512k", prefix="granite",
+                             backend="build/granite-4.2/30b-512k/{precision}/granite_backend",
+                             aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
     "r1-llama-70b": dict(build="build/deepseek-r1-distill-llama-70b", prefix="r1_llama",
                          backend="build/deepseek-r1-distill-llama-70b/{precision}/r1_llama_backend",
                          aot="deepseek-r1-distill-llama-70b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
@@ -90,6 +93,7 @@ SUITE = {
     "kanana": ("fp16", "q8_0", "q4_k_m"),
     "granite-8b": ("fp16", "q8_0", "q4_k_m"),
     "granite-30b": ("fp16", "q8_0", "q4_k_m"),
+    "granite-30b-512k": ("q4_k_m",),
     "granite-h": ("fp16", "q8_0", "q4_k_m"),
     "codestral": ("fp16", "q8_0", "q4_k_m"),
     "zamba2": ("fp16", "q8_0", "q4_k_m"),
@@ -102,6 +106,7 @@ SUITE = {
     "bitnet": ("fp16",),
     "falcon3": ("fp16",),
 }
+COMPARE = {"granite-30b-512k": "granite-30b"}
 
 
 def wait_for(path, seconds):
@@ -211,7 +216,7 @@ def submit_image_prompt(frontend, session, session_id, oracle, meta, picture):
     return len(oracle["prompt_ids"])
 
 
-def run_case(oracle_path, timeout, engine, precision, weights):
+def run_case(oracle_path, timeout, engine, precision, weights, collect=False):
     oracle = np.load(oracle_path)
     meta = json.loads(Path(str(oracle_path) + ".json").read_text())
     if "user_prompt" not in meta:
@@ -282,6 +287,15 @@ def run_case(oracle_path, timeout, engine, precision, weights):
         output.terminate()
         output.wait()
 
+    if collect:
+        return {
+            "prompt": tokens[:prompt_count],
+            "actual": tokens[prompt_count:],
+            "eos": eos,
+            "seconds": seconds,
+            "ended_with_eos": meta["ended_with_eos"],
+        }
+
     name = oracle_path.name
     if tokens[:prompt_count] != expected_prompt:
         print(f"FAIL {name}: prompt tokenization differs "
@@ -309,6 +323,20 @@ def run_case(oracle_path, timeout, engine, precision, weights):
     return True
 
 
+def compare_case(oracle_path, timeout, engine, reference, precision, weights):
+    actual = run_case(oracle_path, timeout, engine, precision, weights, True)
+    baseline = run_case(oracle_path, timeout, reference, precision, weights, True)
+    if (actual["prompt"] == baseline["prompt"] and actual["actual"] == baseline["actual"]
+            and actual["eos"] == baseline["eos"]):
+        print(f"PASS {oracle_path.name}: extended profile matches the standard profile "
+              f"for {len(actual['prompt'])} prompt + {len(actual['actual'])} generated tokens")
+        return True
+    print(f"FAIL {oracle_path.name}: extended profile differs from the standard profile "
+          f"({len(actual['actual'])} vs {len(baseline['actual'])} generated tokens, "
+          f"EOS={actual['eos']} vs {baseline['eos']})")
+    return False
+
+
 def run_suite(timeout):
     """One line per engine and precision; fails only if a deciding precision does."""
     home = MOIRAE / "bin"
@@ -332,8 +360,11 @@ def run_suite(timeout):
                 print(f"{label} SKIPPED ({state})", flush=True)
                 continue
             try:
-                run = subprocess.run([sys.executable, __file__, "--engine", name, "--precision", precision,
-                                      "--timeout", str(timeout)], capture_output=True, text=True, timeout=timeout * 6)
+                command = [sys.executable, __file__, "--engine", name, "--precision", precision,
+                           "--timeout", str(timeout)]
+                if name in COMPARE:
+                    command += ["--compare-engine", COMPARE[name]]
+                run = subprocess.run(command, capture_output=True, text=True, timeout=timeout * 6)
                 lines = (run.stdout + run.stderr).splitlines()
             except subprocess.TimeoutExpired:
                 run, lines = None, ["timed out"]
@@ -366,6 +397,8 @@ def main():
                              "quantized backends are expected to diverge")
     parser.add_argument("--weights", type=Path,
                         help="AOT weight file for the engines with a weights_env (default: the installed one)")
+    parser.add_argument("--compare-engine", choices=sorted(ENGINES),
+                        help="compare generated tokens with another build instead of the FP16 oracle")
     parser.add_argument("--oracle-dir", type=Path,
                         help="default: $MOIRAE_PATH/bin/<model>/oracles (~/.moirae/bin/<model>/oracles)")
     parser.add_argument("--timeout", type=float, default=900)
@@ -377,8 +410,13 @@ def main():
     oracles = sorted(oracle_dir.glob("*.npz"))
     if not oracles:
         sys.exit(f"no oracles in {oracle_dir}; run capture_hf_oracle.py first")
-    results = [run_case(path, args.timeout, engine, args.precision, args.weights)
-               for path in oracles]
+    results = [
+        compare_case(path, args.timeout, engine, ENGINES[args.compare_engine],
+                     args.precision, args.weights)
+        if args.compare_engine else
+        run_case(path, args.timeout, engine, args.precision, args.weights)
+        for path in oracles
+    ]
     if not all(results):
         sys.exit(1)
     print(f"All {len(results)} oracle cases passed")

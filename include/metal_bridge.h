@@ -37,6 +37,11 @@ void metal_dispatch_fused_residual_rmsnorm(void* residual, void* out_norm, void*
 void metal_dispatch_rope(void* q_buf, void* k_buf, uint64_t pos, uint32_t H_q, uint32_t H_kv, float theta_base);
 void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv);
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len);
+void metal_dispatch_kv_append_split(void* key_pool, void* value_pool, void* k_buf, void* v_buf,
+                                    uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len,
+                                    uint32_t H_kv);
+void metal_dispatch_linear_gqa_split(void* attn_out, void* q_heads, void* key_pool, void* value_pool,
+                                     uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len);
 void metal_dispatch_gemv(void* y, void* x, void* W, uint32_t K, uint32_t N);
 
 void metal_dispatch_gemv_offset(
@@ -130,6 +135,29 @@ void metal_dispatch_causal_gqa_batched(
     uint32_t layer_idx, 
     uint32_t seq_len, 
     uint32_t max_seq_len, 
+    uint32_t M
+);
+
+void metal_dispatch_kv_append_batched_split(
+    void* key_pool,
+    void* value_pool,
+    void* k_buf,
+    void* v_buf,
+    uint32_t layer_idx,
+    uint32_t seq_pos,
+    uint32_t max_seq_len,
+    uint32_t H_kv,
+    uint32_t M
+);
+
+void metal_dispatch_causal_gqa_batched_split(
+    void* attn_out,
+    void* q_heads,
+    void* key_pool,
+    void* value_pool,
+    uint32_t layer_idx,
+    uint32_t seq_len,
+    uint32_t max_seq_len,
     uint32_t M
 );
 

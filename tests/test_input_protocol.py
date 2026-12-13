@@ -35,6 +35,8 @@ STX, ETX, SOH, EOT, SUB, GS, RS, US = (bytes([b]) for b in (2, 3, 1, 4, 0x1A, 0x
 FRONTENDS = [
     ("granite-4.2", BUILD / "granite-4.2/8b", "granite_input_frontend", "granite_session_create", [],
      "<|im_end|>", 100257),
+    ("granite-4.2-512k", BUILD / "granite-4.2/30b-512k", "granite_input_frontend",
+     "granite_session_create", [], "<|im_end|>", 100257),
     ("mamba-codestral", BUILD / "mamba-codestral-7b", "codestral_input_frontend", "codestral_session_create",
      [], "[INST]", 3),
     ("rwkv7", BUILD / "rwkv7", "rwkv7_input", "rwkv7_session_create",
@@ -68,6 +70,9 @@ FRONTENDS = [
 OUTPUTS = {
     "granite-4.2": ("granite_output_frontend", [], 100257, (RS + b"Hello" + SUB, GS + b"<think>" + SUB),
                     RS + b"Hello" + SUB + GS + b"<think>" + SUB),
+    "granite-4.2-512k": ("granite_output_frontend", [], 100257,
+                         (RS + b"Hello" + SUB, GS + b"<think>" + SUB),
+                         RS + b"Hello" + SUB + GS + b"<think>" + SUB),
     "mamba-codestral": ("codestral_output_frontend", [], 2, (RS + b"Hello" + SUB, GS + b"[INST]" + SUB),
                         RS + b" Hello" + SUB + GS + b"[INST]" + SUB),  # SentencePiece puts a space first
     "rwkv7": ("rwkv7_output", ["--tokenizer", str(RWKV_TOKENIZER)], 0, (RS + b"Hello" + SUB, RS + b"<tool_call>" + SUB),
@@ -96,7 +101,8 @@ ECHO_TOKEN, SHUTDOWN, ECHO_EOS, ECHO_BEGIN, ECHO_TRUNCATED, ECHO_ERROR = 0x02, 0
 
 
 # The other families take at least 16 KB (a 4,096-token context), so 12 KB of text fits all of them.
-LONG = {"granite-4.2": 300_000, "mamba-codestral": 300_000, "rwkv7": 60_000}
+LONG = {"granite-4.2": 300_000, "granite-4.2-512k": 1_200_000,
+        "mamba-codestral": 300_000, "rwkv7": 60_000}
 LONG.update({name: 12_000 for name in ("qwen2.5-32b", "qwen2.5-72b", "deepseek-r1-qwen", "deepseek-r1-llama",
                                       "deepseek-v2", "kanana", "bitnet", "falcon3", "granite-h", "zamba2", "jamba")})
 

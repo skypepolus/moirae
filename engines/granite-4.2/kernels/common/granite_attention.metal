@@ -114,17 +114,18 @@ kernel void qwen_rope(
 }
 
 // ==============================================================================
-// 3. Monolithic Linear KV Cache Ingestion
+// 3. Split Linear KV Cache Ingestion
 // ==============================================================================
 
 kernel void qwen_kv_cache_append(
-    device half*                 kv_pool      [[buffer(0)]],
-    device const half*           k_in         [[buffer(1)]], // [H_kv, 128]
-    device const half*           v_in         [[buffer(2)]], // [H_kv, 128]
-    constant uint&               layer_idx    [[buffer(3)]],
-    constant uint&               seq_pos      [[buffer(4)]],
-    constant uint&               max_seq_len  [[buffer(5)]], // 32768
-    constant uint&               H_kv         [[buffer(6)]], // 8
+    device half*                 keys         [[buffer(0)]],
+    device half*                 values       [[buffer(1)]],
+    device const half*           k_in         [[buffer(2)]], // [H_kv, 128]
+    device const half*           v_in         [[buffer(3)]], // [H_kv, 128]
+    constant uint&               layer_idx    [[buffer(4)]],
+    constant uint&               seq_pos      [[buffer(5)]],
+    constant uint&               max_seq_len  [[buffer(6)]],
+    constant uint&               H_kv         [[buffer(7)]],
     uint2                        gid          [[thread_position_in_grid]]
 ) {
     if (gid.x >= H_kv || gid.y >= 128) return;
@@ -132,14 +133,12 @@ kernel void qwen_kv_cache_append(
     constexpr ulong head_stride = 128;
     ulong seq_stride = (ulong)H_kv * head_stride;
     ulong layer_stride = (ulong)max_seq_len * seq_stride;
-    ulong total_layer_elements = GRANITE_LAYERS * layer_stride;
-
     ulong base_offset = (ulong)layer_idx * layer_stride + (ulong)seq_pos * seq_stride +
                         (ulong)gid.x * head_stride + gid.y;
     uint in_idx = gid.x * 128 + gid.y;
 
-    kv_pool[base_offset] = k_in[in_idx];
-    kv_pool[total_layer_elements + base_offset] = v_in[in_idx];
+    keys[base_offset] = k_in[in_idx];
+    values[base_offset] = v_in[in_idx];
 }
 
 // ==============================================================================
@@ -154,7 +153,7 @@ kernel void qwen_kv_cache_append(
 kernel void qwen_gqa_decode_scores(
     device float*                scores       [[buffer(0)]], // [40, max_seq_len]
     device const half*           q_heads      [[buffer(1)]], // [40, 128]
-    device const half*           kv_pool      [[buffer(2)]],
+    device const half*           keys         [[buffer(2)]],
     constant uint&               layer_idx    [[buffer(3)]],
     constant uint&               seq_len      [[buffer(4)]],
     constant uint&               max_seq_len  [[buffer(5)]],
@@ -167,7 +166,7 @@ kernel void qwen_gqa_decode_scores(
     constexpr float q_scale = GRANITE_ATTENTION_SCALE;
     ulong layer_stride = (ulong)max_seq_len * 1024;
     device const half4* key = (device const half4*)(
-        kv_pool + (ulong)layer_idx * layer_stride + (ulong)t * 1024 + kv_head * 128);
+        keys + (ulong)layer_idx * layer_stride + (ulong)t * 1024 + kv_head * 128);
     device const half4* query = (device const half4*)(q_heads + kv_head * GRANITE_GROUP * 128);
 
     float sums[GRANITE_GROUP];
@@ -211,7 +210,7 @@ kernel void qwen_gqa_decode_softmax(
 kernel void qwen_gqa_decode_values(
     device half*                 attn_out     [[buffer(0)]], // [40, 128]
     device const float*          scores       [[buffer(1)]],
-    device const half*           kv_pool      [[buffer(2)]],
+    device const half*           values       [[buffer(2)]],
     constant uint&               layer_idx    [[buffer(3)]],
     constant uint&               seq_len      [[buffer(4)]],
     constant uint&               max_seq_len  [[buffer(5)]],
@@ -223,7 +222,7 @@ kernel void qwen_gqa_decode_values(
     if (chunk >= 32 || head_idx >= GRANITE_HEADS) return;
 
     ulong layer_stride = (ulong)max_seq_len * 1024;
-    device const half* value = kv_pool + GRANITE_LAYERS * layer_stride + (ulong)layer_idx * layer_stride +
+    device const half* value = values + (ulong)layer_idx * layer_stride +
                                (head_idx / GRANITE_GROUP) * 128 + chunk * 4;
     device const float* row = scores + (ulong)head_idx * max_seq_len;
 
@@ -374,14 +373,15 @@ kernel void qwen_rope_batched(
 }
 
 kernel void qwen_kv_cache_append_batched(
-    device half*                 kv_pool      [[buffer(0)]],
-    device const half*           k_in         [[buffer(1)]],
-    device const half*           v_in         [[buffer(2)]],
-    constant uint&               layer_idx    [[buffer(3)]],
-    constant uint&               base_pos     [[buffer(4)]],
-    constant uint&               max_seq_len  [[buffer(5)]],
-    constant uint&               H_kv         [[buffer(6)]],
-    constant uint&               M            [[buffer(7)]],
+    device half*                 keys         [[buffer(0)]],
+    device half*                 values       [[buffer(1)]],
+    device const half*           k_in         [[buffer(2)]],
+    device const half*           v_in         [[buffer(3)]],
+    constant uint&               layer_idx    [[buffer(4)]],
+    constant uint&               base_pos     [[buffer(5)]],
+    constant uint&               max_seq_len  [[buffer(6)]],
+    constant uint&               H_kv         [[buffer(7)]],
+    constant uint&               M            [[buffer(8)]],
     uint3                        gid          [[thread_position_in_grid]]
 ) {
     uint h = gid.x; // 0..H_kv-1
@@ -392,14 +392,12 @@ kernel void qwen_kv_cache_append_batched(
     constexpr ulong head_stride = 128;
     ulong seq_stride = (ulong)H_kv * head_stride;
     ulong layer_stride = (ulong)max_seq_len * seq_stride;
-    ulong total_layer_elements = GRANITE_LAYERS * layer_stride;
-
     ulong pool_offset = (ulong)layer_idx * layer_stride +
                         ((ulong)base_pos + t) * seq_stride + (ulong)h * head_stride + d;
     uint in_offset = t * seq_stride + h * head_stride + d;
 
-    kv_pool[pool_offset] = k_in[in_offset];
-    kv_pool[total_layer_elements + pool_offset] = v_in[in_offset];
+    keys[pool_offset] = k_in[in_offset];
+    values[pool_offset] = v_in[in_offset];
 }
 
 // ==============================================================================
@@ -496,11 +494,12 @@ kernel void qwen_fused_residual_rmsnorm_batched(
 kernel void qwen_causal_gqa_batched(
     device half*                 attn_out     [[buffer(0)]],
     device const half*           q_heads      [[buffer(1)]],
-    device const half*           kv_pool      [[buffer(2)]],
-    constant uint&               layer_idx    [[buffer(3)]],
-    constant uint&               base_pos     [[buffer(4)]],
-    constant uint&               max_seq_len  [[buffer(5)]],
-    constant uint&               M            [[buffer(6)]],
+    device const half*           keys         [[buffer(2)]],
+    device const half*           values       [[buffer(3)]],
+    constant uint&               layer_idx    [[buffer(4)]],
+    constant uint&               base_pos     [[buffer(5)]],
+    constant uint&               max_seq_len  [[buffer(6)]],
+    constant uint&               M            [[buffer(7)]],
     uint2                        tg_pos       [[threadgroup_position_in_grid]],
     uint                         tid          [[thread_index_in_threadgroup]]
 ) {
@@ -514,7 +513,6 @@ kernel void qwen_causal_gqa_batched(
     constexpr ulong head_stride = 128;
     constexpr ulong seq_stride = 8 * head_stride;
     ulong layer_stride = (ulong)max_seq_len * seq_stride;
-    ulong v_base_offset = GRANITE_LAYERS * layer_stride;
 
     float q_values[4];
     float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -532,7 +530,7 @@ kernel void qwen_causal_gqa_batched(
                          (ulong)kv_head_idx * head_stride;
         float lane_dot = 0.0f;
         for (uint i = 0; i < 4; ++i) {
-            lane_dot += q_values[i] * float(kv_pool[k_offset + tid + i * 32]);
+            lane_dot += q_values[i] * float(keys[k_offset + tid + i * 32]);
         }
         float score = simd_sum(lane_dot) * q_scale;
         float m_new = max(m_prev, score);
@@ -541,10 +539,10 @@ kernel void qwen_causal_gqa_batched(
         d_prev = d_prev * alpha + beta;
         m_prev = m_new;
 
-        ulong v_offset = v_base_offset + (ulong)layer_idx * layer_stride +
+        ulong v_offset = (ulong)layer_idx * layer_stride +
                          (ulong)t * seq_stride + (ulong)kv_head_idx * head_stride;
         for (uint i = 0; i < 4; ++i) {
-            float v_val = float(kv_pool[v_offset + tid + i * 32]);
+            float v_val = float(values[v_offset + tid + i * 32]);
             accum[i] = accum[i] * alpha + beta * v_val;
         }
     }
@@ -560,11 +558,12 @@ kernel void qwen_causal_gqa_batched(
 kernel void qwen_causal_gqa_batched_metal4(
     device half*                 attn_out     [[buffer(0)]],
     device half*                 q_heads      [[buffer(1)]],
-    device half*                 kv_pool      [[buffer(2)]],
-    constant uint&               layer_idx    [[buffer(3)]],
-    constant uint&               base_pos     [[buffer(4)]],
-    constant uint&               max_seq_len  [[buffer(5)]],
-    constant uint&               M            [[buffer(6)]],
+    device half*                 keys         [[buffer(2)]],
+    device half*                 values       [[buffer(3)]],
+    constant uint&               layer_idx    [[buffer(4)]],
+    constant uint&               base_pos     [[buffer(5)]],
+    constant uint&               max_seq_len  [[buffer(6)]],
+    constant uint&               M            [[buffer(7)]],
     threadgroup char*            shared       [[threadgroup(0)]],
     uint2                        tg_pos       [[threadgroup_position_in_grid]],
     ushort                       tid          [[thread_index_in_threadgroup]]
@@ -588,7 +587,6 @@ kernel void qwen_causal_gqa_batched_metal4(
     uint key_end = base_pos + query_base + query_count;
     ulong layer_stride = (ulong)max_seq_len * SEQ_STRIDE;
     ulong layer_offset = (ulong)layer_idx * layer_stride;
-    ulong v_base_offset = GRANITE_LAYERS * layer_stride;
 
     threadgroup float* scores = (threadgroup float*)shared;
     threadgroup half* probabilities =
@@ -624,7 +622,7 @@ kernel void qwen_causal_gqa_batched_metal4(
         uint key_count = min(KEY_TILE, key_end - key_base);
         ulong k_offset = layer_offset + (ulong)key_base * SEQ_STRIDE +
                          kv_head_idx * HEAD_DIM;
-        device half* k_ptr = kv_pool + k_offset;
+        device half* k_ptr = keys + k_offset;
         auto key_shape = tensor(k_ptr,
                                 dextents<int32_t, 2>(HEAD_DIM, key_count),
                                 array<int, 2>({1, int(SEQ_STRIDE)}));
@@ -663,15 +661,15 @@ kernel void qwen_causal_gqa_batched_metal4(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         device half* v_ptr =
-            kv_pool + v_base_offset + layer_offset +
+            values + layer_offset +
             (ulong)key_base * SEQ_STRIDE + kv_head_idx * HEAD_DIM;
-        threadgroup half* values = (threadgroup half*)(
+        threadgroup half* value_tile = (threadgroup half*)(
             shared + SCORE_BYTES + PROB_BYTES + 2 * OUTPUT_BYTES +
             6 * QUERY_TILE * sizeof(float));
         for (uint i = tid; i < HEAD_DIM * KEY_TILE; i += THREADS) {
             uint dim = i / KEY_TILE;
             uint key = i % KEY_TILE;
-            values[i] = key < key_count
+            value_tile[i] = key < key_count
                 ? v_ptr[(ulong)key * SEQ_STRIDE + dim]
                 : 0.0h;
         }
@@ -681,7 +679,7 @@ kernel void qwen_causal_gqa_batched_metal4(
             probabilities, dextents<int32_t, 2>(key_count, query_count),
             array<int, 2>({1, int(KEY_TILE)}));
         auto value_shape = tensor(
-            values, dextents<int32_t, 2>(key_count, HEAD_DIM),
+            value_tile, dextents<int32_t, 2>(key_count, HEAD_DIM),
             array<int, 2>({1, int(KEY_TILE)}));
 
         mpp::tensor_ops::matmul2d<

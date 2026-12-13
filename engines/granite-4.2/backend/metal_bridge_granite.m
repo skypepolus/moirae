@@ -347,8 +347,9 @@ void metal_dispatch_rope_batched(
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_kv_append_batched(
-    void* kv_pool, 
+void metal_dispatch_kv_append_batched_split(
+    void* key_pool,
+    void* value_pool,
     void* k_buf, 
     void* v_buf, 
     uint32_t layer_idx, 
@@ -359,24 +360,26 @@ void metal_dispatch_kv_append_batched(
 ) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_kv_append_batched];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:0];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:2];
-    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
-    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:4];
-    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
-    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:6];
-    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:7];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)key_pool offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)value_pool offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:3];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:7];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:8];
 
     MTLSize tg = MTLSizeMake(1, 128, 1);
     MTLSize grid = MTLSizeMake(H_kv, 128, M);
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_causal_gqa_batched(
+void metal_dispatch_causal_gqa_batched_split(
     void* attn_out, 
     void* q_heads, 
-    void* kv_pool, 
+    void* key_pool,
+    void* value_pool,
     uint32_t layer_idx, 
     uint32_t seq_len, 
     uint32_t max_seq_len, 
@@ -402,11 +405,12 @@ void metal_dispatch_causal_gqa_batched(
                                                 : pso_causal_gqa_batched];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
-    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
-    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
-    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
-    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)key_pool offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)value_pool offset:0 atIndex:3];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:7];
 
     MTLSize tg;
     MTLSize tg_count;
@@ -724,23 +728,27 @@ void metal_dispatch_rope(void* q_buf, void* k_buf, uint64_t pos, uint32_t H_q, u
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len, uint32_t H_kv) {
+void metal_dispatch_kv_append_split(void* key_pool, void* value_pool, void* k_buf, void* v_buf,
+                                    uint32_t layer_idx, uint32_t seq_pos, uint32_t max_seq_len,
+                                    uint32_t H_kv) {
     ensure_encoder();
     [active_encoder setComputePipelineState:pso_kv_append];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:0];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:2];
-    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
-    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:4];
-    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
-    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)key_pool offset:0 atIndex:0];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)value_pool offset:0 atIndex:1];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)k_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)v_buf offset:0 atIndex:3];
+    [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:4];
+    [active_encoder setBytes:&seq_pos length:sizeof(uint32_t) atIndex:5];
+    [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:6];
+    [active_encoder setBytes:&H_kv length:sizeof(uint32_t) atIndex:7];
 
     MTLSize tg = MTLSizeMake(1, 128, 1);
     MTLSize grid = MTLSizeMake(H_kv, 128, 1);
     [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
 }
 
-void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
+void metal_dispatch_linear_gqa_split(void* attn_out, void* q_heads, void* key_pool, void* value_pool,
+                                     uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
     NSUInteger score_bytes = (NSUInteger)GRANITE_HEADS * max_seq_len * sizeof(float);
     if (!gqa_scores || gqa_scores.length < score_bytes) {
         NSLog(@"[Metal Bridge] Decode attention scores exceed the reservation.");
@@ -752,7 +760,7 @@ void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uin
     [active_encoder setComputePipelineState:pso_gqa_scores];
     [active_encoder setBuffer:gqa_scores offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)key_pool offset:0 atIndex:2];
     [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];
@@ -775,7 +783,7 @@ void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uin
     [active_encoder setComputePipelineState:pso_gqa_values];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
     [active_encoder setBuffer:gqa_scores offset:0 atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)kv_pool offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)value_pool offset:0 atIndex:2];
     [active_encoder setBytes:&layer_idx length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&seq_len length:sizeof(uint32_t) atIndex:4];
     [active_encoder setBytes:&max_seq_len length:sizeof(uint32_t) atIndex:5];

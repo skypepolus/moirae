@@ -895,11 +895,39 @@ GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\
 $(eval $(call DENSE_RULES,granite_8b,GRANITE_8B,build/granite-4.2/8b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b)))
 $(eval $(call DENSE_RULES,granite_30b,GRANITE_30B,build/granite-4.2/30b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,30b)))
 
+# Granite 4.2 30B's 512K profile has the checkpoint's ordinary dimensions and
+# reuses the 30B AOT weights and vocabulary. Managed conversations are compacted
+# at 256K and the backend keeps a 68 GiB active cache: 34 GiB each for K and V,
+# enough for 272K tokens (256K plus 16K generation/summary headroom). The
+# canonical conversation and session history still have 512K-token capacity.
+GRANITE_30B_512K_CONTEXT ?= 524288
+GRANITE_30B_512K_ACTIVE_CONTEXT ?= 278528
+GRANITE_30B_512K_FLAGS = \
+	-DMOIRAE_MODEL_ID=\"granite-4.2-30b-512k\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/30b\" \
+	-DMOIRAE_CONTEXT_LIMIT=$(GRANITE_30B_512K_CONTEXT)u \
+	-DMOIRAE_ACTIVE_CONTEXT_LIMIT=$(GRANITE_30B_512K_ACTIVE_CONTEXT)u \
+	-DMOIRAE_RMS_NORM_EPS=1e-5f -DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"30b-512k\"
+$(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(GRANITE_30B_512K_FLAGS)))
+
+# Q4_K_M is the supported default for the 512K profile on the 128 GiB target.
+granite_30b_512k_q4_k_m: granite_30b_512k_backend_q4_k_m \
+	granite_30b_512k_input_frontend granite_30b_512k_output_frontend \
+	granite_30b_512k_session_create granite_30b_512k_session_status granite_30b_512k_shutdown
+.PHONY: granite_30b_512k_q4_k_m
+
 test_granite_8b_oracle: granite_8b_all
 	python3 tests/test_greedy_oracle.py --engine granite-8b
 
 test_granite_30b_oracle: granite_30b_all
 	python3 tests/test_greedy_oracle.py --engine granite-30b
+
+test_granite_30b_512k_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_granite_30b_512k_oracle: granite_30b_512k_q4_k_m \
+		granite_30b_backend_q4_k_m granite_30b_session_create granite_30b_input_frontend granite_30b_output_frontend
+	python3 tests/test_greedy_oracle.py --engine granite-30b-512k \
+		--compare-engine granite-30b --precision q4_k_m
 
 # Context sizes of the larger models. The KV cache is reserved up front (40 GB
 # for 131072 tokens), which together with Q8_0 weights is more than 128 GB allows.
@@ -925,7 +953,7 @@ $(eval $(call DENSE_RULES,devstral_123b,GRANITE_DEVSTRAL_123B,build/devstral-2-1
 	-DMOIRAE_CONTEXT_LIMIT=$(DEVSTRAL_123B_CONTEXT)u -DMOIRAE_RMS_NORM_EPS=1e-5f \
 	-DMOIRAE_EOS_TOKEN=2u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX -DMOIRAE_DEVSTRAL_CHAT_TEMPLATE=1 \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"devstral-2-123b-instruct-2512\"))
-.PHONY: test_granite_8b_oracle test_granite_30b_oracle
+.PHONY: test_granite_8b_oracle test_granite_30b_oracle test_granite_30b_512k_oracle
 
 # ---- Qwen3.5 hybrid engine (Qwen3.8) -------------------------------------------------------------------
 # The dense engine's GEMM, norm and bridge, with the Gated DeltaNet and gated-attention kernels added to the
@@ -1167,7 +1195,7 @@ test_qwen3_5_v35_oracle:
 	$(MAKE) qwen3_5_backend_fp16 qwen3_5_tools_fp16 $(QWEN35_V35)
 	python3 tests/test_greedy_oracle.py --engine qwen3.5-27b
 
-granite_all: granite_8b_all granite_30b_all
+granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m
 
 # ---- Mamba2 engine: Granite 4.0 H Small (hybrid with attention and MoE), Mamba-Codestral-7B (pure Mamba2) ----
 SRC_GRANITE_H = engines/granite-4.0-h-small
@@ -1404,7 +1432,7 @@ test_all_oracles: models_all
 
 .PHONY: models_all test_all_oracles
 
-test_all_oracles test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_h_oracle test_codestral_oracle test_zamba2_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_all_oracles test_qwen_oracle test_deepseek_oracle test_deepseek_v2_oracle test_kanana_oracle test_granite_8b_oracle test_granite_30b_oracle test_granite_30b_512k_oracle test_granite_h_oracle test_codestral_oracle test_zamba2_oracle test_bitnet_oracle test_falcon3_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 
 # Rebuild the backends when the sampling flags change.
 $(SAMPLING_STAMP): FORCE

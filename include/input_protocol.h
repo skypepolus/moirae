@@ -110,8 +110,8 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
 	if(0 >= token_count)
 		return SUBMIT_EMPTY;
 
-    if ((uint32_t)token_count > QWEN_SESSION_CONTEXT_LIMIT) {
-        fprintf(stderr, "[Input Frontend] Prompt exceeds the context window.\n");
+    if ((uint32_t)token_count > MOIRAE_ACTIVE_CONTEXT_LIMIT) {
+        fprintf(stderr, "[Input Frontend] Prompt exceeds the active context window.\n");
         return SUBMIT_REJECTED;
     }
 
@@ -156,7 +156,7 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
             atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
         int rebase_possible = model->rebase && model->rebase(model, session_id, &session, old_start, old_end);
         if (rebase_possible ||
-            (old_start <= old_end && old_end - old_start < session.metadata->context_limit &&
+            (old_start <= old_end && old_end - old_start < MOIRAE_ACTIVE_CONTEXT_LIMIT &&
              old_end < old_capacity)) {
             atomic_compare_exchange_strong_explicit(
                 &session.metadata->status, &status, QWEN_SESSION_READY,
@@ -199,13 +199,13 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
     int rebase = start_offset > 0 && model->rebase &&
                  model->rebase(model, session_id, &session, context_start, start_offset);
     if (rebase) start_offset = 0;
-    if (start_offset < context_start || start_offset - context_start > session.metadata->context_limit ||
+    if (start_offset < context_start || start_offset - context_start > MOIRAE_ACTIVE_CONTEXT_LIMIT ||
         (uint64_t)token_count > capacity - start_offset ||
         (uint64_t)token_count >
-            session.metadata->context_limit - (start_offset - context_start)) {
+            MOIRAE_ACTIVE_CONTEXT_LIMIT - (start_offset - context_start)) {
         atomic_store_explicit(&session.metadata->status, QWEN_SESSION_READY,
                               memory_order_release);
-        fprintf(stderr, "[Input Frontend] Prompt exceeds available session history or context capacity.\n");
+        fprintf(stderr, "[Input Frontend] Prompt exceeds available active session context capacity.\n");
         atomic_store_explicit(&session.metadata->owner, no_owner, memory_order_release);
         qwen_session_close(&session);
         return SUBMIT_REJECTED;
@@ -299,17 +299,17 @@ typedef struct {
 
 /*
  * A model's limit on one message's text, and on any one segment of it, is about four bytes for
- * each token of its context window, from 16 KB to 1 MB (ananke_tokenizer.h has the same rule for
+ * each token of its context window, from 16 KB to 4 MB (ananke_tokenizer.h has the same rule for
  * the tokenizer). The buffers are static, sized for that at build time; the limit in force is the
  * smaller of this and what the model's tokenizer takes (InputModel.max_text), so the two can
  * never disagree in a way that overruns a buffer.
  */
 #define INPUT_MAX_TEXT \
     ((size_t)(4u * QWEN_SESSION_CONTEXT_LIMIT < 16384u ? 16384u \
-              : 4u * QWEN_SESSION_CONTEXT_LIMIT > 1048576u ? 1048576u : 4u * QWEN_SESSION_CONTEXT_LIMIT))
+              : 4u * QWEN_SESSION_CONTEXT_LIMIT > 4194304u ? 4194304u : 4u * QWEN_SESSION_CONTEXT_LIMIT))
 static char text[INPUT_MAX_TEXT + 1];                   /* the user's text */
 static size_t text_capacity;
-static uint32_t raw_ids[QWEN_SESSION_CONTEXT_LIMIT];    /* tokens of a raw message */
+static uint32_t raw_ids[MOIRAE_ACTIVE_CONTEXT_LIMIT];    /* tokens of a raw message */
 static uint8_t segment[INPUT_MAX_TEXT + 1];             /* the segment being read */
 static char reason[96];
 
@@ -330,7 +330,7 @@ static void reject(Message* m, const char* why) {
 }
 
 static void add_token(Message* m, uint32_t id) {
-    if (m->token_count >= QWEN_SESSION_CONTEXT_LIMIT) reject(m, "is too long for the context window");
+    if (m->token_count >= MOIRAE_ACTIVE_CONTEXT_LIMIT) reject(m, "is too long for the active context window");
     else raw_ids[m->token_count++] = id;
 }
 
@@ -347,14 +347,14 @@ static void add_text(Message* m, const uint8_t* bytes, size_t n) {
         return;
     }
     int added = m->model->tokenize(m->model, (const char*)bytes, n, raw_ids + m->token_count,
-                                   QWEN_SESSION_CONTEXT_LIMIT - (size_t)m->token_count);
+                                   MOIRAE_ACTIVE_CONTEXT_LIMIT - (size_t)m->token_count);
     if (added < 0) reject(m, "could not be tokenized");
     else m->token_count += added;
 }
 
 static void add_control(Message* m, const char* name, size_t n) {
     if (m->problem) return;
-    if (m->raw && m->token_count >= QWEN_SESSION_CONTEXT_LIMIT) {
+    if (m->raw && m->token_count >= MOIRAE_ACTIVE_CONTEXT_LIMIT) {
         reject(m, "is too long for the context window");
         return;
     }
@@ -363,7 +363,7 @@ static void add_control(Message* m, const char* name, size_t n) {
         return;
     }
     int added = m->model->control(m->model, name, n, raw_ids + m->token_count,
-                                  QWEN_SESSION_CONTEXT_LIMIT - (size_t)m->token_count);
+                                  MOIRAE_ACTIVE_CONTEXT_LIMIT - (size_t)m->token_count);
     if (added <= 0) reject(m, "names a control token the model does not have");
     else m->token_count += added;
 }
@@ -458,7 +458,7 @@ static void add_image(Message* m, const char* name, size_t n) {
     }
     const char* why = "has a picture that could not be read";
     int added = m->model->image(m->model, m->session_id, name, n, (uint32_t)m->token_count, raw_ids + m->token_count,
-                                QWEN_SESSION_CONTEXT_LIMIT - (size_t)m->token_count, &why);
+                                MOIRAE_ACTIVE_CONTEXT_LIMIT - (size_t)m->token_count, &why);
     if (added <= 0) reject(m, why);
     else m->token_count += added;
 }

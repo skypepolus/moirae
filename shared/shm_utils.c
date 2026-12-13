@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdint.h>
@@ -38,6 +39,28 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
     }
     *created = 1;
     void* ptr = MAP_FAILED;
+    struct statfs filesystem;
+    if (fstatfs(fd, &filesystem) != 0) {
+        perror("[KV] Failed to inspect temporary cache filesystem");
+        close(fd);
+        unlink(path);
+        *created = 0;
+        return NULL;
+    }
+    const uint64_t free_bytes = filesystem.f_bavail > 0
+        ? (uint64_t)filesystem.f_bavail * (uint64_t)filesystem.f_bsize
+        : 0;
+    const uint64_t disk_margin = (uint64_t)1024 * 1024 * 1024;
+    if (size > UINT64_MAX - disk_margin || free_bytes < (uint64_t)size + disk_margin) {
+        fprintf(stderr,
+                "[KV] Temporary cache needs %.1f GiB plus 1 GiB margin, but its filesystem has %.1f GiB free.\n",
+                (double)size / (1024.0 * 1024.0 * 1024.0),
+                (double)free_bytes / (1024.0 * 1024.0 * 1024.0));
+        close(fd);
+        unlink(path);
+        *created = 0;
+        return NULL;
+    }
     if (ftruncate(fd, (off_t)size) != 0) {
         perror("[KV] Failed to size temporary cache");
     } else {
@@ -45,7 +68,13 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
         if (ptr == MAP_FAILED) perror("[KV] Failed to map temporary cache");
     }
     close(fd);
-    if (ptr == MAP_FAILED) return NULL;
+    if (ptr == MAP_FAILED) {
+        if (*created) {
+            unlink(path);
+            *created = 0;
+        }
+        return NULL;
+    }
     return ptr;
 }
 
