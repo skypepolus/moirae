@@ -13,7 +13,7 @@ typedef struct { uint32_t channels, taps, tokens; } ConvParams;
 typedef struct { uint32_t k_heads, v_heads, k_dim, v_dim, tokens; float eps; } DeltaParams;
 typedef struct {
     uint32_t heads, kv_heads, head_dim, rotary, first_position, tokens, h_limit, w_limit;
-    float eps, theta;
+    float eps, theta, yarn_factor, yarn_low, yarn_high, yarn_mscale;
 } AttnPrepParams;
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens; } AttnParams;
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens, splits, chunk; } SplitParams;
@@ -213,8 +213,12 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     project(f, f->v_raw, f->norm, &w->v, tokens, Q35_KV_WIDTH, Q35_HIDDEN);
     metal_barrier();
 
-    AttnPrepParams prep = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, Q35_ROTARY, kv_start, tokens, Q35_MROPE_H_LIMIT,
-                           Q35_MROPE_W_LIMIT, MOIRAE_RMS_NORM_EPS, Q35_ROPE_THETA};
+    AttnPrepParams prep = {
+        Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, Q35_ROTARY, kv_start, tokens,
+        Q35_MROPE_H_LIMIT, Q35_MROPE_W_LIMIT, MOIRAE_RMS_NORM_EPS, Q35_ROPE_THETA,
+        Q35_ROPE_YARN ? Q35_YARN_FACTOR : 1.0f,
+        Q35_YARN_LOW, Q35_YARN_HIGH, Q35_YARN_MSCALE
+    };
     custom("q35_attn_prep",
            (MetalBinding[]){{f->q, 0}, {f->q_raw, 0}, {f->k_raw, 0}, {f->v_raw, 0}, {f->kv, keys}, {f->kv, values},
                             {f->weights, w->q_norm.offset}, {f->weights, w->k_norm.offset}, {f->positions, 0}},

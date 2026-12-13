@@ -177,6 +177,22 @@ keys serially; Granite 4.2 defaults to the tiled Metal 4 implementation
 `qwen_causal_gqa_batched_metal4` for batches of at least 64 tokens when the
 device supports it. `MOIRAE_QWEN_MPP_ATTENTION=0` forces the legacy path.
 
+### G. Qwen3.8 512K YaRN profile
+
+The Qwen3.5 hybrid engine can be built as a separate
+`qwen3.8-27b-512k` profile without changing the weights. Its static YaRN
+factor is 2, the original context is 262,144 tokens, and the Metal rotary
+kernel blends extrapolation into interpolation over pairs 14–22 with a
+1.069314718 attention multiplier. This is deliberately a separate profile:
+the published configuration warns that static YaRN also affects short prompts,
+so ordinary Qwen3.8 remains plain RoPE.
+
+Only 16 of Qwen3.8's 64 layers keep full-attention K/V state. At 64 KiB/token,
+524,288 tokens reserve 32 GiB in a sparse file-backed mapping; Q4_K_M weights
+and the other buffers bring the worst-case 128 GiB-machine budget to about
+48 GiB. Moirai caps the managed prompt/summary reserve at 262,144 tokens and
+checkpoints a completed turn or tool continuation at that safe boundary.
+
 ## 4. Session History and IPC Protocol
 
 The session directory contains `context.meta` and `history.tokens`. The metadata
@@ -184,7 +200,8 @@ layout and status values are defined in `include/qwen_session.h`; token IDs are
 stored as `uint32_t` values in `history.tokens`. `start_offset` and `end_offset`
 are absolute token indexes, with the end exclusive. The input frontend appends
 at `end_offset`. On a request or restart, the backend replays the selected
-history range beginning at `start_offset`, limited to 32,768 tokens. KV slots
+history range beginning at `start_offset`, limited to the compiled model
+context. KV slots
 are packed from zero while RoPE uses the absolute history position.
 A recurrent engine does not need old tokens to continue: RWKV-7 saves its whole
 state after every reply, so when the history reaches half its capacity the input

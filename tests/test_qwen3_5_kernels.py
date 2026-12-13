@@ -159,7 +159,8 @@ class KernelTests(unittest.TestCase):
 
     # ---- attention ----
 
-    def check_prep(self, d, tokens, first, atol=2e-3, rope_base=0, positions=None, sections=None):
+    def check_prep(self, d, tokens, first, atol=2e-3, rope_base=0, positions=None, sections=None,
+                   yarn=None):
         rng = np.random.default_rng(5)
         q_in = half(rng.normal(0, 1.5, (tokens, d["heads"], d["head_dim"])))
         k_in = half(rng.normal(0, 1.5, (tokens, d["kv_heads"], d["head_dim"])))
@@ -171,16 +172,31 @@ class KernelTests(unittest.TestCase):
         positions = np.asarray(positions, np.int32)
         limits = (3 * sections[1], 3 * sections[2]) if sections else (0, 0)
         expected_q = reference.rope_partial(reference.rmsnorm(q_in, q_norm, d["eps"]), positions, d["rotary"],
-                                            d["theta"], sections or (0, 0, 0))
+                                            d["theta"], sections or (0, 0, 0), yarn)
         expected_k = reference.rope_partial(reference.rmsnorm(k_in, k_norm, d["eps"]), positions, d["rotary"],
-                                            d["theta"], sections or (0, 0, 0))
+                                            d["theta"], sections or (0, 0, 0), yarn)
+        if yarn is None:
+            yarn_values = (1.0, 0.0, 1.0, 1.0)
+        else:
+            inverse, scale = reference.yarn_rope(d["rotary"], d["theta"], **yarn)
+            correction = d["rotary"] * np.log(
+                yarn["original_max_position_embeddings"] /
+                (32.0 * 2 * np.pi)) / (2 * np.log(d["theta"]))
+            high = np.ceil(d["rotary"] * np.log(
+                yarn["original_max_position_embeddings"] / (2 * np.pi)) /
+                (2 * np.log(d["theta"])))
+            self.assertAlmostEqual(scale, 1.0693147180559945)
+            np.testing.assert_allclose(inverse[0], 1.0)
+            np.testing.assert_allclose(inverse[-1],
+                                       0.5 / d["theta"] ** ((d["rotary"] - 2) / d["rotary"]))
+            yarn_values = (yarn["factor"], float(np.floor(correction)), float(high), scale)
         cache_bytes = (first + tokens) * d["kv_heads"] * d["head_dim"] * 2
         result = self.run_kernel(
             "q35_attn_prep", (tokens, d["heads"] + 2 * d["kv_heads"], 1), (32, 1, 1),
             {0: tokens * d["heads"] * d["head_dim"] * 2, 1: q_in.astype(np.float16), 2: k_in.astype(np.float16),
              3: v_in.astype(np.float16), 4: cache_bytes, 5: cache_bytes, 6: q_norm, 7: k_norm, 8: positions},
-            {9: struct.pack("<IIIIIIIIff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
-                            limits[0], limits[1], d["eps"], d["theta"])}, [0, 4, 5])
+            {9: struct.pack("<IIIIIIIIffffff", d["heads"], d["kv_heads"], d["head_dim"], d["rotary"], first, tokens,
+                            limits[0], limits[1], d["eps"], d["theta"], *yarn_values)}, [0, 4, 5])
         q = np.frombuffer(result[0], np.float16)[:expected_q.size].astype(np.float32).reshape(expected_q.shape)
         keys = np.frombuffer(result[4], np.float16)[:(first + tokens) * d["kv_heads"] * d["head_dim"]].astype(np.float32)
         values = np.frombuffer(result[5], np.float16)[:keys.size].astype(np.float32)
@@ -231,6 +247,32 @@ class KernelTests(unittest.TestCase):
         # Past 100,000 an angle of about 10^5 radians is only good to about 0.01 in float32, in the kernel
         # as in Hugging Face; the reference computes it in float64.
         self.check_prep(REAL, 2, 200000, atol=0.03)
+
+    def test_factor_two_yarn_rotates_qwen_at_512k(self):
+        yarn = {"factor": 2.0, "original_max_position_embeddings": 262144}
+        positions = np.asarray([[1, 1, 1], [262144, 262144, 262144],
+                                [524287, 524287, 524287]], dtype=np.int32)
+        self.check_prep(REAL, 3, 0, atol=0.08, positions=positions, sections=(11, 11, 10), yarn=yarn)
+
+    def test_factor_two_yarn_matches_transformers_when_available(self):
+        try:
+            from transformers.modeling_rope_utils import _compute_yarn_parameters
+            from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        except ImportError:
+            self.skipTest("transformers is required")
+        config = Qwen3_5TextConfig(
+            hidden_size=5120, num_attention_heads=24, num_key_value_heads=4, head_dim=256,
+            num_hidden_layers=64, intermediate_size=17408, vocab_size=248320,
+            max_position_embeddings=524288, partial_rotary_factor=0.25,
+            rope_parameters={"rope_type": "yarn", "rope_theta": 1e7,
+                             "partial_rotary_factor": 0.25, "factor": 2.0,
+                             "original_max_position_embeddings": 262144,
+                             "mrope_interleaved": True, "mrope_section": [11, 11, 10]})
+        expected, scale = _compute_yarn_parameters(config)
+        actual, actual_scale = reference.yarn_rope(
+            REAL["rotary"], REAL["theta"], 2.0, 262144)
+        np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-6)
+        self.assertAlmostEqual(actual_scale, scale, places=7)
 
     def check_attention(self, d, tokens, first, seed):
         rng = np.random.default_rng(seed)

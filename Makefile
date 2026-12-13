@@ -1111,12 +1111,19 @@ QWEN35_27B_CONTEXT_q4_k_m ?= $(or $(QWEN35_27B_CONTEXT),$(call qwen35_context,16
 # Qwen3.5-27B is the same engine built under its own name, so that its vocabulary, vision weights and AOT weights are
 # looked for under ~/.moirae/bin/qwen3.5-27b (see qwen3_5_v35_all).
 QWEN35_27B_MODEL ?= qwen3.8-27b
+QWEN35_27B_AOT_ROOT ?= $(QWEN35_27B_MODEL)
+# The checkpoint recommends static YaRN factor 2 for a 524,288-token profile.
+QWEN35_27B_YARN ?= 0
+QWEN35_27B_YARN_FLAGS = $(if $(filter 1,$(QWEN35_27B_YARN)),-DQ35_ROPE_YARN=1 \
+	-DQ35_YARN_FACTOR=2.0f -DQ35_YARN_LOW=14.0f -DQ35_YARN_HIGH=22.0f \
+	-DQ35_YARN_MSCALE=1.0693147180559945f)
 # The model's generation_config.json temperature (Qwen3.5-27B: 0.6).
 QWEN35_27B_TEMPERATURE ?= 1.0
 # The input frontend's own prompt layout: 1 is Qwen3.8's, 2 Qwen3.5's (moirae_chat_templates.h).
 QWEN35_27B_TEMPLATE ?= 1
 QWEN35_27B_DIR = build/qwen3.8-27b
-QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" -DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_MODEL)\" \
+QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_AOT_ROOT)\" $(QWEN35_27B_YARN_FLAGS) \
 	-DQWEN35_DEFAULT_TEMPERATURE=$(QWEN35_27B_TEMPERATURE) \
 	-DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
 	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
@@ -1194,6 +1201,16 @@ qwen3_5_v35_all:
 test_qwen3_5_v35_oracle:
 	$(MAKE) qwen3_5_backend_fp16 qwen3_5_tools_fp16 $(QWEN35_V35)
 	python3 tests/test_greedy_oracle.py --engine qwen3.5-27b
+
+# Qwen3.8-27B's opt-in 512K profile uses the official static YaRN factor 2 and
+# the ordinary model's weights, vocabulary and vision assets. Q4_K_M keeps the
+# 32 GiB KV cache comfortably inside a 128 GiB host.
+QWEN35_512K = QWEN35_27B_MODEL=qwen3.8-27b-512k \
+	QWEN35_27B_AOT_ROOT=qwen3.8-27b QWEN35_27B_DIR=build/qwen3.8-27b-512k \
+	QWEN35_27B_CONTEXT_q4_k_m=524288 QWEN35_27B_YARN=1
+.PHONY: qwen3_5_512k_q4_k_m
+qwen3_5_512k_q4_k_m:
+	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K)
 
 granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m
 
@@ -1417,7 +1434,7 @@ test_generation_limit: tests/test_generation_limit.c include/moirae_generation_l
 # and precision. Needs each model's weights and oracles; whatever is missing is
 # reported as skipped.
 models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
-	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all qwen3_5_all granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
+	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all qwen3_5_all qwen3_5_512k_q4_k_m granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
 	rwkv7_all
 
 .PHONY: rwkv7_weights
@@ -1567,7 +1584,7 @@ clean:
 	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -rf $(RWKV7_BUILD_DIR)
-	rm -rf build/qwen3.8-27b build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
+	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
 		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
 	rm -f build/bpe_tokenize_cli build/test_sampler build/test_generation_limit build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

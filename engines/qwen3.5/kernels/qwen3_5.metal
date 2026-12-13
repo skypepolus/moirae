@@ -240,6 +240,10 @@ struct AttnPrepParams {
     uint w_limit;         /* 3 * the column section: pairs below it, 2 mod 3, follow the column */
     float eps;
     float theta;
+    float yarn_factor;
+    float yarn_low;
+    float yarn_high;
+    float yarn_mscale;
 };
 
 /*
@@ -292,8 +296,14 @@ kernel void q35_attn_prep(device half *q_out [[buffer(0)]], device const half *q
         float first = float(source[i]) * scale * weight[i];
         float second = float(source[i + half_rotary]) * scale * weight[i + half_rotary];
         const uint axis = (i % 3 == 1 && i < p.h_limit) ? 1 : ((i % 3 == 2 && i < p.w_limit) ? 2 : 0);
-        float angle = float(positions[token * 3 + axis]) * precise::exp(-log_theta * float(2 * i) / float(p.rotary));
-        float c = precise::cos(angle), s = precise::sin(angle);
+        float inverse = precise::exp(-log_theta * float(2 * i) / float(p.rotary));
+        if (p.yarn_factor > 1.0f) {
+            float keep = 1.0f - clamp((float(i) - p.yarn_low) /
+                                      (p.yarn_high - p.yarn_low), 0.0f, 1.0f);
+            inverse = inverse * keep + inverse / p.yarn_factor * (1.0f - keep);
+        }
+        float angle = float(positions[token * 3 + axis]) * inverse;
+        float c = precise::cos(angle) * p.yarn_mscale, s = precise::sin(angle) * p.yarn_mscale;
         target[i] = half(first * c - second * s);
         target[i + half_rotary] = half(second * c + first * s);
     }

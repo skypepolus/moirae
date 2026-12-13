@@ -44,7 +44,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
 
-* **Current Targets**: the 19 generation profiles listed under [Supported models](#supported-models)
+* **Current Targets**: the 20 generation profiles listed under [Supported models](#supported-models)
 
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
@@ -136,6 +136,7 @@ all five native greedy oracle cases.
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
 | Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
@@ -1001,7 +1002,7 @@ first three generated tokens match. That is all the reference evidence there is:
 prompt, and no long-context reference. The tokenizer (`make test_bpe_tokenizer`, 8,622 texts) and the
 chat template (against the model's own Jinja template) are checked separately.
 
-## Qwen3.8-27B (FP16, Q4_K_M; 16K to 256K; pictures and videos)
+## Qwen3.8-27B (FP16, Q4_K_M; 16K to 256K, or 512K with YaRN; pictures and videos)
 
 `Qwen/Qwen3.8-27B` has the Qwen3.5 architecture, which the `qwen3.5` engine implements: 64 layers, hidden size 5,120,
 three Gated DeltaNet layers (16 query/key heads and 48 value heads of 128, a 4-tap convolution) to every gated
@@ -1028,6 +1029,20 @@ make moirae_quantize qwen3_5_all
   --output ~/.moirae/bin/qwen3.8-27b/q4_k_m/qwen3_5_weights_aot.bin
 ```
 
+The separately named 512K profile is `qwen3_5_512k_q4_k_m`. It uses the same
+checkpoint, Q4_K_M weights, vocabulary and vision tower, but compiles
+`qwen3.8-27b-512k` with the official static YaRN factor 2, correction range
+14–22, and attention multiplier 1.069314718:
+
+```bash
+make qwen3_5_512k_q4_k_m
+```
+
+Its full-attention KV cache is 32 GiB (64 KiB per token), with about 48 GiB
+worst-case mapped weight/cache/buffer use in Q4_K_M. Qwen3.8's published note
+warns that static YaRN remains active for short requests too, so the ordinary
+256K non-YaRN profile remains the default.
+
 The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
 tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
 Without downloading the 54 GB checkpoint first, `../ananke/build/ananke-aot-install qwen3.8-27b
@@ -1051,6 +1066,14 @@ placed early in it was answered correctly, after a prefill of 35 minutes at 99 t
 91,335-token prompt through the gateway took 451 s at 203 tok/s. Sampling defaults are the model's
 `generation_config.json` (temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or
 `<|endoftext|>` (248044).
+
+The 512K profile's binaries and per-precision session tools are under
+`build/qwen3.8-27b-512k/q4_k_m/`; Moirai discovery points them at
+`bin/qwen3.8-27b/q4_k_m/` for weights and at the same model directory for the
+tokenizer and vision assets. Its managed conversation configuration has a
+524,288-token canonical budget and a 262,144-token reserve, so completed
+turns/tool continuations checkpoint at the next safe boundary once usage reaches
+262,144 tokens.
 
 **Checkpoints of a Qwen3.8 session.** A restarted backend used to read the whole history again: 65 s for 22,000
 tokens, about 8 minutes near 64K. Now it keeps what it would rebuild. The KV cache of the attention layers is

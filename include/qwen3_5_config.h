@@ -18,6 +18,21 @@
 #define Q35_HEAD_DIM 256
 #define Q35_ROTARY 64
 #define Q35_ROPE_THETA 10000000.0f
+#ifndef Q35_ROPE_YARN
+#define Q35_ROPE_YARN 0
+#endif
+#ifndef Q35_YARN_FACTOR
+#define Q35_YARN_FACTOR 1.0f
+#endif
+#ifndef Q35_YARN_LOW
+#define Q35_YARN_LOW 0.0f
+#endif
+#ifndef Q35_YARN_HIGH
+#define Q35_YARN_HIGH 1.0f
+#endif
+#ifndef Q35_YARN_MSCALE
+#define Q35_YARN_MSCALE 1.0f
+#endif
 #define Q35_K_HEADS 16
 #define Q35_V_HEADS 48
 #define Q35_K_DIM 128
@@ -32,6 +47,21 @@
 #define Q35_HEAD_DIM 32
 #define Q35_ROTARY 8
 #define Q35_ROPE_THETA 10000.0f
+#ifndef Q35_ROPE_YARN
+#define Q35_ROPE_YARN 0
+#endif
+#ifndef Q35_YARN_FACTOR
+#define Q35_YARN_FACTOR 1.0f
+#endif
+#ifndef Q35_YARN_LOW
+#define Q35_YARN_LOW 0.0f
+#endif
+#ifndef Q35_YARN_HIGH
+#define Q35_YARN_HIGH 1.0f
+#endif
+#ifndef Q35_YARN_MSCALE
+#define Q35_YARN_MSCALE 1.0f
+#endif
 #define Q35_K_HEADS 2
 #define Q35_V_HEADS 4
 #define Q35_K_DIM 16
