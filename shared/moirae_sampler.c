@@ -75,12 +75,23 @@ static uint32_t pick(MoiraeSampler *s, const _Float16 *values, uint32_t count, f
 
     float floor_logit = best - LOGIT_WINDOW * s->temperature;
     uint32_t n = 0;
-    for (uint32_t i = 0; i < count && n < MAX_CANDIDATES; ++i) {
-        float v = logit_of(values, i, penalty);
-        if (v >= floor_logit) candidates[n++] = (Candidate){v, i};
+    if (s->top_k && s->top_k < MAX_CANDIDATES) {
+        /* Only the top_k best survive, so keep just those, in order: nearly every token fails the comparison
+         * with the last one kept. Sorting a 248K-token vocabulary to keep 20 took 13 ms a token. */
+        for (uint32_t i = 0; i < count; ++i) {
+            Candidate c = {logit_of(values, i, penalty), i};
+            if (!(c.logit >= floor_logit) || (n == s->top_k && by_logit(&c, &candidates[n - 1]) >= 0)) continue;
+            uint32_t at = n < s->top_k ? n++ : n - 1;
+            for (; at > 0 && by_logit(&c, &candidates[at - 1]) < 0; --at) candidates[at] = candidates[at - 1];
+            candidates[at] = c;
+        }
+    } else {
+        for (uint32_t i = 0; i < count && n < MAX_CANDIDATES; ++i) {
+            float v = logit_of(values, i, penalty);
+            if (v >= floor_logit) candidates[n++] = (Candidate){v, i};
+        }
+        qsort(candidates, n, sizeof(Candidate), by_logit);
     }
-    qsort(candidates, n, sizeof(Candidate), by_logit);
-    if (s->top_k && n > s->top_k) n = s->top_k;
 
     double total = 0.0;
     for (uint32_t i = 0; i < n; ++i) total += exp((double)(candidates[i].logit - best) / s->temperature);
