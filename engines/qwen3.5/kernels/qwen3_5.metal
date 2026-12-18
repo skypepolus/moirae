@@ -213,7 +213,8 @@ kernel void q35_copy_rows(device half *dst [[buffer(0)]], device const half *src
 /*
  * out[m][n] = sum_k x[m][k] * w[n][k], for FP16 weights whatever the build's precision: the Gated DeltaNet's
  * decay and update-strength projections (n = v_heads) stay FP16, and the dense engine's kernels do not read
- * FP16 weights in a quantized build. One SIMD group per output value.
+ * FP16 weights in a quantized build. One SIMD group per output value; a lane takes four values to a load, a
+ * run of them in every 128 (k is a multiple of 4), which is four times fewer steps than one value at a time.
  */
 kernel void q35_dense_f16(device half *out [[buffer(0)]], device const half *x [[buffer(1)]],
                           device const half *w [[buffer(2)]], constant DenseParams &p [[buffer(3)]],
@@ -222,7 +223,9 @@ kernel void q35_dense_f16(device half *out [[buffer(0)]], device const half *x [
     if (n >= p.n || m >= p.tokens) return;
     device const half *row = w + (ulong)n * p.k, *input = x + (ulong)m * p.k;
     float sum = 0.0f;
-    for (uint k = lane; k < p.k; k += 32) sum += float(row[k]) * float(input[k]);
+    for (uint k = lane * 4; k < p.k; k += 128) {
+        sum += dot(float4(*(device const packed_half4 *)(row + k)), float4(*(device const packed_half4 *)(input + k)));
+    }
     sum = simd_sum(sum);
     if (lane == 0) out[(ulong)m * p.n + n] = half(sum);
 }
