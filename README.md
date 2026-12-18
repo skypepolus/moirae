@@ -1107,7 +1107,7 @@ before every turn equals that of one backend that served the whole conversation 
 **Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
 Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see
 `FS name SUB` in [PROTOCOL.md](../ananke/docs/PROTOCOL.md). Prefill and decode speeds are in
-[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 14 to 20 tok/s).
+[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 20 to 26 tok/s).
 
 **Checked against Hugging Face** (`make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`, FP16, 32 generated tokens each): text prompts in
 English, Korean and code, a picture, and a video all match token for token; the Q4_K_M build follows within the

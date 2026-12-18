@@ -983,6 +983,59 @@ tensor operations for S and P V, or sharing S between the two halves of the outp
 the most it can save is about 10 s of 73 at 27K tokens and nothing at 3.4K. The delta scan, at 0.4 s of 5.9 s, is not
 worth the work.
 
+### Qwen3.8 decode: where a token's time goes (Q4_K_M, 512K YaRN profile)
+
+A decoded token reads 15.5 GB of quantized weights (12.1 GB Q4_K and 3.4 GB Q6_K; the embedding table is not read)
+and 0.2 GB of FP16 weights and recurrent state, 15.7 GB in all, so on this Mac (40-core GPU, 614 GB/s rated) 75% of
+the memory bandwidth is 29.3 tok/s, 34.1 ms a token. `qwen3.8-27b-512k`, default sampling (temperature 1, top-k 20,
+top-p 0.95), 64 tokens after a 65-token prompt, three runs each in turn with the Mac idle between them, and one run
+each after a 26,455-token prompt:
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 16.4 tok/s (61.1 ms), 257 GB/s, 42% | 26.4 tok/s (37.9 ms), 414 GB/s, 67% |
+| 26,455 tokens | 14.7 tok/s (68.3 ms) | 20.3 tok/s (49.3 ms) |
+
+Three changes, measured one after another with a fixed seed (60.4, 47.0, 40.2 and 37.9 ms a token):
+
+- **The sampler** sorted every token within 30 nats of the best one (most of the 248,320) to keep 20: 13 ms a token on
+  the CPU. It now keeps the `top_k` best in order as it reads the logits; the tokens drawn are the same.
+- **`qwen_gemv_q4_k_m`** picked each lane's two 6-bit scales and minimums out of the block's 12 packed bytes with a
+  variable index. A lane's groups never change, so it now reads them with three 16-bit loads at fixed offsets. The 417
+  products of a token, run alone over the real weights: 38.6 ms to 30.8 ms; Q4_K matrices 375 to 500 GB/s (Q6_K ones
+  are at 527 GB/s, and a kernel that only does the Q4_K loads reaches 504). The results are bit for bit the same.
+  Taking the scale and minimum out of the per-weight arithmetic, or sharing a load of the activations between two or
+  four rows, changed nothing (3% at most), so they were not kept.
+- **`q35_dense_f16`** (the decay and update-strength projections, 96 small FP16 products a token) took 3.0 ms a token
+  with one value to a load, 160 steps a lane; four values to a load take 0.8 ms. This one adds the products in another
+  order, so a sampled reply is not that of an earlier build with the same seed; the seven Hugging Face oracles still
+  match token for token.
+
+What is left of the 37.9 ms, found by skipping one kind of kernel at a time: the weight products 32.3 ms, the RMSNorms
+2.1 ms (129 dispatches of one 256-thread threadgroup), the other `q35_*` kernels about 3.3 ms. Nothing is spent outside
+the kernels: a token with every dispatch skipped takes 0.01 ms, and 1,251 memory barriers and 834 small dispatches added
+between the products cost under 1 ms. Reaching 75% therefore needs most of those 5.4 ms removed; the products
+themselves, run alone, are within 2% of what their pattern of loads allows.
+
+With a long context the cache is most of what a token reads (64 KiB a position: 34.4 GB at 512K positions), and
+`q35_attention_split_6_8` reads it at well under half the rated bandwidth. One token over 16 layers of a random cache,
+the kernel alone:
+
+| Positions | Attention (ms a token) | Cache read |
+| ---: | ---: | ---: |
+| 27,182 | 7.5 | 238 GB/s |
+| 131,072 | 33.7 | 255 GB/s |
+| 262,144 | 66.7 | 258 GB/s |
+| 524,288 | 132.7 | 259 GB/s |
+
+From 16 to 512 ranges it stays between 241 and 281 GB/s, so it is not short of threads; each position costs every
+query head a reduction over the SIMD group, two exponentials and a rescaling of its accumulator. In the engine it took
+8.4 ms a token at 26,455 positions. A full 512K context would then decode at about 5.9 tok/s (not measured), and 75%
+there, 9.2 tok/s, needs the kernel to read about 470 GB/s.
+
+These figures move with the Mac's temperature: straight after 80 s of prefill a short prompt decoded at 48.9 ms a token
+where it takes 37.9 ms cold, and at 41.4 ms after a minute idle (on AC power, the automatic energy mode).
+
 ### Qwen3.8 video input
 
 A video is read by the input frontend (AVFoundation decode, Pillow-exact resize, one pair of frames to a group of
