@@ -55,3 +55,11 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | 981e4e9 | 2026-11-17 | Apple M5 Max | DeepSeek-R1-Distill-Qwen-32B Q4_K_M | 1438 | 32 | 199.10 | 18.52 | serialized, single trial |
 | 835ffb9 | 2026-11-26 | Apple M5 Max | RWKV-7 1.5B FP16 | 2 | 8 | 4.77 | 9.07 | exact oracle sequence; 359 dispatches/token |
 | 835ffb9 | 2026-11-26 | Apple M5 Max | RWKV-7 1.5B Q8_0 | 2 | 8 | 5.85 | 9.61 | exact oracle sequence; 144 selective Q8 tensors |
+| 4744794 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 501.07 | 16.46 | before the decode work; default sampling, median of 3, the four commits run in rotation from clean exports |
+| 9bf8808 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 505.89 | 20.12 | sampler keeps the top-k as it reads; same method |
+| f75aa3d | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 504.88 | 23.36 | Q4_K scales read at fixed offsets in the decode GEMV; same method |
+| bd2fdc4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 511.25 | 25.05 | four values to a load in q35_dense_f16; same method |
+| 4744794 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 63.65 | 16.35 | short prompt, before the decode work; same method |
+| 9bf8808 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 65.55 | 20.95 | short prompt; same method |
+| f75aa3d | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 65.20 | 24.39 | short prompt; same method |
+| bd2fdc4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 64.63 | 26.28 | short prompt; same method (about 413 GB/s, 67% of 614 GB/s) |
