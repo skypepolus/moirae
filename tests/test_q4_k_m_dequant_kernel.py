@@ -3,6 +3,9 @@
 The kernel turns a quantized [N][K] weight matrix into FP16 once, so that a batch of tokens can multiply by it
 with the FP16 matrix kernel; its values must be those of the per-element decoder the weight-stationary kernel
 uses. The reference here is NumPy code written from the block layouts.
+
+qwen_gemv_q4_k_m (one token's product, the decode path) reads the same blocks a lane at a time, with its own
+decoding of the packed 6-bit scales, and is checked against the same reference.
 """
 import struct
 import subprocess
@@ -115,6 +118,38 @@ class DequantKernelTests(unittest.TestCase):
 
     def test_a_single_block_row(self):
         self.check(Q4_K, 144, (0, 2), decode_q4_k, 3, 256)
+
+    def gemv(self, blocks, x, rows, k, weight_type):
+        root = Path(self.directory.name)
+        source, vector, result = root / "w.bin", root / "x.bin", root / "y.bin"
+        source.write_bytes(blocks.tobytes())
+        vector.write_bytes(x.astype(np.float16).tobytes())
+        run = subprocess.run(
+            [str(root / "metal_run"), str(root / "k.metallib"), "qwen_gemv_q4_k_m",
+             "--grid", f"{(rows + 3) // 4},1,1", "--threads", "128,1,1",
+             "--buf", f"0:-:{rows * 2}", "--buf", f"1:{vector}", "--buf", f"2:{source}",
+             "--const", "3:" + struct.pack("<I", k).hex(), "--const", "4:" + struct.pack("<I", rows).hex(),
+             "--buf", f"5:-:{rows * 4}", "--const", "6:" + struct.pack("<I", 0).hex(),
+             "--const", "7:" + struct.pack("<I", weight_type).hex(), "--dump", f"0:{result}"],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return np.frombuffer(result.read_bytes(), np.float16)[:rows].astype(np.float64)
+
+    def check_gemv(self, weight_type, size, offsets, decode, rows, k):
+        rng = np.random.default_rng(100 + weight_type)
+        blocks = random_blocks(rng, rows * (k // 256), size, offsets)
+        x = rng.normal(0, 1, k).astype(np.float16)
+        weights = decode(blocks).reshape(rows, k).astype(np.float16).astype(np.float64)
+        expected = (weights * x.astype(np.float64)).sum(axis=1)
+        np.testing.assert_allclose(self.gemv(blocks, x, rows, k, weight_type), expected, rtol=2e-3, atol=0.05)
+
+    def test_the_decode_product_reads_every_q4_k_scale_and_minimum(self):
+        # Random scale bytes use both layouts of the 6-bit fields (groups 0-3 and 4-7); 37 rows leave a
+        # threadgroup of four rows partly empty.
+        self.check_gemv(Q4_K, 144, (0, 2), decode_q4_k, 37, 768)
+
+    def test_the_decode_product_of_q6_k_blocks(self):
+        self.check_gemv(Q6_K, 210, (208,), decode_q6_k, 29, 512)
 
 
 if __name__ == "__main__":

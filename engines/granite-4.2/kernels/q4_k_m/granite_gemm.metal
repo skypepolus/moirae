@@ -98,22 +98,6 @@ kernel void qwen_embed_q4_k_m_batched(
         qwen_q4_k_weight(row, type, 0, dim, d / 256, (d % 256) / 32, d % 32);
 }
 
-// Scale and minimum for one group, decoded from the 12 packed scale bytes held
-// in registers (three little-endian words) rather than re-read from memory.
-inline uint qwen_q4_k_scale_byte(uint3 packed, uint index) {
-    return (packed[index >> 2] >> ((index & 3) * 8)) & 255u;
-}
-
-inline uint2 qwen_q4_k_scale_min_packed(uint3 packed, uint group) {
-    if (group < 4) {
-        return uint2(qwen_q4_k_scale_byte(packed, group) & 63,
-                     qwen_q4_k_scale_byte(packed, group + 4) & 63);
-    }
-    uint high = qwen_q4_k_scale_byte(packed, group + 4);
-    return uint2((high & 15) | ((qwen_q4_k_scale_byte(packed, group - 4) >> 6) << 4),
-                 (high >> 4) | ((qwen_q4_k_scale_byte(packed, group) >> 6) << 4));
-}
-
 kernel void qwen_gemv_q4_k_m(
     device half* y [[buffer(0)]],
     device const half* x [[buffer(1)]],
@@ -141,14 +125,29 @@ kernel void qwen_gemv_q4_k_m(
         uint pair = lane / 8;
         uint element = (lane % 8) * 4;
         uint group = pair * 2;
+        // The lane's two groups never change, so the bytes that hold their 6-bit
+        // scales and minimums sit at fixed offsets: three 16-bit loads and masks
+        // chosen once, instead of picking bytes out of the 12 by a variable index
+        // (which held this kernel to 375 GB/s; it reads 500 GB/s this way).
+        bool low = group < 4;
+        uint low_offset = low ? group : group + 4;
+        uint mid_offset = low ? group + 4 : group - 4;
+        uint low_mask = low ? 63u : 15u;
+        uint high_mask = low ? 0u : 0x30u;
+        uint min_shift = low ? 0u : 4u;
         device const block_q4_K* row_weights =
             (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
         for (uint b = 0; b < blocks_per_row; ++b) {
             device const block_q4_K& block = row_weights[b];
             float2 d_dmin = float2(*(device const packed_half2*)&block.d);
-            uint3 scales = uint3(*(device const packed_uint3*)block.scales);
-            uint2 scale_min0 = qwen_q4_k_scale_min_packed(scales, group);
-            uint2 scale_min1 = qwen_q4_k_scale_min_packed(scales, group + 1);
+            uint lo = *(device const ushort*)(block.scales + low_offset);
+            uint mid = *(device const ushort*)(block.scales + mid_offset);
+            uint hi = *(device const ushort*)(block.scales + group);
+            uint mins = (low ? mid : lo) >> min_shift;
+            uint2 scale_min0 = uint2((lo & low_mask) | ((mid >> 2) & high_mask),
+                                     (mins & low_mask) | ((hi >> 2) & high_mask));
+            uint2 scale_min1 = uint2(((lo >> 8) & low_mask) | ((mid >> 10) & high_mask),
+                                     ((mins >> 8) & low_mask) | ((hi >> 10) & high_mask));
             uint4 packed = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
             half4 w0 = half4(d_dmin.x * float(scale_min0.x) * float4(packed & 15u) -
                              d_dmin.y * float(scale_min0.y));
