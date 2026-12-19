@@ -667,10 +667,11 @@ int main(int argc, char** argv) {
         double prefill_tok_per_sec =
             prefill_elapsed > 0 ? prefill_token_count / prefill_elapsed : 0.0;
         printf("[Backend] Pre-fill complete: %llu tokens from offset %llu in %.3f s "
-               "(%.2f tok/s | TTFT: %.2f ms)\n",
+               "(%.2f tok/s | TTFT: %.2f ms | context: %u/%u tokens)\n",
                (unsigned long long)prefill_token_count,
                (unsigned long long)prefill_start, prefill_elapsed,
-               prefill_tok_per_sec, prefill_elapsed * 1000.0);
+               prefill_tok_per_sec, prefill_elapsed * 1000.0,
+               current_seq_len, session.metadata->context_limit);
         fflush(stdout);
 
         uint32_t generated_tokens = 0;
@@ -786,8 +787,9 @@ int main(int argc, char** argv) {
         double tok_per_sec = elapsed > 0 ? generated_tokens / elapsed : 0.0;
         double model_size_gb = (double)weights_size / (1024.0 * 1024.0 * 1024.0);
         printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | "
-               "~%.1f GB/s DRAM BW)%s\n",
+               "~%.1f GB/s DRAM BW | context: %u/%u tokens)%s\n",
                generated_tokens, elapsed, tok_per_sec, tok_per_sec * model_size_gb,
+               current_seq_len, session.metadata->context_limit,
                final_status == QWEN_SESSION_CONTEXT_FULL ? " [context full]" :
                final_status == QWEN_SESSION_HISTORY_FULL ? " [history storage full]" : "");
         fflush(stdout);

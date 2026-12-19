@@ -164,6 +164,18 @@ class Qwen35CheckpointTests(unittest.TestCase):
         found = re.findall(r"Pre-fill complete: (\d+) tokens", log)
         return int(found[-1]) if found else None
 
+    def assert_context_log(self, log):
+        prefill = re.search(
+            r"Pre-fill complete: \d+ tokens .*?context: (\d+)/(\d+) tokens", log)
+        generation = re.search(
+            r"Generation complete: (\d+) tokens .*?context: (\d+)/(\d+) tokens", log)
+        self.assertIsNotNone(prefill, log)
+        self.assertIsNotNone(generation, log)
+        prefill_context, context_limit = map(int, prefill.groups())
+        generated, final_context, generation_limit = map(int, generation.groups())
+        self.assertEqual(context_limit, generation_limit)
+        self.assertEqual(final_context, prefill_context + generated)
+
     def test_qwen3_8_resumes_with_the_same_history(self):
         engine = ENGINE
         if not (self.backend(engine).exists() and self.weights(engine).exists()
@@ -188,6 +200,8 @@ class Qwen35CheckpointTests(unittest.TestCase):
                 self.assertGreaterEqual(written, 0.9 * 32 * covers * 2048, (covers, written))
                 resumed = [log for log in logs if "Resumed from a saved state" in log]
                 self.assertGreaterEqual(len(resumed), 3, logs)
+                for log in logs:
+                    self.assert_context_log(log)
                 # The last turn replays nothing but its own prompt, where the control replays all of it.
                 self.assertLess(self.prefilled(logs[-1]), self.prefilled(control_logs[-1]) // 2, logs[-1])
 
