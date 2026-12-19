@@ -230,6 +230,34 @@ kernel void q35_dense_f16(device half *out [[buffer(0)]], device const half *x [
     if (lane == 0) out[(ulong)m * p.n + n] = half(sum);
 }
 
+/*
+ * q35_dense_f16 for two matrices at once and one thing to wait for (the decay and the update-strength projection
+ * of a decoded token): a threadgroup of ten SIMD groups to each output value, a thread on a run of k / 320 values,
+ * in fours, so that a product is 4 steps long at k = 5,120 and not 40. Dispatches run one after another, and a
+ * small kernel costs what its longest thread does: the two q35_dense_f16 of a layer took 22 us, this takes 1.
+ * out_a[m][n] = x[m] . w_a[n] where group.z is 0, out_b likewise where it is 1. k is a multiple of 4.
+ */
+kernel void q35_dense_pair_f16(device half *out_a [[buffer(0)]], device half *out_b [[buffer(1)]],
+                               device const half *x [[buffer(2)]], device const half *w_a [[buffer(3)]],
+                               device const half *w_b [[buffer(4)]], constant DenseParams &p [[buffer(5)]],
+                               uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]], uint simd_index [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[10];
+    const uint n = group.x, m = group.y;
+    device const half *row = (group.z == 0 ? w_a : w_b) + (ulong)n * p.k, *input = x + (ulong)m * p.k;
+    const uint fours = (p.k + 4 * 320 - 1) / (4 * 320);
+    float sum = 0.0f;
+    for (uint i = 0, k = local.x * fours * 4; i < fours && k < p.k; i++, k += 4) {
+        sum += dot(float4(*(device const packed_half4 *)(row + k)), float4(*(device const packed_half4 *)(input + k)));
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) partial[simd_index] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_index != 0) return;
+    const float total = simd_sum(lane < 10 ? partial[lane] : 0.0f);
+    if (lane == 0) (group.z == 0 ? out_a : out_b)[(ulong)m * p.n + n] = half(total);
+}
+
 /* ---- RMSNorm of a decoded token --------------------------------------------------------------------- */
 
 struct NormParams {

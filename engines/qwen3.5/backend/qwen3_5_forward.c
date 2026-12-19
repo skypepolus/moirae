@@ -174,10 +174,19 @@ static void gated_delta_net(Q35Forward *f, uint32_t layer, uint32_t tokens) {
     project(f, f->z, f->norm, &w->z, tokens, Q35_VALUE_TOTAL, Q35_HIDDEN);
     /* The decay and update-strength projections are FP16 in every precision. */
     DenseParams dense = {Q35_HIDDEN, Q35_V_HEADS, tokens};
-    custom("q35_dense_f16", (MetalBinding[]){{f->alpha, 0}, {f->norm, 0}, {f->weights, w->alpha.offset}}, 3, &dense,
-           sizeof dense, Q35_V_HEADS, tokens, 32);
-    custom("q35_dense_f16", (MetalBinding[]){{f->beta, 0}, {f->norm, 0}, {f->weights, w->beta.offset}}, 3, &dense,
-           sizeof dense, Q35_V_HEADS, tokens, 32);
+    if (tokens == 1) {
+        /* Both at once, a product spread over ten SIMD groups: see q35_dense_pair_f16. A batch gains nothing by it. */
+        const uint32_t groups[3] = {Q35_V_HEADS, 1, 2}, threads[3] = {320, 1, 1};
+        metal_dispatch_custom("q35_dense_pair_f16",
+                              (MetalBinding[]){{f->alpha, 0}, {f->beta, 0}, {f->norm, 0}, {f->weights, w->alpha.offset},
+                                               {f->weights, w->beta.offset}},
+                              5, &dense, sizeof dense, groups, threads);
+    } else {
+        custom("q35_dense_f16", (MetalBinding[]){{f->alpha, 0}, {f->norm, 0}, {f->weights, w->alpha.offset}}, 3, &dense,
+               sizeof dense, Q35_V_HEADS, tokens, 32);
+        custom("q35_dense_f16", (MetalBinding[]){{f->beta, 0}, {f->norm, 0}, {f->weights, w->beta.offset}}, 3, &dense,
+               sizeof dense, Q35_V_HEADS, tokens, 32);
+    }
     metal_barrier();
 
     ConvParams conv = {Q35_CONV_CHANNELS, Q35_CONV_TAPS, tokens};

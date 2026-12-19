@@ -242,6 +242,24 @@ class KernelTests(unittest.TestCase):
         out = np.frombuffer(result[0], np.float16)[:tokens * n].astype(np.float32).reshape(tokens, n)
         np.testing.assert_allclose(out, x @ w.T, rtol=2e-3, atol=2e-3)
 
+    def check_dense_pair(self, k, n, tokens):
+        rng = np.random.default_rng(12)
+        x = half(rng.normal(0, 1, (tokens, k)))
+        weights = [half(rng.normal(0, 0.3, (n, k))) for _ in range(2)]
+        result = self.run_kernel("q35_dense_pair_f16", (n, tokens, 2), (320, 1, 1),
+                                 {0: tokens * n * 2, 1: tokens * n * 2, 2: x.astype(np.float16),
+                                  3: weights[0].astype(np.float16), 4: weights[1].astype(np.float16)},
+                                 {5: struct.pack("<III", k, n, tokens)}, [0, 1])
+        for index, w in enumerate(weights):
+            out = np.frombuffer(result[index], np.float16)[:tokens * n].astype(np.float32).reshape(tokens, n)
+            np.testing.assert_allclose(out, x.astype(np.float64) @ w.T.astype(np.float64), rtol=2e-3, atol=2e-3)
+
+    def test_two_fp16_products_at_once_at_the_real_width(self):
+        self.check_dense_pair(5120, 48, 1)
+
+    def test_two_fp16_products_of_a_width_that_leaves_threads_idle(self):
+        self.check_dense_pair(320, 5, 3)
+
     # ---- RMSNorm of a decoded token ----
 
     def check_add_norm(self, dim):
