@@ -100,7 +100,8 @@ static uint32_t next_token_from_row(Q35Forward* f, const Q35Weights* weights, vo
                                     uint64_t history_count) {
     metal_dispatch_gemv_offset(logits, q35_norm(f), (uint64_t)row * Q35_HIDDEN * sizeof(uint16_t), weights_buffer,
                                weights->lm_head.offset, Q35_HIDDEN, Q35_VOCAB, 0, 0, weights->lm_head.ggml_type);
-    metal_dispatch_argmax(out_token_id, logits, Q35_VOCAB);
+    /* A sampling build draws from the logits and never reads the GPU's argmax. */
+    if (!MOIRAE_SAMPLING) metal_dispatch_argmax(out_token_id, logits, Q35_VOCAB);
     metal_commit_and_wait();
     return pick_token(logits, out_token_id, history, history_count);
 }
