@@ -44,6 +44,8 @@ struct Q35Forward {
 /* A few tokens over a long cache (decoding) are attended in key ranges of their own: q35_attention_split. */
 #define SPLIT_MAX_TOKENS 8
 #define SPLIT_MAX_RANGES 64
+_Static_assert(SPLIT_MAX_RANGES <= 256 && Q35_HEAD_DIM <= 256,
+               "q35_attention_merge gives a thread of its 256 to a range and q35_attention_split one to a dimension");
 /* Threadgroups a head takes in q35_attention_flash_<head size> (the DSPLIT of its instance in the kernel file). */
 #define FLASH_DSPLIT (Q35_HEAD_DIM == 256 ? 2u : 1u)
 #ifdef QWEN35_TINY

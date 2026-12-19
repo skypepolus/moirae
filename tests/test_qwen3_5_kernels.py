@@ -408,6 +408,10 @@ class KernelTests(unittest.TestCase):
         self.check_split_attention(REAL, 1, 3000, 256, 11)
         self.check_split_attention(REAL, 1, 1300, 256, 16)  # 6 ranges: the merge takes four and then two
 
+    def test_split_attention_over_ranges_of_several_tiles(self):
+        # 2,101 positions in ranges of 1,024: four tiles, four tiles and a short one, a maximum carried between them.
+        self.check_split_attention(REAL, 1, 2100, 1024, 17)
+
     def test_split_attention_with_a_range_that_is_not_whole(self):
         self.check_split_attention(REAL, 1, 1000, 504, 12)  # 1001 positions: ranges of 504 and 497
 
@@ -419,6 +423,11 @@ class KernelTests(unittest.TestCase):
 
     def test_split_attention_over_a_cache_of_one_position(self):
         self.check_split_attention(SMALL, 1, 0, 8, 15)
+
+    def test_split_attention_for_the_tiny_model(self):
+        tiny = dict(SMALL, heads=4, kv_heads=2, head_dim=32)
+        self.check_split_attention(tiny, 1, 19, 256, 19)
+        self.check_split_attention(tiny, 3, 600, 256, 20)
 
     def test_attention_over_the_first_position_only(self):
         self.check_attention(SMALL, 1, 0, 9)

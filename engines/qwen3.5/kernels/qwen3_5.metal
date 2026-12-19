@@ -462,92 +462,144 @@ struct SplitParams {
     uint first_position;
     uint tokens;
     uint splits;  /* key ranges per (token, head), at most 256 */
-    uint chunk;   /* positions in each range, a multiple of 8 */
+    uint chunk;   /* positions in each range */
 };
 
 /* The maximum of no score: finite, so that nothing here computes with an infinity. */
 #define SPLIT_NONE (-1e30f)
 
+/* The PL values of a head that a lane holds, as float: four to a load and to a product where PL allows. Scalar
+ * arrays of PL values, loaded and multiplied one at a time, read the cache at 404 GB/s where this reads 487. */
+template <uint PL>
+struct LaneValues {
+    float4 four[PL >= 4 ? PL / 4 : 1];
+    float one[PL % 4 ? PL % 4 : 1];
+};
+
+template <uint PL>
+static inline LaneValues<PL> lane_values(device const half *from, float scale) {
+    LaneValues<PL> v;
+    for (uint i = 0; i < PL / 4; i++) v.four[i] = float4(*(device const packed_half4 *)(from + 4 * i)) * scale;
+    for (uint i = 0; i < PL % 4; i++) v.one[i] = float(from[PL / 4 * 4 + i]) * scale;
+    return v;
+}
+
+template <uint PL>
+static inline float lane_dot(const LaneValues<PL> a, const LaneValues<PL> b) {
+    float sum = 0.0f;
+    for (uint i = 0; i < PL / 4; i++) sum += dot(a.four[i], b.four[i]);
+    for (uint i = 0; i < PL % 4; i++) sum += a.one[i] * b.one[i];
+    return sum;
+}
+
 /*
- * Split-K attention for a few tokens over a long cache (decoding): q35_attention gives each (token, head) one
- * threadgroup, which walks the whole cache by itself: one token keeps 24 of the GPU's threadgroups busy, and the
- * six query heads of a key-value head each read its keys and values over again. Here a threadgroup takes one
- * range of `chunk` positions of one (token, key-value head) and serves all G query heads of the head from a
- * single read; it writes each one's unnormalized partial result (the running maximum m, the sum l and the
+ * Causal grouped-query attention with the output gate for a few tokens (decoding), by key ranges:
+ * out = softmax(q k^T / sqrt(head_dim)) v * sigmoid(gate), the caches being [position][kv_heads][head_dim].
+ * q35_attention_split_<G>_<PL> gives one range of `chunk` positions of one (token, key-value head) to a
+ * threadgroup, which serves all G query heads of the head from a single read of the keys and of the values; it
+ * writes each one's unnormalized partial result (the maximum score m, the sum of the weights l and the
  * accumulator, all FP32) to partials[((token * heads + head) * splits + split) * (head_dim + 2)], and
- * q35_attention_merge combines the ranges. A range past the token's last position writes m = -inf, which the
- * merge skips. G (query heads per key-value head) and PL (head_dim / 32) are template parameters, so that
- * the per-lane vectors live in registers; the instances are named q35_attention_split_<G>_<PL>.
+ * q35_attention_merge combines the ranges. A range past the token's last position writes m = SPLIT_NONE and
+ * weighs nothing.
+ *
+ * A threadgroup is 256 threads and walks its range in tiles of 256 positions, in three phases a tile:
+ *   1. scores: a SIMD group to a position (every eighth of the tile), a lane to PL = head_dim / 32 dimensions,
+ *      the G queries in registers;
+ *   2. each query head's running maximum and the weights exp(s - m), a thread to a position, so that a weight
+ *      costs one exponential;
+ *   3. values: a thread to a dimension, the tile's positions four at a time against the G rows of weights.
+ * A thread keeps G accumulators, G sums and G maxima between tiles, what it walks is in proportion to the
+ * positions of its tile, and over a long cache each pass over the keys or the values is bound by memory:
+ * 485 GB/s over 512K positions. An online softmax in every lane for every position (two exponentials and the
+ * rescaling of eight accumulators for each head) read 258 GB/s.
  */
 template <uint G, uint PL>
 static inline void attention_split_body(device float *partials, device const half *q, device const half *k_cache,
-                                        device const half *v_cache, constant SplitParams &p, uint3 group, uint lane,
-                                        uint sg, threadgroup float *shared_m, threadgroup float *shared_l,
-                                        threadgroup float *shared_acc) {
+                                        device const half *v_cache, constant SplitParams &p, uint3 group, uint tid,
+                                        uint lane, uint sg, threadgroup float *weight, threadgroup float *shared) {
     const uint split = group.x, kv = group.y, token = group.z;
     const uint last = p.first_position + token;
     const uint begin = split * p.chunk, end = min(begin + p.chunk, last + 1);
+    const uint stride = p.kv_heads * p.head_dim;
     const float scale = 1.0f / sqrt(float(p.head_dim));
 
-    float qv[G][PL], acc[G][PL], m[G], l[G];
+    float m[G], sum[G], acc[G];
     for (uint h = 0; h < G; h++) {
-        device const half *query = q + ((ulong)token * p.heads + kv * G + h) * p.head_dim + lane * PL;
-        for (uint i = 0; i < PL; i++) {
-            qv[h][i] = float(query[i]) * scale;
-            acc[h][i] = 0.0f;
-        }
-        m[h] = -INFINITY;
-        l[h] = 0.0f;
+        m[h] = SPLIT_NONE;
+        sum[h] = 0.0f;
+        acc[h] = 0.0f;
     }
-    for (uint pos = begin + sg; pos < end; pos += 8) {
-        const ulong at = ((ulong)pos * p.kv_heads + kv) * p.head_dim + lane * PL;
-        float key[PL], value[PL];
-        for (uint i = 0; i < PL; i++) {
-            key[i] = float(k_cache[at + i]);
-            value[i] = float(v_cache[at + i]);
+    for (uint tile = begin; tile < end; tile += 256) {
+        const uint count = min(end - tile, 256u);
+        {
+            LaneValues<PL> query[G];
+            float top[G];
+            for (uint h = 0; h < G; h++) {
+                query[h] = lane_values<PL>(q + ((ulong)token * p.heads + kv * G + h) * p.head_dim + lane * PL, scale);
+                top[h] = SPLIT_NONE;
+            }
+            for (uint at = sg; at < count; at += 8) {
+                const LaneValues<PL> key =
+                    lane_values<PL>(k_cache + ((ulong)(tile + at) * p.kv_heads + kv) * p.head_dim + lane * PL, 1.0f);
+                for (uint h = 0; h < G; h++) {
+                    const float s = simd_sum(lane_dot<PL>(query[h], key));
+                    top[h] = max(top[h], s);
+                    if (lane == 0) weight[h * 256 + at] = s;
+                }
+            }
+            if (lane == 0) {
+                for (uint h = 0; h < G; h++) shared[sg * G + h] = top[h];
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint h = 0; h < G; h++) {
-            float dot_value = 0.0f;
-            for (uint i = 0; i < PL; i++) dot_value += qv[h][i] * key[i];
-            const float s = simd_sum(dot_value);
-            const float m_new = max(m[h], s);
-            const float old = m[h] == -INFINITY ? 0.0f : exp(m[h] - m_new);
-            const float w = exp(s - m_new);
-            for (uint i = 0; i < PL; i++) acc[h][i] = acc[h][i] * old + w * value[i];
-            l[h] = l[h] * old + w;
-            m[h] = m_new;
+            const float top = simd_max(lane < 8 ? shared[lane * G + h] : SPLIT_NONE);
+            if (top > m[h]) {
+                /* What was gathered under a smaller maximum shrinks; before the first score there is nothing. */
+                const float fade = m[h] > 0.5f * SPLIT_NONE ? exp(m[h] - top) : 0.0f;
+                acc[h] *= fade;
+                sum[h] *= fade;
+                m[h] = top;
+            }
+            if (tid < count) {
+                const float w = exp(weight[h * 256 + tid] - m[h]);
+                weight[h * 256 + tid] = w;
+                sum[h] += w;
+            }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < p.head_dim) {
+            device const half *value = v_cache + ((ulong)tile * p.kv_heads + kv) * p.head_dim + tid;
+            uint i = 0;
+            for (; i + 4 <= count; i += 4) {
+                const float4 v4 = float4(float(value[(ulong)i * stride]), float(value[(ulong)(i + 1) * stride]),
+                                         float(value[(ulong)(i + 2) * stride]), float(value[(ulong)(i + 3) * stride]));
+                for (uint h = 0; h < G; h++) {
+                    acc[h] += dot(v4, float4(*(threadgroup const packed_float4 *)(weight + h * 256 + i)));
+                }
+            }
+            for (; i < count; i++) {
+                const float v = float(value[(ulong)i * stride]);
+                for (uint h = 0; h < G; h++) acc[h] += v * weight[h * 256 + i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* the next tile writes its scores */
     }
 
-    /* The eight SIMD groups' results are merged one query head at a time through a buffer of 8 rows. */
-    if (lane == 0) {
-        for (uint h = 0; h < G; h++) {
-            shared_m[sg * G + h] = m[h];
-            shared_l[sg * G + h] = l[h];
-        }
-    }
     for (uint h = 0; h < G; h++) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = 0; i < PL; i++) shared_acc[sg * PL * 32 + lane * PL + i] = acc[h][i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0) continue;
-        float big = -INFINITY;
-        for (uint s = 0; s < 8; s++) big = max(big, shared_m[s * G + h]);
-        float weights[8], total = 0.0f;
-        for (uint s = 0; s < 8; s++) {
-            weights[s] = shared_m[s * G + h] == -INFINITY ? 0.0f : exp(shared_m[s * G + h] - big);
-            total += shared_l[s * G + h] * weights[s];
-        }
+        const float total = simd_sum(sum[h]);
+        if (lane == 0) shared[sg * G + h] = total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < G; h++) {
         device float *slot = partials + (((ulong)token * p.heads + kv * G + h) * p.splits + split) * (p.head_dim + 2);
-        if (lane == 0) {
-            slot[0] = big;
-            slot[1] = total;
-        }
-        for (uint i = 0; i < PL; i++) {
-            const uint d = lane * PL + i;
-            float sum = 0.0f;
-            for (uint s = 0; s < 8; s++) sum += shared_acc[s * PL * 32 + d] * weights[s];
-            slot[2 + d] = sum;
+        if (tid < p.head_dim) slot[2 + tid] = acc[h];
+        if (sg == 0) {
+            const float total = simd_sum(lane < 8 ? shared[lane * G + h] : 0.0f);
+            if (lane == 0) {
+                slot[0] = m[h];
+                slot[1] = total;
+            }
         }
     }
 }
@@ -557,10 +609,10 @@ static inline void attention_split_body(device float *partials, device const hal
         device float *partials [[buffer(0)]], device const half *q [[buffer(1)]],                                \
         device const half *k_cache [[buffer(2)]], device const half *v_cache [[buffer(3)]],                     \
         constant SplitParams &p [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],                    \
-        uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                  \
-        threadgroup float shared_m[8 * G], shared_l[8 * G], shared_acc[8 * PL * 32];                             \
-        attention_split_body<G, PL>(partials, q, k_cache, v_cache, p, group, lane, sg, shared_m, shared_l,       \
-                                    shared_acc);                                                                 \
+        uint3 local [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                \
+        uint sg [[simdgroup_index_in_threadgroup]]) {                                                            \
+        threadgroup float weight[G * 256], shared[8 * G];                                                        \
+        attention_split_body<G, PL>(partials, q, k_cache, v_cache, p, group, local.x, lane, sg, weight, shared); \
     }
 
 ATTENTION_SPLIT_KERNEL(6, 8)  /* Qwen3.8-27B: 24 query heads on 4 key-value heads of 256 */
