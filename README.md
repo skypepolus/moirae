@@ -43,11 +43,26 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
-
 * **Current Targets**: the 20 generation profiles listed under [Supported models](#supported-models)
 
-
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
+
+### Build prerequisite: Xcode Metal toolchain
+
+Building Moirae requires the full Xcode application and its downloadable
+`MetalToolchain` component; the command-line tools alone do not supply the
+shader compiler and `metallib` linker. Recent Xcode versions can expose a
+`metal` shim while the component payload is absent. If a build reports that the
+Metal compiler is missing:
+
+```bash
+xcodebuild -downloadComponent MetalToolchain
+xcrun --sdk macosx metal --version
+xcrun --sdk macosx --find metallib
+```
+
+Run the same download command again after upgrading Xcode when the tools stop
+launching. The root repository's `make check` includes this prerequisite check.
 
 
 
@@ -323,7 +338,12 @@ Q4_K_M uses the 128-token × 32-output-column MPP tile by default. Set
 (default 8192). Every backend applying it uses the smaller of that ceiling and
 75% of the remaining model context/history capacity, leaving headroom for tool
 results and the next turn. Set a lower ceiling for paired throughput
-measurements.
+measurements. A model's reasoning counts toward the ceiling, and a reply that
+reaches it ends with `ETB` in place of the model's own end (Moirai's
+`finish: length`), so a long deliberation can use all of it before the answer
+begins. Only the backend reads the variable, from the environment it inherits
+from the process that starts it (a gateway, and whatever started that); RWKV-7
+reads `MOIRAE_RWKV7_MAX_GEN_TOKENS` instead.
 
 ### Session history and context offsets
 
@@ -1107,7 +1127,9 @@ before every turn equals that of one backend that served the whole conversation 
 **Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
 Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see
 `FS name SUB` in [PROTOCOL.md](../ananke/docs/PROTOCOL.md). Prefill and decode speeds are in
-[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 30 tok/s with a short context and 20 at 121K tokens).
+[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 30 tok/s with a short context and 20 at
+121K tokens for the first seconds; as the machine heats, a long reply is 15% slower after two minutes and more than
+a third slower after half an hour).
 
 **Checked against Hugging Face** (`make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`, FP16, 32 generated tokens each): text prompts in
 English, Korean and code, a picture, and a video all match token for token; the Q4_K_M build follows within the

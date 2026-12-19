@@ -37,6 +37,12 @@ Columns:
 Results are single trials unless noted, and are specific to the stated
 hardware and prompt; see the caveats in PERFORMANCE.md.
 
+A decode figure is the mean over the tokens a run generated (at most its Gen
+cap). A run of 32 to 96 tokens is over in seconds and starts from a rested
+machine; a reply of thousands of tokens is slower as the machine heats, and so
+is anything measured while another program draws on the GPU (PERFORMANCE.md,
+"Qwen3.8 decode over a long reply").
+
 ## Results
 
 | Commit | Date | Hardware | Model / Precision | Prompt tok | Gen cap | Prefill (tok/s) | Decode (tok/s) | Notes |
@@ -89,3 +95,4 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | d28fd66 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 15.33 | long context; same method |
 | 1a75b02 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 19.76 | long context; same method |
 | fbb927b | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 19.85 | long context; same method (about 469 GB/s, 76.4% of 614 GB/s) |
+| 2884b6f-dirty | 2026-12-19 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 7599 | 3072 | 449.40 | 25.23 | sustained: one generation from a rested machine, 27.4 tok/s in its first 10 s and 23.5 in its last, as the machine heats; single trial, default sampling, the backend alone with its output discarded, an agent session at work in VS Code; working tree, whose only code changes from the commit are log lines |

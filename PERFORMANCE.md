@@ -1185,6 +1185,54 @@ and 24.2188) and are now equal, so that the lower token wins; the largest logit 
 one such unit. The seven Hugging Face oracles match, and the kernels are checked against NumPy at whole and part
 tiles, ranges of several tiles, empty ranges and the tiny model's sizes.
 
+### Qwen3.8 decode over a long reply: heat, and who else is on the GPU (Q4_K_M, 512K YaRN profile)
+
+The decode figures above are of 32 to 96 tokens on a rested machine, a few seconds each. A reply of thousands of
+tokens is slower, and slower the longer the machine has been generating.
+
+One generation of 3,072 tokens from rest (the backend alone, its output discarded; the context goes from 7.6K to
+10.7K tokens, between the 29.0 tok/s of 6.1K tokens and the 26.4 of 26.6K above), in windows of 10 s:
+
+| Seconds | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100 | 110 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tok/s | 27.4 | 26.8 | 26.0 | 25.6 | 25.5 | 25.1 | 25.1 | 25.0 | 24.9 | 24.2 | 23.5 |
+
+That is 25.2 tok/s over the whole of it. The state is the machine's and not the process's: a new backend started 4 s
+after such a generation decodes a 65-token prompt at 26.4 tok/s, after 60 s of rest at 30.0 and after two minutes more
+at 29.9. Through the gateway to a terminal, replies of 8,192 tokens ran at 23.6, 21.6 and 22.6 tok/s (contexts of 7.8K
+to 33.5K tokens) and one of 17,548 tokens at 21.8 tok/s (13 minutes). The next, begun a minute after that one, was
+22,844 tokens at 18.6 tok/s (20 minutes, 25.4K to 48.2K tokens): it started at 26.2 tok/s, ran at 18.4 from its fifth
+minute to its fourteenth (19.8 while the screen was quiet, the second table below) and at 15.5 in its last, where a
+short run gives about 24.6 (between the rows of 26.5K and 121K tokens). By the accounting of the tables above the
+long replies read 55 to 65% of 614 GB/s, and the standalone generation 67%, where the short runs read 75%.
+
+It is heat. macOS's thermal pressure level (`notifyutil -g com.apple.system.thermalpressurelevel`) was 0 when that last
+reply began and 2 ("heavy") five minutes into it, and 2 to its end, through which the engine went on slowing.
+`pmset -g therm` does not tell: it showed no warning after a generation that had slowed by 14% in two minutes. The Mac
+was on AC power in the Automatic energy mode (`powermode 0` in `pmset -g`); High Power mode was not tried.
+
+**Who else is on the GPU.** The IORegistry keeps the GPU time of every process (`ioreg -r -c IOGPUDeviceUserClient
+-w0`: `accumulatedGPUTime`, in ns, under each `IOUserClientCreator`), and the differences of two readings add up to
+the device's utilization, 98% while a reply is generated. During ten minutes of that reply (31.6K to 41.6K tokens of
+context), as an agent session in a VS Code window stopped and started again, in windows of 10 s:
+
+| On screen | Engine | WindowServer | VS Code | Terminal | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| the reply streaming in Terminal, the VS Code session at work (42 windows) | 75 to 81% | 9 to 11% | 8 to 14% | 0.3% | 17.8 to 18.7 tok/s |
+| the reply streaming in Terminal, VS Code idle (8 windows) | 97 to 98% | 0.3 to 0.5% | 0.0% | 0.3% | 19.8 to 19.9 tok/s |
+
+A terminal that shows the reply costs under 1% of the GPU's time, WindowServer's part included. An editor window that
+animates takes a fifth of the accounted time and 7% of the speed (18.4 against 19.8 tok/s): the engine does a token in
+42 ms of its own accounted time while it shares and in 49 ms when it does not, so what is accounted to the others is
+not all lost to it. The decode figures of the three sections above and their rows in [BENCHMARK.md](BENCHMARK.md)
+were measured from such a session, so a quiet screen should read a few percent higher: the gateway's first short
+replies, with VS Code idle, ran at 30.8 tok/s at 2.5K to 3K tokens of context, where the 1,485-token row has 29.4.
+The two were not measured side by side.
+
+**How it was measured.** With no load of its own: every 10 s the token count of the session that is generating
+(`end_offset` in its `context.meta`), the two readings above and the thermal level. No model was run for the second
+table.
+
 ### Qwen3.8 video input
 
 A video is read by the input frontend (AVFoundation decode, Pillow-exact resize, one pair of frames to a group of
