@@ -98,6 +98,8 @@ kernel void qwen_embed_q4_k_m_batched(
         qwen_q4_k_weight(row, type, 0, dim, d / 256, (d % 256) / 32, d % 32);
 }
 
+// One token's product. A SIMD group owns a row and takes two blocks a step, 16 lanes
+// to each; a threadgroup is four rows.
 kernel void qwen_gemv_q4_k_m(
     device half* y [[buffer(0)]],
     device const half* x [[buffer(1)]],
@@ -108,27 +110,30 @@ kernel void qwen_gemv_q4_k_m(
     constant uint& has_bias [[buffer(6)]],
     constant uint& type [[buffer(7)]],
     uint tg_row_base [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint simd_id = tid / 32;
-    uint lane = tid % 32;
     uint row = tg_row_base * 4 + simd_id;
     if (row >= N) return;
 
     float lane_accum = 0.0f;
     uint blocks_per_row = K / 256;
+    uint block_offset = lane / 16;
 
     if (type == 12) {
-        // Each lane owns four consecutive packed bytes of one group pair: eight
-        // weights per block from one 4-byte load, with the block's scales and
-        // d/dmin each read once. The per-weight arithmetic is unchanged.
-        uint pair = lane / 8;
-        uint element = (lane % 8) * 4;
+        // Each lane owns eight consecutive packed bytes of one group pair: 16
+        // weights per step from two 4-byte loads, with the block's d/dmin read
+        // once. The per-weight arithmetic is that of the prefill decoder. With
+        // four bytes to a lane and one block a step the kernel read 472 GB/s;
+        // this way it reads 515 GB/s, as much as the Q6_K path below.
+        uint lane16 = lane % 16;
+        uint pair = lane16 / 4;
+        uint element = (lane16 % 4) * 8;
         uint group = pair * 2;
         // The lane's two groups never change, so the bytes that hold their 6-bit
         // scales and minimums sit at fixed offsets: three 16-bit loads and masks
         // chosen once, instead of picking bytes out of the 12 by a variable index
-        // (which held this kernel to 375 GB/s; it reads 500 GB/s this way).
+        // (which held this kernel to 375 GB/s).
         bool low = group < 4;
         uint low_offset = low ? group : group + 4;
         uint mid_offset = low ? group + 4 : group - 4;
@@ -137,31 +142,34 @@ kernel void qwen_gemv_q4_k_m(
         uint min_shift = low ? 0u : 4u;
         device const block_q4_K* row_weights =
             (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
-        for (uint b = 0; b < blocks_per_row; ++b) {
-            device const block_q4_K& block = row_weights[b];
+        for (uint b = 0; b < blocks_per_row; b += 2) {
+            uint index = b + block_offset;
+            if (index >= blocks_per_row) continue;
+            device const block_q4_K& block = row_weights[index];
             float2 d_dmin = float2(*(device const packed_half2*)&block.d);
             uint lo = *(device const ushort*)(block.scales + low_offset);
             uint mid = *(device const ushort*)(block.scales + mid_offset);
             uint hi = *(device const ushort*)(block.scales + group);
             uint mins = (low ? mid : lo) >> min_shift;
-            uint2 scale_min0 = uint2((lo & low_mask) | ((mid >> 2) & high_mask),
-                                     (mins & low_mask) | ((hi >> 2) & high_mask));
-            uint2 scale_min1 = uint2(((lo >> 8) & low_mask) | ((mid >> 10) & high_mask),
-                                     ((mins >> 8) & low_mask) | ((hi >> 10) & high_mask));
-            uint4 packed = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
-            half4 w0 = half4(d_dmin.x * float(scale_min0.x) * float4(packed & 15u) -
-                             d_dmin.y * float(scale_min0.y));
-            half4 w1 = half4(d_dmin.x * float(scale_min1.x) * float4(packed >> 4u) -
-                             d_dmin.y * float(scale_min1.y));
-            uint k = b * 256 + group * 32 + element;
-            float4 x0 = float4(*(device const packed_half4*)(x + k));
-            float4 x1 = float4(*(device const packed_half4*)(x + k + 32));
-            lane_accum += dot(float4(w0), x0) + dot(float4(w1), x1);
+            float scale0 = d_dmin.x * float((lo & low_mask) | ((mid >> 2) & high_mask));
+            float min0 = d_dmin.y * float((mins & low_mask) | ((hi >> 2) & high_mask));
+            float scale1 = d_dmin.x * float(((lo >> 8) & low_mask) | ((mid >> 10) & high_mask));
+            float min1 = d_dmin.y * float(((mins >> 8) & low_mask) | ((hi >> 10) & high_mask));
+            uint4 packed0 = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
+            uint4 packed1 = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element + 4));
+            half4 w00 = half4(scale0 * float4(packed0 & 15u) - min0);
+            half4 w01 = half4(scale0 * float4(packed1 & 15u) - min0);
+            half4 w10 = half4(scale1 * float4(packed0 >> 4u) - min1);
+            half4 w11 = half4(scale1 * float4(packed1 >> 4u) - min1);
+            uint k = index * 256 + group * 32 + element;
+            lane_accum += dot(float4(w00), float4(*(device const packed_half4*)(x + k))) +
+                          dot(float4(w01), float4(*(device const packed_half4*)(x + k + 4))) +
+                          dot(float4(w10), float4(*(device const packed_half4*)(x + k + 32))) +
+                          dot(float4(w11), float4(*(device const packed_half4*)(x + k + 36)));
         }
     } else {
         // Q6_K: each lane owns four consecutive positions of one half block,
-        // which is 16 weights, so a SIMD group covers two blocks per step.
-        uint block_offset = lane / 16;
+        // which is 16 weights.
         uint half_block = (lane / 8) % 2;
         uint position = (lane % 8) * 4;
         uint scale_index = position / 16;
