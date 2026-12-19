@@ -73,3 +73,19 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | 1172350 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 60.86 | 28.66 | short prompt; same method |
 | 86a0fa4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 61.23 | 29.56 | short prompt; same method |
 | 9b2600c | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.38 | 29.79 | short prompt; same method (about 468 GB/s, 76% of 614 GB/s) |
+| b37e7da | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 495.38 | 28.10 | control, the code of 9b2600c again; default sampling, median of 3, the four commits run in rotation from clean exports, with Spotlight and OneDrive busy (about 265% CPU) |
+| d28fd66 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 495.82 | 28.74 | q35_attention_merge on 256 threads a head; same method |
+| 1a75b02 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 495.95 | 29.18 | q35_attention_split walks its range in tiles; same method |
+| fbb927b | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 495.32 | 29.36 | 16 attention ranges until a range fills a tile; same method (about 464 GB/s, 75.5% of 614 GB/s, counting 64 KiB of cache a position with the 15.7 GB of weights and state) |
+| b37e7da | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.45 | 29.72 | short prompt, control; same method |
+| d28fd66 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.53 | 29.70 | short prompt; same method |
+| 1a75b02 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.88 | 29.78 | short prompt; same method |
+| fbb927b | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.76 | 29.77 | short prompt; same method (about 468 GB/s, 76.2% of 614 GB/s) |
+| b37e7da | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 26533 | 96 | | 24.01 | long context, control: each run resumes a clone of one session (26,471 tokens, prefilled once by this commit at 386 tok/s) and takes a 62-token prompt (35 tok/s), so Prompt tok is the context that decoding starts from; default sampling, median of 3, the four commits in rotation from clean exports, Spotlight and OneDrive busy as above |
+| d28fd66 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 26533 | 96 | | 24.54 | long context; same method |
+| 1a75b02 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 26533 | 96 | | 26.64 | long context; same method |
+| fbb927b | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 26533 | 96 | | 26.52 | long context; same method (about 463 GB/s, 75.3% of 614 GB/s). Under 1a75b02 here, and by 0.3% in a paired rerun of six (26.54 against 26.62): 104 ranges of a tile against 64 of 416 positions |
+| b37e7da | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 15.09 | long context, control: the same from a session of 121,071 tokens (prefilled at 147 tok/s; the 62-token prompt at 22 tok/s) |
+| d28fd66 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 15.33 | long context; same method |
+| 1a75b02 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 19.76 | long context; same method |
+| fbb927b | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 121133 | 96 | | 19.85 | long context; same method (about 469 GB/s, 76.4% of 614 GB/s) |
