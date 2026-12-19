@@ -317,33 +317,8 @@ class KernelTests(unittest.TestCase):
         np.testing.assert_allclose(actual, expected.numpy(), rtol=1e-6)
         self.assertAlmostEqual(actual_scale, scale, places=7)
 
-    def check_attention(self, d, tokens, first, seed):
-        rng = np.random.default_rng(seed)
-        total = first + tokens
-        q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
-        keys = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
-        values = half(rng.normal(0, 1, (total, d["kv_heads"], d["head_dim"])))
-        gate = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
-        expected = reference.attend(q, keys, values, gate, first)
-        result = self.run_kernel(
-            "q35_attention", (tokens, d["heads"], 1), (256, 1, 1),
-            {0: expected.size * 2, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16),
-             4: gate.astype(np.float16)},
-            {5: struct.pack("<IIIII", d["heads"], d["kv_heads"], d["head_dim"], first, tokens)}, [0])
-        out = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
-        np.testing.assert_allclose(out, expected, rtol=3e-3, atol=3e-3)
-
-    def test_attention_over_a_prompt(self):
-        self.check_attention(SMALL, 9, 0, 6)
-
-    def test_attention_for_one_token_after_a_long_cache(self):
-        self.check_attention(REAL, 1, 700, 7)
-
-    def test_attention_for_a_chunk_after_a_cache(self):
-        self.check_attention(REAL, 4, 37, 8)
-
     def check_flash_attention(self, d, tokens, first, seed):
-        """q35_attention_flash gives what the reference (and q35_attention) give, for a batch of tokens."""
+        """q35_attention_flash gives what the reference gives, for a batch of tokens."""
         rng = np.random.default_rng(seed)
         total = first + tokens
         q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
@@ -381,7 +356,7 @@ class KernelTests(unittest.TestCase):
         self.check_flash_attention(tiny, 50, 7, 29)
 
     def check_split_attention(self, d, tokens, first, chunk, seed):
-        """q35_attention_split and q35_attention_merge give what the reference (and q35_attention) give."""
+        """q35_attention_split and q35_attention_merge give what the reference gives."""
         rng = np.random.default_rng(seed)
         total = first + tokens
         q = half(rng.normal(0, 1, (tokens, d["heads"], d["head_dim"])))
@@ -423,14 +398,12 @@ class KernelTests(unittest.TestCase):
 
     def test_split_attention_over_a_cache_of_one_position(self):
         self.check_split_attention(SMALL, 1, 0, 8, 15)
+        self.check_split_attention(SMALL, 1, 0, 16, 18)  # as the engine asks: one range of 16
 
     def test_split_attention_for_the_tiny_model(self):
         tiny = dict(SMALL, heads=4, kv_heads=2, head_dim=32)
         self.check_split_attention(tiny, 1, 19, 256, 19)
         self.check_split_attention(tiny, 3, 600, 256, 20)
-
-    def test_attention_over_the_first_position_only(self):
-        self.check_attention(SMALL, 1, 0, 9)
 
 
 if __name__ == "__main__":

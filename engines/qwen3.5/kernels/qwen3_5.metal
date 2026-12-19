@@ -392,69 +392,6 @@ struct AttnParams {
     uint tokens;
 };
 
-/*
- * Causal grouped-query attention with the output gate: out = softmax(q k^T / sqrt(head_dim)) v * sigmoid(gate).
- * One threadgroup of 8 SIMD groups per (token, query head). Each SIMD group walks every eighth key with an
- * online softmax, its lanes holding head_dim / 32 values each; the eight partial results are merged at the
- * end. The caches are [position][kv_heads][head_dim].
- */
-kernel void q35_attention(device half *out [[buffer(0)]], device const half *q [[buffer(1)]],
-                          device const half *k_cache [[buffer(2)]], device const half *v_cache [[buffer(3)]],
-                          device const half *gate [[buffer(4)]], constant AttnParams &p [[buffer(5)]],
-                          uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint token = group.x, head = group.y;
-    const uint per_lane = p.head_dim / 32;
-    const uint kv = head / (p.heads / p.kv_heads);
-    const uint last = p.first_position + token;
-    const float scale = 1.0f / sqrt(float(p.head_dim));
-    device const half *query = q + ((ulong)token * p.heads + head) * p.head_dim;
-
-    float qv[8], acc[8];
-    for (uint i = 0; i < per_lane; i++) {
-        qv[i] = float(query[lane * per_lane + i]) * scale;
-        acc[i] = 0.0f;
-    }
-    float m = -INFINITY, l = 0.0f;
-    for (uint pos = sg; pos <= last; pos += 8) {
-        device const half *key = k_cache + ((ulong)pos * p.kv_heads + kv) * p.head_dim + lane * per_lane;
-        float dot_value = 0.0f;
-        for (uint i = 0; i < per_lane; i++) dot_value += qv[i] * float(key[i]);
-        float s = simd_sum(dot_value);
-        float m_new = max(m, s);
-        float old = m == -INFINITY ? 0.0f : exp(m - m_new);
-        float w = exp(s - m_new);
-        device const half *value = v_cache + ((ulong)pos * p.kv_heads + kv) * p.head_dim + lane * per_lane;
-        for (uint i = 0; i < per_lane; i++) acc[i] = acc[i] * old + w * float(value[i]);
-        l = l * old + w;
-        m = m_new;
-    }
-
-    threadgroup float shared_m[8], shared_l[8], shared_acc[8][256];
-    if (lane == 0) {
-        shared_m[sg] = m;
-        shared_l[sg] = l;
-    }
-    for (uint i = 0; i < per_lane; i++) shared_acc[sg][lane * per_lane + i] = acc[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-    float big = -INFINITY;
-    for (uint s = 0; s < 8; s++) big = max(big, shared_m[s]);
-    float total = 0.0f;
-    float weights[8];
-    for (uint s = 0; s < 8; s++) {
-        weights[s] = shared_m[s] == -INFINITY ? 0.0f : exp(shared_m[s] - big);
-        total += shared_l[s] * weights[s];
-    }
-    for (uint i = 0; i < per_lane; i++) {
-        uint d = lane * per_lane + i;
-        float sum = 0.0f;
-        for (uint s = 0; s < 8; s++) sum += shared_acc[s][d] * weights[s];
-        ulong at = ((ulong)token * p.heads + head) * p.head_dim + d;
-        out[at] = half(sum / total * sigmoid(float(gate[at])));
-    }
-}
-
 struct SplitParams {
     uint heads;
     uint kv_heads;
@@ -660,7 +597,7 @@ kernel void q35_attention_merge(device half *out [[buffer(0)]], device const flo
 }
 
 /*
- * Causal attention for a batch of tokens (prefill), on the matrix units: the same computation as q35_attention,
+ * Causal attention for a batch of tokens (prefill), on the matrix units: the computation of q35_attention_split,
  * for many queries at once. One SIMD group owns 8 queries of one head and a threadgroup of four owns 32; the keys
  * and values of the head's key-value head stream through threadgroup memory in tiles of 16 positions, from the
  * start of the cache to the threadgroup's last query. Per tile a SIMD group forms S = Q K^T as 8 x 8 matrix

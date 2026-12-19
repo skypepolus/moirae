@@ -41,18 +41,16 @@ struct Q35Forward {
 
 #define HALF 2u
 #define ROWS Q35_MAX_TOKENS
-/* A few tokens over a long cache (decoding) are attended in key ranges of their own: q35_attention_split. */
+/* A few tokens (decoding) are attended in key ranges of their own: q35_attention_split. */
 #define SPLIT_MAX_TOKENS 8
-#define SPLIT_MAX_RANGES 64
+#define SPLIT_MAX_RANGES 128
+#define SPLIT_FEW_RANGES 16u /* while a range is shorter than a tile */
+#define SPLIT_MIN_RANGE 16u
+#define SPLIT_TILE 256u      /* the positions a threadgroup of the kernel takes at a time */
 _Static_assert(SPLIT_MAX_RANGES <= 256 && Q35_HEAD_DIM <= 256,
                "q35_attention_merge gives a thread of its 256 to a range and q35_attention_split one to a dimension");
 /* Threadgroups a head takes in q35_attention_flash_<head size> (the DSPLIT of its instance in the kernel file). */
 #define FLASH_DSPLIT (Q35_HEAD_DIM == 256 ? 2u : 1u)
-#ifdef QWEN35_TINY
-#define SPLIT_MIN_RANGE 4u /* the tiny model's 20-token prompts then split too */
-#else
-#define SPLIT_MIN_RANGE 16u
-#endif
 #define CONV_STATE_BYTES ((size_t)Q35_CONV_CHANNELS * (Q35_CONV_TAPS - 1) * 4)
 #define DELTA_STATE_BYTES ((size_t)Q35_V_HEADS * Q35_V_DIM * Q35_K_DIM * 4)
 
@@ -242,11 +240,16 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     metal_barrier();
 
     const uint32_t length = kv_start + tokens;
-    uint32_t ranges = length / SPLIT_MIN_RANGE;
-    if (ranges > SPLIT_MAX_RANGES) ranges = SPLIT_MAX_RANGES;
-    if (tokens <= SPLIT_MAX_TOKENS && ranges >= 2) {
-        /* Equal ranges, a multiple of 8 positions (one per SIMD group in turn) long. */
-        const uint32_t chunk = ((length + ranges - 1) / ranges + 7) / 8 * 8;
+    if (tokens <= SPLIT_MAX_TOKENS) {
+        /* SPLIT_FEW_RANGES ranges while they are shorter than a tile (at 1.6K and 6K positions 64 or 128 ranges
+         * cost 0.3 to 0.5 ms a token more than 16 to 24), then ranges of whole tiles, with as few tiles each
+         * as SPLIT_MAX_RANGES ranges allow. */
+        uint32_t chunk = ((length + SPLIT_FEW_RANGES - 1) / SPLIT_FEW_RANGES + 7) / 8 * 8;
+        if (chunk < SPLIT_MIN_RANGE) chunk = SPLIT_MIN_RANGE;
+        if (chunk > SPLIT_TILE) {
+            const uint32_t most = SPLIT_TILE * SPLIT_MAX_RANGES;
+            chunk = SPLIT_TILE * ((length + most - 1) / most);
+        }
         SplitParams split = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens, (length + chunk - 1) / chunk,
                              chunk};
         const uint32_t groups[3] = {split.splits, Q35_KV_HEADS, tokens}, threads[3] = {256, 1, 1};
@@ -257,7 +260,7 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         metal_barrier();
         custom("q35_attention_merge", (MetalBinding[]){{f->attn_out, 0}, {f->partials, 0}, {f->gate, 0}}, 3, &split,
                sizeof split, tokens, Q35_HEADS, 256);
-    } else if (tokens > SPLIT_MAX_TOKENS) {
+    } else {
         /* A batch (prefill): 32 queries of a head to a threadgroup of four SIMD groups, on the matrix units. */
         AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
         char name[48];
@@ -266,11 +269,6 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         metal_dispatch_custom(name,
                               (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}},
                               5, &attention, sizeof attention, groups, threads);
-    } else {
-        AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
-        custom("q35_attention",
-               (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}}, 5,
-               &attention, sizeof attention, tokens, Q35_HEADS, 256);
     }
     metal_barrier();
     project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
