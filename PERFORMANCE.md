@@ -1004,6 +1004,8 @@ Three changes, measured one after another with a fixed seed (60.4, 47.0, 40.2 an
   variable index. A lane's groups never change, so it now reads them with three 16-bit loads at fixed offsets. The 417
   products of a token, run alone over the real weights: 38.6 ms to 30.8 ms; Q4_K matrices 375 to 500 GB/s (Q6_K ones
   are at 527 GB/s, and a kernel that only does the Q4_K loads reaches 504). The results are bit for bit the same.
+  (Those two figures are a prototype's. The kernel as it was committed measured 32.1 ms and 472 GB/s: see the next
+  section.)
   Taking the scale and minimum out of the per-weight arithmetic, or sharing a load of the activations between two or
   four rows, changed nothing (3% at most), so they were not kept.
 - **`q35_dense_f16`** (the decay and update-strength projections, 96 small FP16 products a token) took 3.0 ms a token
@@ -1014,8 +1016,7 @@ Three changes, measured one after another with a fixed seed (60.4, 47.0, 40.2 an
 What is left of the 37.9 ms, found by skipping one kind of kernel at a time: the weight products 32.3 ms, the RMSNorms
 2.1 ms (129 dispatches of one 256-thread threadgroup), the other `q35_*` kernels about 3.3 ms. Nothing is spent outside
 the kernels: a token with every dispatch skipped takes 0.01 ms, and 1,251 memory barriers and 834 small dispatches added
-between the products cost under 1 ms. Reaching 75% therefore needs most of those 5.4 ms removed; the products
-themselves, run alone, are within 2% of what their pattern of loads allows.
+between the products cost under 1 ms. Reaching 75% therefore needs most of those 5.4 ms removed, or faster products.
 
 With a long context the cache is most of what a token reads (64 KiB a position: 34.4 GB at 512K positions), and
 `q35_attention_split_6_8` reads it at well under half the rated bandwidth. One token over 16 layers of a random cache,
@@ -1035,6 +1036,62 @@ there, 9.2 tok/s, needs the kernel to read about 470 GB/s.
 
 These figures move with the Mac's temperature: straight after 80 s of prefill a short prompt decoded at 48.9 ms a token
 where it takes 37.9 ms cold, and at 41.4 ms after a minute idle (on AC power, the automatic energy mode).
+
+### Qwen3.8 decode: the rest of the way to 75% (Q4_K_M, 512K YaRN profile)
+
+The same profile and method as above, from the 26.4 tok/s it ended at. Default sampling, three runs each in turn at
+the first two lengths (64 and 32 tokens generated), one run each at the third:
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 26.4 tok/s (37.9 ms), 414 GB/s, 67% | 29.9 tok/s (33.4 ms), 470 GB/s, 77% |
+| 1,485 tokens | 25.1 tok/s (39.9 ms) | 28.2 tok/s (35.5 ms), 445 GB/s, 72% |
+| 26,455 tokens | 20.0 tok/s (50.1 ms) | 22.9 tok/s (43.7 ms), 398 GB/s, 65% |
+
+So the short-context figure is past 75% of the rated 614 GB/s, and the others are not: what they lack is the
+attention over the cache (the table of `q35_attention_split_6_8` above), which these changes do not touch.
+
+A greedy build spent its 37.5 ms a token like this (skipping one kind of kernel at a time, 96 tokens, three runs in
+turn): the weight products 32.9 ms, the RMSNorms 2.2 ms, the two FP16 projections 1.1 ms, the attention over 65 to 160
+positions 0.4 ms, `q35_delta_normalize` 0.3 ms, the convolution, scan and output about 0.3 ms together, `q35_attn_prep`
+and the argmax 0.14 ms each, SwiGLU 0.07 ms. The GPU was busy for 37.07 ms of the 37.25 ms between commit and
+completion, and encoding a token's 950 dispatches took the CPU 0.26 ms, so encoding the next token ahead of time is
+not worth building.
+
+Two things did not help and say how the GPU runs these: issuing the two small projections before the two large
+products of their stage changed nothing (0.02 ms), and giving the existing norm kernel 1,024 threads in place of 256
+saved 1.0 ms. Dispatches run one after another, and a small kernel costs what its longest thread does, about 10 ns an
+operation; the cure is fewer steps a thread, on more threads.
+
+| Change (greedy build, alone and together) | ms a token |
+| --- | ---: |
+| As it was | 37.48 |
+| `qwen_gemv_q4_k_m`: a lane on 16 weights, a SIMD group on two blocks a step | 35.83 |
+| `q35_add_norm`: one threadgroup of 1,024 threads, 5 values each, kept in registers | 36.01 |
+| `q35_dense_pair_f16`: both projections in one dispatch, ten SIMD groups to a product | 36.44 |
+| All three | 33.33 |
+
+- **The product.** Timed alone over the real weights, the kernel of the last section read Q4_K at 472 GB/s (32.1 ms for
+  a token's 417 products), not the 500 GB/s of its prototype; the same arithmetic in another shape of code. With eight
+  packed bytes to a lane it reads 515 GB/s (30.0 ms), as much as the Q6_K path (513 to 527 GB/s). Kernels that only
+  load, with the same dispatch, reach 504 GB/s at 4 bytes a lane and 511 GB/s at 8, so about 85% of the rating is what
+  this pattern of loads gets. A lane's sum now runs over other weights than before, so results differ in the last
+  bit of a half.
+- **The norm** adds the residual and normalizes one token: 16 us a call to 6 us, 129 calls a token. The dense engine's
+  kernel is unchanged; only this engine's decode uses the new one.
+- **The projections** take 1 us a layer instead of 22 us. A batch gains nothing from the kernel (a 5,555-token prefill
+  ran at 537 to 558 tok/s with it, a disturbed third run aside, and 549 to 571 without), so prefill keeps
+  `q35_dense_f16`.
+- **The argmax.** A sampling build draws from the logits on the CPU and never read the GPU's argmax; leaving it out
+  takes 33.7 ms to 33.4 ms. One pass over the logits in the sampler in place of two changed nothing and was not kept.
+
+Greedy output is the same token for token as before on four prompts (128 tokens each, one of them after 1,485 tokens),
+the seven Hugging Face oracles match, and the kernels are checked against NumPy. A sampled reply is again not always
+that of the previous build with the same seed (one of two prompts tried was, one was not).
+
+Of the 33.4 ms a token now, the products are about 31 ms, which is near what their loads allow, so little is left
+at short context. Other work on the Mac shows in these figures: with OneDrive and Spotlight indexing (a load average
+of 8) the same runs took 37 to 52 ms a token.
 
 ### Qwen3.8 video input
 
