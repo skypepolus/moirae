@@ -1153,6 +1153,12 @@ it was then, the same but for how its lane values are written):
 1.29, 1.35 and 1.44 ms. So a token gets 16 ranges until a range fills a tile, then ranges of one tile up to 128 of
 them, then of more tiles. Past 128 ranges nothing changes, and under the old merge more ranges cost more.
 
+Against the policy before it (a range to 16 positions up to 64 ranges, then 64 longer ones), each commit built from a
+clean export (the rows in [BENCHMARK.md](BENCHMARK.md)), this one saves 0.2 ms a token at 1.5K tokens (16 ranges of
+96 positions for 62 of 24) and 0.2 ms at 121K tokens (119 ranges of four tiles for 64 of 1,896 positions), and it
+costs 0.1 to 0.2 ms (0.3 to 0.5%) at 26.5K tokens: 104 ranges of one tile for 64 of 416 positions, which were the
+faster in five of six paired runs.
+
 **What was not kept.**
 
 - Scores with a thread to a position (the queries staged as float in threadgroup memory, no reduction at all) read
