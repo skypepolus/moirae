@@ -1093,6 +1093,92 @@ Of the 33.4 ms a token now, the products are about 31 ms, which is near what the
 at short context. Other work on the Mac shows in these figures: with OneDrive and Spotlight indexing (a load average
 of 8) the same runs took 37 to 52 ms a token.
 
+### Qwen3.8 decode attention over a long cache (Q4_K_M, 512K YaRN profile)
+
+With a long context the cache is most of what a token reads, and `q35_attention_split_6_8` read it at 258 GB/s
+however many ranges it was given (the table two sections up): it kept an online softmax in every lane for every
+position, which for each of the six query heads of a key-value head is a reduction over the SIMD group, two
+exponentials and the rescaling of eight accumulators. The kernel now walks its range in tiles of 256 positions, in
+three phases a tile: the scores, with a SIMD group to a position, a lane to 8 dimensions and the six queries in
+registers; then each head's running maximum and the weights exp(s - m), with a thread to a position, so that a weight
+costs one exponential and not one in each of 32 lanes; then the values, with a thread to a dimension, four positions
+to a step against the six rows of weights in threadgroup memory. `q35_attention_merge` gives a head a threadgroup of
+256 threads (a thread to a range for the weights, then a thread to a dimension) where one SIMD group walked the ranges
+with an exponential in every lane. `q35_attention`, which gave a (token, head) one threadgroup over the whole cache,
+is gone: every decoded token goes by ranges.
+
+The 16 attention layers of one token over a random cache, the kernel and the merge alone:
+
+| Positions | Before | After |
+| ---: | ---: | ---: |
+| 27,182 | 8.6 ms, 207 GB/s | 4.4 ms, 407 GB/s |
+| 131,072 | 35.6 ms, 242 GB/s | 18.0 ms, 476 GB/s |
+| 524,288 | 133.1 ms, 258 GB/s | 70.4 ms, 488 GB/s |
+
+Over a long cache both passes are bound by memory, as the weight products are: with the arithmetic of one head in
+place of six a token took 70.4 ms where it took 72.4 ms, a quarter of the threadgroups still read 411 GB/s, and the
+pass over the keys alone reads 477 GB/s and the one over the values 464 GB/s (measured on the first form of the
+kernel, which reads as fast as this one).
+
+Decoding, default sampling, three runs each in turn. The first two rows are fresh prompts (64 and 32 tokens
+generated); the others resume a session that was prefilled once (96 tokens generated). The percentages count the
+cache with the weights and the state: 15.7 GB and 64 KiB a position.
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 29.9 tok/s (33.5 ms), 76% | 30.0 tok/s (33.4 ms), 77% |
+| 1,485 tokens | 28.2 tok/s (35.4 ms), 73% | 29.5 tok/s (33.9 ms), 76% |
+| 1.6K tokens | 28.4 tok/s (35.2 ms), 73% | 29.6 tok/s (33.8 ms), 76% |
+| 6.1K tokens | 27.3 tok/s (36.6 ms), 72% | 29.0 tok/s (34.5 ms), 76% |
+| 26.6K tokens | 23.9 tok/s (41.9 ms), 68% | 26.4 tok/s (37.8 ms), 75% |
+| 121K tokens | 15.1 tok/s (66.4 ms), 58% | 19.8 tok/s (50.5 ms), 76% |
+
+At 512K positions the attention would be 70 ms of a token of about 103 ms: 9.7 tok/s and 79%, which is not measured
+in the engine (prefilling 512K tokens takes hours).
+
+What the attention costs a token in the engine, as the time of a token against the same run with the attention kernels
+skipped (greedy build, 96 tokens, the two run in turn four or five times, the median of the differences; the kernel as
+it was then, the same but for how its lane values are written):
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 to 160 tokens | 0.23 to 0.30 ms | 0.05 to 0.26 ms |
+| 1.6K tokens | 1.59 ms | 0.31 to 0.46 ms |
+| 6.1K tokens | 3.10 ms | 0.99 ms |
+| 26.5K tokens | 8.38 ms | 4.33 ms |
+
+**Ranges.** Short of a tile, more ranges are more threadgroups to start than their shorter walks repay: at 1.6K tokens
+16, 32, 64 and 128 ranges cost 0.46, 0.55, 0.80 and 0.80 ms a token (8, 12, 16 and 24 ranges, another time: 0.55,
+0.33, 0.31 and 0.25 ms), and at 6.1K tokens 25 ranges of a tile cost 0.99 ms where 32, 64 and 128 shorter ones cost
+1.29, 1.35 and 1.44 ms. So a token gets 16 ranges until a range fills a tile, then ranges of one tile up to 128 of
+them, then of more tiles. Past 128 ranges nothing changes, and under the old merge more ranges cost more.
+
+**What was not kept.**
+
+- Scores with a thread to a position (the queries staged as float in threadgroup memory, no reduction at all) read
+  as fast at 131K positions and more and cost 0.15 to 0.25 ms a token less at 6K to 26K, but a thread then walks all
+  256 dimensions however few positions its tile has: 0.41 ms a token at 65 to 160 tokens, more than the old kernel.
+- Tiles of 512 or 1,024 positions (two or four positions to a thread): 71.5 and 74.9 ms at 524,288 positions against
+  71.2 ms, and slower below.
+- The lane's values as arrays of floats, loaded and multiplied one at a time: 404 GB/s against 487 GB/s. Four heads to
+  a reduction, written as a loop over a vector's components: 369 GB/s (written out by hand: 1% better than a
+  reduction a head, not worth a form for every number of heads). As with the weight product, how a kernel is written
+  decides as much as what it computes, and every form was timed.
+
+**How it was measured.** The standalone timing is right where memory binds, but it shows a short dispatch as faster
+than the engine does (the first form of the kernel: 0.34 ms a token at 65 positions, where the engine spent 0.4 to
+0.9 ms), so the short contexts were decided in the engine, by paired runs with gaps for the Mac to cool. A decode run at a long context no longer
+needs its prefill: a session is prefilled once and its checkpoint written, and each run resumes an APFS clone of the
+session directory (`cp -Rc`), which takes a second where the 121K-token prefill took 14 minutes. The first clone makes
+APFS allocate the sparse cache file in full (32 GiB for this profile, with nothing written), and the session that was
+cloned keeps that until it is removed; a session that is never cloned stays sparse (94 MB at 1.5K tokens).
+
+Greedy output is the same token for token as before at 65 to 6.1K tokens (six prompts, 128 tokens each) and at 121K
+tokens. At 26.6K tokens it parts at the 11th token, where the two candidates were one unit of a half apart (24.2344
+and 24.2188) and are now equal, so that the lower token wins; the largest logit of each step before agrees within
+one such unit. The seven Hugging Face oracles match, and the kernels are checked against NumPy at whole and part
+tiles, ranges of several tiles, empty ranges and the tiny model's sizes.
+
 ### Qwen3.8 video input
 
 A video is read by the input frontend (AVFoundation decode, Pillow-exact resize, one pair of frames to a group of
