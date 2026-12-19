@@ -398,7 +398,7 @@ class KernelTests(unittest.TestCase):
             {0: partial_bytes, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16)},
             constants, [0])[0]
         result = self.run_kernel(
-            "q35_attention_merge", (tokens, d["heads"], 1), (32, 1, 1),
+            "q35_attention_merge", (tokens, d["heads"], 1), (256, 1, 1),
             {0: expected.size * 2, 1: np.frombuffer(partials, np.float32).copy(), 2: gate.astype(np.float16)},
             {3: constants[4]}, [0])
         out = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
@@ -406,6 +406,7 @@ class KernelTests(unittest.TestCase):
 
     def test_split_attention_for_one_token_after_a_long_cache(self):
         self.check_split_attention(REAL, 1, 3000, 256, 11)
+        self.check_split_attention(REAL, 1, 1300, 256, 16)  # 6 ranges: the merge takes four and then two
 
     def test_split_attention_with_a_range_that_is_not_whole(self):
         self.check_split_attention(REAL, 1, 1000, 504, 12)  # 1001 positions: ranges of 504 and 497

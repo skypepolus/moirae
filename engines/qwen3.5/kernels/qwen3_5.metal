@@ -458,12 +458,15 @@ kernel void q35_attention(device half *out [[buffer(0)]], device const half *q [
 struct SplitParams {
     uint heads;
     uint kv_heads;
-    uint head_dim;
+    uint head_dim;        /* a multiple of 32, at most 256 */
     uint first_position;
     uint tokens;
-    uint splits;  /* key ranges per (token, head) */
+    uint splits;  /* key ranges per (token, head), at most 256 */
     uint chunk;   /* positions in each range, a multiple of 8 */
 };
+
+/* The maximum of no score: finite, so that nothing here computes with an infinity. */
+#define SPLIT_NONE (-1e30f)
 
 /*
  * Split-K attention for a few tokens over a long cache (decoding): q35_attention gives each (token, head) one
@@ -564,30 +567,44 @@ ATTENTION_SPLIT_KERNEL(6, 8)  /* Qwen3.8-27B: 24 query heads on 4 key-value head
 ATTENTION_SPLIT_KERNEL(2, 2)  /* the kernel tests' small dimensions (head size 64) */
 ATTENTION_SPLIT_KERNEL(2, 1)  /* the tiny model */
 
-/* One SIMD group per (token, head): out = sum of the ranges' accumulators weighted by exp(m - max m), over the
- * sum of their l likewise, times sigmoid(gate). */
+/*
+ * out = the sum of the ranges' accumulators weighted by exp(m - max m), over the sum of their l likewise, times
+ * sigmoid(gate). A threadgroup of 256 threads to a (token, head): a thread to a range for the maximum and the
+ * weights, then a thread to a dimension, four ranges a step. (One SIMD group that walked the ranges with an
+ * exponential in every lane for every range took 50 us longer at 54 ranges.)
+ */
 kernel void q35_attention_merge(device half *out [[buffer(0)]], device const float *partials [[buffer(1)]],
                                 device const half *gate [[buffer(2)]], constant SplitParams &p [[buffer(3)]],
-                                uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint token = group.x, head = group.y;
-    const uint per_lane = p.head_dim / 32;
-    device const float *base = partials + ((ulong)token * p.heads + head) * p.splits * (p.head_dim + 2);
-    float big = -INFINITY;
-    for (uint s = 0; s < p.splits; s++) big = max(big, base[s * (p.head_dim + 2)]);
-    float total = 0.0f, acc[8];
-    for (uint i = 0; i < per_lane; i++) acc[i] = 0.0f;
-    for (uint s = 0; s < p.splits; s++) {
-        device const float *slot = base + s * (p.head_dim + 2);
-        if (slot[0] == -INFINITY) continue;
-        const float weight = exp(slot[0] - big);
-        total += slot[1] * weight;
-        for (uint i = 0; i < per_lane; i++) acc[i] += slot[2 + lane * per_lane + i] * weight;
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint2 local [[thread_position_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float weight[256], top_of[8], sum_of[8];
+    const uint token = group.x, head = group.y, tid = local.x, width = p.head_dim + 2;
+    device const float *base = partials + ((ulong)token * p.heads + head) * p.splits * width;
+    const bool has = tid < p.splits;
+    const float m = has ? base[tid * width] : SPLIT_NONE;
+    float top = simd_max(m);
+    if (lane == 0) top_of[sg] = top;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    top = simd_max(lane < 8 ? top_of[lane] : SPLIT_NONE);
+    const float w = m > 0.5f * SPLIT_NONE ? exp(m - top) : 0.0f;
+    weight[tid] = w;
+    float total = simd_sum(has ? w * base[tid * width + 1] : 0.0f);
+    if (lane == 0) sum_of[sg] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = simd_sum(lane < 8 ? sum_of[lane] : 0.0f);
+    if (tid >= p.head_dim) return;
+    device const float *column = base + 2 + tid;
+    float acc = 0.0f;
+    uint s = 0;
+    for (; s + 4 <= p.splits; s += 4) {
+        const float4 v = float4(column[s * width], column[(s + 1) * width], column[(s + 2) * width],
+                                column[(s + 3) * width]);
+        acc += dot(v, float4(*(threadgroup const packed_float4 *)(weight + s)));
     }
-    for (uint i = 0; i < per_lane; i++) {
-        const uint d = lane * per_lane + i;
-        const ulong at = ((ulong)token * p.heads + head) * p.head_dim + d;
-        out[at] = half(acc[i] / total * sigmoid(float(gate[at])));
-    }
+    for (; s < p.splits; s++) acc += column[s * width] * weight[s];
+    const ulong at = ((ulong)token * p.heads + head) * p.head_dim + tid;
+    out[at] = half(acc / total * sigmoid(float(gate[at])));
 }
 
 /*

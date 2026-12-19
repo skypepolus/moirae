@@ -254,7 +254,7 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
                               &split, sizeof split, groups, threads);
         metal_barrier();
         custom("q35_attention_merge", (MetalBinding[]){{f->attn_out, 0}, {f->partials, 0}, {f->gate, 0}}, 3, &split,
-               sizeof split, tokens, Q35_HEADS, 32);
+               sizeof split, tokens, Q35_HEADS, 256);
     } else if (tokens > SPLIT_MAX_TOKENS) {
         /* A batch (prefill): 32 queries of a head to a threadgroup of four SIMD groups, on the matrix units. */
         AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
