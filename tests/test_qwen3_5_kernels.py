@@ -252,7 +252,8 @@ class KernelTests(unittest.TestCase):
                                  {5: struct.pack("<III", k, n, tokens)}, [0, 1])
         for index, w in enumerate(weights):
             out = np.frombuffer(result[index], np.float16)[:tokens * n].astype(np.float32).reshape(tokens, n)
-            np.testing.assert_allclose(out, x.astype(np.float64) @ w.T.astype(np.float64), rtol=2e-3, atol=2e-3)
+            expected = (x.astype(np.float64)[:, None, :] * w.astype(np.float64)[None, :, :]).sum(axis=2)
+            np.testing.assert_allclose(out, expected, rtol=2e-3, atol=2e-3)
 
     def test_two_fp16_products_at_once_at_the_real_width(self):
         self.check_dense_pair(5120, 48, 1)
