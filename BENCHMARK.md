@@ -63,3 +63,13 @@ hardware and prompt; see the caveats in PERFORMANCE.md.
 | 9bf8808 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 65.55 | 20.95 | short prompt; same method |
 | f75aa3d | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 65.20 | 24.39 | short prompt; same method |
 | bd2fdc4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 64.63 | 26.28 | short prompt; same method (about 413 GB/s, 67% of 614 GB/s) |
+| ae7f756 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 491.97 | 24.93 | control, the code of bd2fdc4 again; default sampling, median of 3, the five commits run in rotation from clean exports, with Spotlight and OneDrive busy (about 350% CPU) |
+| a983159 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 490.81 | 26.04 | 16 weights a lane in the Q4_K decode GEMV; same method |
+| 1172350 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 490.61 | 27.03 | q35_add_norm for a decoded token; same method |
+| 86a0fa4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 489.48 | 27.69 | both DeltaNet projections in one dispatch; same method |
+| 9b2600c | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 1485 | 32 | 490.12 | 28.08 | no GPU argmax in a sampling build; same method |
+| ae7f756 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.05 | 26.23 | short prompt, control; same method |
+| a983159 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 61.86 | 27.38 | short prompt; same method |
+| 1172350 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 60.86 | 28.66 | short prompt; same method |
+| 86a0fa4 | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 61.23 | 29.56 | short prompt; same method |
+| 9b2600c | 2026-12-18 | Apple M5 Max | Qwen3.8-27B 512K YaRN Q4_K_M | 65 | 64 | 62.38 | 29.79 | short prompt; same method (about 468 GB/s, 76% of 614 GB/s) |
