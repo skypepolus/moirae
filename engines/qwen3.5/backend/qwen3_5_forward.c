@@ -18,6 +18,8 @@ typedef struct {
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens; } AttnParams;
 typedef struct { uint32_t heads, kv_heads, head_dim, first_position, tokens, splits, chunk; } SplitParams;
 typedef struct { uint32_t k, n, tokens; } DenseParams;
+typedef struct { uint32_t dim; float eps; } NormParams;
+_Static_assert(Q35_HIDDEN <= 8192, "q35_add_norm keeps at most 8 values a thread in registers");
 typedef struct { uint32_t width, rows, dst_row; } CopyParams;
 
 struct Q35Forward {
@@ -148,8 +150,11 @@ static void rms_norm(const Q35Forward *f, void *out, void *in, const TensorRef *
 /* hidden += in; out = rmsnorm(hidden) * weight. */
 static void add_and_norm(const Q35Forward *f, void *in, const TensorRef *weight, uint32_t tokens) {
     if (tokens == 1) {
-        metal_dispatch_fused_residual_rmsnorm(f->hidden, f->norm, in, f->weights, weight->offset, MOIRAE_RMS_NORM_EPS,
-                                              Q35_HIDDEN);
+        NormParams p = {Q35_HIDDEN, MOIRAE_RMS_NORM_EPS};
+        const uint32_t groups[3] = {1, 1, 1}, threads[3] = {1024, 1, 1};
+        metal_dispatch_custom("q35_add_norm",
+                              (MetalBinding[]){{f->hidden, 0}, {f->norm, 0}, {in, 0}, {f->weights, weight->offset}}, 4,
+                              &p, sizeof p, groups, threads);
     } else {
         metal_dispatch_fused_residual_rmsnorm_batched(f->hidden, f->norm, in, f->weights, weight->offset,
                                                       MOIRAE_RMS_NORM_EPS, Q35_HIDDEN, tokens);

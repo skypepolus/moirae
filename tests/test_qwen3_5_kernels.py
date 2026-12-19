@@ -242,6 +242,30 @@ class KernelTests(unittest.TestCase):
         out = np.frombuffer(result[0], np.float16)[:tokens * n].astype(np.float32).reshape(tokens, n)
         np.testing.assert_allclose(out, x @ w.T, rtol=2e-3, atol=2e-3)
 
+    # ---- RMSNorm of a decoded token ----
+
+    def check_add_norm(self, dim):
+        rng = np.random.default_rng(13)
+        residual, added = half(rng.normal(0, 3, dim)), half(rng.normal(0, 1, dim))
+        weight, eps = rng.normal(1, 0.2, dim).astype(np.float32), 1e-6
+        result = self.run_kernel("q35_add_norm", (1, 1, 1), (1024, 1, 1),
+                                 {0: residual.astype(np.float16), 1: dim * 2, 2: added.astype(np.float16), 3: weight},
+                                 {4: struct.pack("<If", dim, eps)}, [0, 1])
+        total = residual + added
+        np.testing.assert_array_equal(np.frombuffer(result[0], np.float16)[:dim].astype(np.float32), half(total))
+        expected = half(total) / np.sqrt(np.mean(total.astype(np.float64) ** 2) + eps) * weight
+        np.testing.assert_allclose(np.frombuffer(result[1], np.float16)[:dim].astype(np.float32), expected,
+                                   rtol=2e-3, atol=1e-4)
+
+    def test_the_residual_is_added_and_normalized_at_the_real_width(self):
+        self.check_add_norm(5120)
+
+    def test_the_norm_of_a_width_that_leaves_threads_idle(self):
+        self.check_add_norm(64)
+
+    def test_the_norm_of_a_width_whose_last_runs_are_short(self):
+        self.check_add_norm(3000)
+
     def test_the_rotation_at_the_real_sizes_and_a_far_position(self):
         self.check_prep(REAL, 3, 1000)
         # Past 100,000 an angle of about 10^5 radians is only good to about 0.01 in float32, in the kernel

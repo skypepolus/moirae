@@ -230,6 +230,50 @@ kernel void q35_dense_f16(device half *out [[buffer(0)]], device const half *x [
     if (lane == 0) out[(ulong)m * p.n + n] = half(sum);
 }
 
+/* ---- RMSNorm of a decoded token --------------------------------------------------------------------- */
+
+struct NormParams {
+    uint dim;   /* at most 8,192 */
+    float eps;
+};
+
+/*
+ * residual += in; out = RMSNorm(residual) * weight, for one token: what the dense engine's
+ * qwen_fused_residual_rmsnorm computes, in one threadgroup of 1,024 threads. A thread takes a run of
+ * dim / 1,024 values and keeps them in registers between the sum and the scaling, and every SIMD group adds
+ * the 32 partial sums itself, so a thread walks 5 values once where it walked 20 twice (16 us a call, 129 calls
+ * a token; 6 us this way). The sum of squares is over the values before they are rounded to half, the output
+ * is that of the rounded ones, as there.
+ */
+kernel void q35_add_norm(device half *residual [[buffer(0)]], device half *out [[buffer(1)]],
+                         device const half *in [[buffer(2)]], device const float *weight [[buffer(3)]],
+                         constant NormParams &p [[buffer(4)]], uint tid [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint simd_index [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[32];
+    const uint per = (p.dim + 1023) / 1024, first = tid * per;
+    float value[8], squares = 0.0f;
+    for (uint j = 0; j < per; j++) {
+        const uint i = first + j;
+        float v = 0.0f;
+        if (i < p.dim) {
+            v = float(residual[i]) + float(in[i]);
+            const half stored = half(v);
+            residual[i] = stored;
+            squares += v * v;
+            v = float(stored);
+        }
+        value[j] = v;
+    }
+    squares = simd_sum(squares);
+    if (lane == 0) partial[simd_index] = squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = rsqrt(simd_sum(partial[lane]) / float(p.dim) + p.eps);
+    for (uint j = 0; j < per; j++) {
+        const uint i = first + j;
+        if (i < p.dim) out[i] = half(value[j] * scale * weight[i]);
+    }
+}
+
 /* ---- Gated attention ------------------------------------------------------------------------------- */
 
 struct AttnPrepParams {
