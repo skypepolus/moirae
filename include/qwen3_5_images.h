@@ -23,4 +23,6 @@ const Q35Image *q35_images_list(const Q35Images *images, uint32_t *count);
 /* The Metal buffer of image `index`'s features, FP16 [rows * columns][hidden]. */
 void *q35_images_features(const Q35Images *images, uint32_t index);
 
+uint32_t q35_images_count(const Q35Images *images);
+
 #endif

@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -32,16 +33,60 @@ static int wait_for_socket_shutdown(const char* path) {
     return -1;
 }
 
+static int wait_for_rollback(uint64_t session_id, uint64_t target) {
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
+    for (unsigned int attempt = 0; attempt < 300; ++attempt) {
+        QwenSession session;
+        if (qwen_session_open(session_id, 0, &session) == 0) {
+            uint64_t end = atomic_load_explicit(
+                &session.metadata->end_offset, memory_order_acquire);
+            uint32_t status = atomic_load_explicit(
+                &session.metadata->status, memory_order_acquire);
+            uint64_t owner = atomic_load_explicit(
+                &session.metadata->owner, memory_order_acquire);
+            qwen_session_close(&session);
+            if (end == target && status == QWEN_SESSION_READY &&
+                qwen_session_owner_role(owner) == QWEN_SESSION_OWNER_NONE)
+                return 0;
+            if (status == QWEN_SESSION_ERROR) {
+                fprintf(stderr, "[Shutdown] The backend could not roll back this turn.\n");
+                return -1;
+            }
+        }
+        nanosleep(&delay, NULL);
+    }
+    fprintf(stderr, "[Shutdown] Timed out waiting for the session to roll back to %llu.\n",
+            (unsigned long long)target);
+    return -1;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         puts("Signal the Qwen backend to sync active session files and shut down "
-             "the output frontend.");
+             "the output frontend, or roll back one checkpointed turn.");
         return 0;
     }
-    uint64_t session_id;
-    if (argc != 3 || strcmp(argv[1], "--session-id") != 0 ||
-        qwen_session_parse_id(argv[2], &session_id) != 0) {
-        fprintf(stderr, "Usage: %s --session-id <16-hex-digits>\n", argv[0]);
+    uint64_t session_id = 0, rollback_to = 0;
+    int have_session = 0, rollback = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc &&
+            !have_session && qwen_session_parse_id(argv[i + 1], &session_id) == 0) {
+            have_session = 1;
+            i++;
+        } else if (strcmp(argv[i], "--rollback-to") == 0 && i + 1 < argc && !rollback) {
+            char* end = NULL;
+            errno = 0;
+            rollback_to = strtoull(argv[++i], &end, 10);
+            if (errno || !end || *end) rollback_to = UINT64_MAX;
+            rollback = 1;
+        } else {
+            have_session = 0;
+            break;
+        }
+    }
+    if (!have_session || (rollback && rollback_to == UINT64_MAX)) {
+        fprintf(stderr, "Usage: %s --session-id <16-hex-digits> "
+                        "[--rollback-to <token-offset>]\n", argv[0]);
         return 2;
     }
 
@@ -59,7 +104,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    UDSControlFrame frame = {.cmd = UDS_CMD_SHUTDOWN, .session_id = session_id};
+    UDSControlFrame frame = {
+        .cmd = rollback ? UDS_CMD_ROLLBACK : UDS_CMD_SHUTDOWN,
+        .session_id = session_id,
+        .history_offset = rollback ? rollback_to : 0,
+    };
     int send_result = send_control_frame(sock, &frame);
     close(sock);
     if (send_result != (int)sizeof(frame)) {
@@ -67,6 +116,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (rollback) {
+        puts("[Shutdown] Waiting for the rejected turn to be rolled back...");
+        if (wait_for_rollback(session_id, rollback_to) != 0) return 1;
+        puts("[Shutdown] Session checkpoint restored; the backend remains active.");
+        return 0;
+    }
     puts("[Shutdown] Waiting for session files to sync and processes to exit...");
     if (wait_for_socket_shutdown(backend_path) != 0) return 1;
     if (output_was_running &&

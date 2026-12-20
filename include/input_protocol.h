@@ -64,6 +64,7 @@ enum {
 };
 
 typedef enum { SUBMIT_ACCEPTED, SUBMIT_EMPTY, SUBMIT_BUSY, SUBMIT_REJECTED } SubmitResult;
+static int rollback_checkpoint;
 
 typedef struct InputModel {
     /* Tokenizes one run of text for a raw message: the tokens written to out (at most room), or -1. */
@@ -255,7 +256,7 @@ static SubmitResult submit_tokens(const InputModel* model, uint64_t session_id,
                           memory_order_release);
 
     UDSControlFrame frame;
-    frame.cmd = UDS_CMD_SUBMIT_PROMPT;
+    frame.cmd = rollback_checkpoint ? UDS_CMD_SUBMIT_ROLLBACK : UDS_CMD_SUBMIT_PROMPT;
     frame.session_id = session_id;
     frame.token_count = token_count;
     frame.history_offset = start_offset;
@@ -586,6 +587,10 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
             prompt = argv[++i];
         } else if (strcmp(argv[i], "--raw") == 0) {
             raw = 1;
+#ifdef QWEN35_27B
+        } else if (strcmp(argv[i], "--rollback-checkpoint") == 0) {
+            rollback_checkpoint = 1;
+#endif
         } else if (strcmp(argv[i], "--session-id") == 0 && i + 1 < argc) {
             if (qwen_session_parse_id(argv[++i], &session_id) != 0) {
                 fprintf(stderr, "[Input Frontend] Session ID must contain 16 hexadecimal digits.\n");
@@ -598,13 +603,19 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
     }
     /* Without --prompt, messages come from standard input; a terminal gets the usage text instead. */
     if (usage || (!prompt && isatty(STDIN_FILENO))) {
-        fprintf(stderr, "Usage: %s [--session-id <16-hex-digits>]%s [--raw] [--prompt \"<text>\"]\n"
+#ifdef QWEN35_27B
+        const char* rollback_usage = " [--rollback-checkpoint]";
+#else
+        const char* rollback_usage = "";
+#endif
+        fprintf(stderr, "Usage: %s [--session-id <16-hex-digits>]%s [--raw]%s "
+               "[--prompt \"<text>\"]\n"
                "Without --prompt, reads STX text ETX messages from standard input (SOH first for\n"
                "several, ended by EOT). Each prompt is answered with ACK, NAK or CAN on standard\n"
                "output. A byte that is not text is written US \\xXX SUB. With --raw the message\n"
                "is the whole prompt (GS name SUB, US digits SUB allowed; FS name SUB for a\n"
                "picture of a model that takes them) and no chat template is added.\n",
-               argv[0], model->options_usage ? model->options_usage : "");
+               argv[0], model->options_usage ? model->options_usage : "", rollback_usage);
         return 1;
     }
     if (model->open && model->open(model) != 0) return 1;

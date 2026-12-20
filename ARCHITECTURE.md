@@ -211,6 +211,12 @@ A pure Mamba2 model (Mamba-Codestral) does the same once its backend has saved
 `mamba.state`, which the frontend checks before it rewinds (`include/mamba_checkpoint.h`).
 A Qwen3.5/3.8 backend resumes instead: it keeps the KV cache in `attention.kv` and writes its recurrent state to
 `mamba.state` every few thousand tokens and when it stops (README, "Checkpoints of a Qwen3.8 session").
+For coordinator-validated client turns, a Qwen input marked
+`--rollback-checkpoint` asks the backend to hold one in-process pre-prompt copy
+of the recurrent state, cursor and sampler. If validation rejects the reply,
+`UDS_CMD_ROLLBACK` restores that state, truncates `end_offset`, and continues on
+the same backend; a replay is then only the new turn plus the correction. The
+fallback remains a canonical full prompt when the checkpoint is unavailable.
 The atomic owner field packs the current writer role and PID. Input claims it
 while appending; the backend atomically takes it before inference. A coordinator
 recovering a crashed process must clear a stale owner while the backend is

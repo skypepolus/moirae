@@ -82,6 +82,22 @@ void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 
 static MoiraeSampler sampler;
 
+typedef struct {
+    int valid;
+    uint64_t history_end;
+    uint64_t scanned_end;
+    uint32_t sequence_len;
+    uint32_t image_count;
+    Q35Cursor cursor;
+    MoiraeSampler sampler;
+    void* delta;
+    void* conv;
+    size_t delta_bytes;
+    size_t conv_bytes;
+} TurnCheckpoint;
+
+static TurnCheckpoint turn_checkpoint;
+
 /* Reads the argmax the GPU left in out_token_id, or samples from the logits. `history` is the context so far,
  * for the repetition penalty. */
 static uint32_t pick_token(void* logits, void* out_token_id, const uint32_t* history, uint64_t history_count) {
@@ -287,6 +303,106 @@ static int checkpoint_now(Q35Forward* f, void* kv, const char* kv_file, uint64_t
     fflush(stdout);
     (void)moirae_trim_kv_caches(moirae_kv_cache_limit(), id);
     return 0;
+}
+
+static int turn_checkpoint_now(Q35Forward* f, const Q35Images* images,
+                               uint64_t history_end, uint64_t scanned_end,
+                               uint32_t sequence_len, const Q35Cursor* cursor) {
+    metal_commit_and_wait();
+    size_t delta_bytes = q35_delta_state_bytes();
+    size_t conv_bytes = q35_conv_state_bytes();
+    if (!turn_checkpoint.delta || turn_checkpoint.delta_bytes != delta_bytes) {
+        void* replacement = realloc(turn_checkpoint.delta, delta_bytes);
+        if (!replacement) return -1;
+        turn_checkpoint.delta = replacement;
+        turn_checkpoint.delta_bytes = delta_bytes;
+    }
+    if (!turn_checkpoint.conv || turn_checkpoint.conv_bytes != conv_bytes) {
+        void* replacement = realloc(turn_checkpoint.conv, conv_bytes);
+        if (!replacement) return -1;
+        turn_checkpoint.conv = replacement;
+        turn_checkpoint.conv_bytes = conv_bytes;
+    }
+    memcpy(turn_checkpoint.delta, q35_delta_state(f), delta_bytes);
+    memcpy(turn_checkpoint.conv, q35_conv_state(f), conv_bytes);
+    turn_checkpoint.history_end = history_end;
+    turn_checkpoint.scanned_end = scanned_end;
+    turn_checkpoint.sequence_len = sequence_len;
+    turn_checkpoint.image_count = q35_images_count(images);
+    turn_checkpoint.cursor = *cursor;
+    turn_checkpoint.sampler = sampler;
+    turn_checkpoint.valid = 1;
+    return 0;
+}
+
+static int rollback_turn(QwenSession* live, Q35Forward* f, Q35Images* images,
+                         uint64_t target, uint64_t context_start,
+                         uint64_t* processed_history_end, uint64_t* scanned_end,
+                         uint32_t* sequence_len, Q35Cursor* cursor,
+                         uint64_t* saved_end, int* checkpoint_kept) {
+    if (!turn_checkpoint.valid || target != turn_checkpoint.history_end ||
+        q35_images_count(images) != turn_checkpoint.image_count) {
+        fprintf(stderr, "[Backend] The pre-prompt rollback checkpoint is unavailable.\n");
+        return -1;
+    }
+    uint64_t no_owner = qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
+    uint64_t owner = qwen_session_owner_value(
+        QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
+    uint64_t expected_owner = no_owner;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->owner, &expected_owner, owner,
+            memory_order_acq_rel, memory_order_acquire)) {
+        fprintf(stderr, "[Backend] Cannot claim the session for rollback.\n");
+        return -1;
+    }
+    uint32_t ready = QWEN_SESSION_READY;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->status, &ready, QWEN_SESSION_PROCESSING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        release_session_owner(live, owner);
+        fprintf(stderr, "[Backend] Session is not idle for rollback.\n");
+        return -1;
+    }
+
+    uint64_t end = atomic_load_explicit(&live->metadata->end_offset, memory_order_acquire);
+    int ok = target <= end && end <= live->history_size / sizeof(uint32_t);
+    if (ok) {
+        metal_commit_and_wait();
+        memcpy(q35_delta_state(f), turn_checkpoint.delta, turn_checkpoint.delta_bytes);
+        memcpy(q35_conv_state(f), turn_checkpoint.conv, turn_checkpoint.conv_bytes);
+        memset(live->tokens + target, 0,
+               (size_t)(end - target) * sizeof(*live->tokens));
+        atomic_store_explicit(&live->metadata->end_offset, target, memory_order_release);
+        ok = qwen_session_sync(live) == 0;
+        *processed_history_end = turn_checkpoint.history_end;
+        *scanned_end = turn_checkpoint.scanned_end;
+        *sequence_len = turn_checkpoint.sequence_len;
+        *cursor = turn_checkpoint.cursor;
+        sampler = turn_checkpoint.sampler;
+        if (*saved_end > target) {
+            char checkpoint_path[4096];
+            if (mamba_checkpoint_path((uint64_t)live->metadata->session_id,
+                                      checkpoint_path, sizeof checkpoint_path) == 0) {
+                unlink(checkpoint_path);
+            }
+            *saved_end = context_start;
+            *checkpoint_kept = 0;
+        }
+    }
+    if (ok) {
+        atomic_store_explicit(&live->metadata->status, QWEN_SESSION_READY,
+                              memory_order_release);
+        release_session_owner(live, owner);
+        turn_checkpoint.valid = 0;
+        printf("[Backend] Rolled back the rejected turn to token %llu.\n",
+               (unsigned long long)target);
+        fflush(stdout);
+        return 0;
+    }
+    atomic_store_explicit(&live->metadata->status, QWEN_SESSION_ERROR,
+                          memory_order_release);
+    release_session_owner(live, owner);
+    return -1;
 }
 
 static char kv_path[QWEN_SESSION_KV_PATH_SIZE];
@@ -565,7 +681,18 @@ int main(int argc, char** argv) {
             fflush(stdout);
             break;
         }
-        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT) continue;
+        if (frame.cmd == UDS_CMD_ROLLBACK) {
+            if (rollback_turn(&session, forward, images, frame.history_offset, context_start_offset,
+                              &processed_history_end, &scanned_end, &current_seq_len, &cursor,
+                              &saved_end, &checkpoint_kept) != 0) {
+                atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
+                                      memory_order_release);
+            }
+            continue;
+        }
+        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT &&
+            frame.cmd != UDS_CMD_SUBMIT_ROLLBACK) continue;
+        turn_checkpoint.valid = 0;
 
         uint64_t input_owner =
             atomic_load_explicit(&session.metadata->owner, memory_order_acquire);
@@ -622,12 +749,21 @@ int main(int argc, char** argv) {
         int has_next_token = 0;
         double prefill_start_time = get_time_sec();
 
+        if (frame.cmd == UDS_CMD_SUBMIT_ROLLBACK &&
+            turn_checkpoint_now(forward, images, processed_history_end, scanned_end,
+                                current_seq_len, &cursor) != 0) {
+            turn_checkpoint.valid = 0;
+            fprintf(stderr, "[Backend] Could not keep a pre-prompt rollback checkpoint; a rejected turn will replay.\n");
+        }
         if (q35_images_scan(images, session.tokens, scanned_end, prefill_end) != 0) {
             fprintf(stderr, "[Backend] The images of the prompt could not be read.\n");
             atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR, memory_order_release);
             release_session_owner(&session, backend_owner);
             continue;
         }
+        if (turn_checkpoint.valid &&
+            q35_images_count(images) != turn_checkpoint.image_count)
+            turn_checkpoint.valid = 0;
         scanned_end = prefill_end;
         cursor.images = q35_images_list(images, &cursor.count);
 
@@ -837,6 +973,8 @@ int main(int argc, char** argv) {
 
 backend_cleanup:
     metal_commit_and_wait();
+    free(turn_checkpoint.delta);
+    free(turn_checkpoint.conv);
     /* Stopping keeps what a restart would otherwise read again, if that is worth a pass over the state. */
     if (kv_persistent && exit_status == 0 && cursor.count == 0 &&
         atomic_load_explicit(&session.metadata->status, memory_order_acquire) == QWEN_SESSION_READY &&

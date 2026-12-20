@@ -36,6 +36,8 @@ const Q35Image *q35_images_list(const Q35Images *images, uint32_t *count) {
 
 void *q35_images_features(const Q35Images *images, uint32_t index) { return images->features[index]; }
 
+uint32_t q35_images_count(const Q35Images *images) { return images->count; }
+
 /* The tower, on the first image: its weights are mapped and its buffers made only when a conversation has one. */
 static Q35Vision *tower(Q35Images *images) {
     if (images->vision) return images->vision;

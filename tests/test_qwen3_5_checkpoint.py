@@ -205,6 +205,56 @@ class Qwen35CheckpointTests(unittest.TestCase):
                 # The last turn replays nothing but its own prompt, where the control replays all of it.
                 self.assertLess(self.prefilled(logs[-1]), self.prefilled(control_logs[-1]) // 2, logs[-1])
 
+    def test_in_process_checkpoint_rolls_back_one_rejected_turn(self):
+        engine = ENGINE
+        if not (self.backend(engine).exists() and self.weights(engine).exists()
+                and (self.build(engine) / "qwen3_5_input_frontend").exists()):
+            self.skipTest("needs the built Qwen3.8 backend and tools, and the Q4_K_M weights")
+        identifier = self.tool(engine, "session_create").stdout.strip()
+        directory = self.home / ".moirae" / "session" / identifier
+        env = self.environment(engine, 1)
+        output = subprocess.Popen(
+            [str(self.build(engine) / "qwen3_5_output_frontend"), "--session-id",
+             identifier, "--no-color"],
+            cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: output.poll() is None and output.kill())
+        log = self.home / "qwen-rollback.log"
+        with open(log, "wb") as handle:
+            backend = subprocess.Popen(
+                [str(self.backend(engine)), "--session-id", identifier],
+                cwd=ROOT, env=env, stdout=handle, stderr=subprocess.STDOUT)
+            self.addCleanup(lambda: backend.poll() is None and backend.kill())
+            text = lambda: log.read_text(errors="replace")  # noqa: E731
+            wait_until(lambda: "Active. Listening" in text(), backend,
+                       "the backend to be ready", detail=text)
+            self.tool(engine, "input_frontend", "--session-id", identifier,
+                      "--prompt", "My name is Ada.")
+            wait_until(lambda: text().count("Generation complete") == 1,
+                       backend, "the priming reply", detail=text)
+            target = struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), END_OFFSET)[0]
+            question = "Repeat my name."
+            self.tool(engine, "input_frontend", "--session-id", identifier,
+                      "--rollback-checkpoint", "--prompt", question)
+            wait_until(lambda: text().count("Generation complete") == 2,
+                       backend, "the rejected reply", detail=text)
+            first = self.history(directory)[target:]
+
+            self.tool(engine, "shutdown", "--session-id", identifier,
+                      "--rollback-to", str(target))
+            current = struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), END_OFFSET)[0]
+            self.assertEqual(current, target)
+            self.assertIsNone(backend.poll(), "rollback restarted the backend")
+
+            self.tool(engine, "input_frontend", "--session-id", identifier,
+                      "--rollback-checkpoint", "--prompt", question)
+            wait_until(lambda: text().count("Generation complete") == 3,
+                       backend, "the corrected reply", detail=text)
+            second = self.history(directory)[target:]
+            self.assertEqual(second, first)
+            self.assertIn("Rolled back the rejected turn", text())
+            self.tool(engine, "shutdown", "--session-id", identifier)
+            self.assertEqual(backend.wait(timeout=120), 0, text())
+
 
 if __name__ == "__main__":
     unittest.main()

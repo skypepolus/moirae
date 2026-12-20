@@ -16,7 +16,9 @@ typedef enum {
     UDS_CMD_ECHO_EOS       = 0x10, // ETX: the model ended its reply
     UDS_CMD_ECHO_BEGIN     = 0x20, // STX: decoding starts
     UDS_CMD_ECHO_TRUNCATED = 0x40, // ETB: cut off by the token limit or a full context or history
-    UDS_CMD_ECHO_ERROR     = 0x80  // CAN: the backend failed mid-reply
+    UDS_CMD_ECHO_ERROR     = 0x80, // CAN: the backend failed mid-reply
+    UDS_CMD_ROLLBACK       = 0x100, // restore the pre-prompt in-process checkpoint and truncate its history tail
+    UDS_CMD_SUBMIT_ROLLBACK = 0x200 // submit a prompt and keep that pre-prompt checkpoint until it is validated
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket

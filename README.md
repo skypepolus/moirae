@@ -1111,6 +1111,19 @@ unchanged (a SHA-256 over it), and otherwise reads the history again as before. 
 checkpoint, and a checkpoint of 22,068 tokens took 0.18 s to write; the history after a restart that was killed
 before every turn equals that of one backend that served the whole conversation (`make test_qwen3_5_checkpoint`).
 
+For a prompt a coordinator may reject after generation (currently client-owned
+tool output), the input frontend also accepts `--rollback-checkpoint`. The
+backend copies its recurrent state, cursor, image count and sampler state
+immediately before that prompt. `qwen3_5_shutdown --session-id ID --rollback-to
+OFFSET` sends a rollback datagram: the backend restores the in-process
+checkpoint, truncates generated history to `OFFSET`, and stays active. The
+coordinator then resends only that turn with its correction. A rollback that
+crossed a persisted checkpoint invalidates the later `mamba.state`, so the next
+restart falls back to safe history replay rather than trusting it. Prompts that
+add pictures or videos cannot use this shortcut; they take the canonical replay
+fallback. The in-process recurrent-state copy is about 150 MB for Qwen3.8 and is
+allocated only after the coordinator requests a rollback checkpoint.
+
 - **Limits.** A conversation with a picture or a video is not checkpointed (the walk that finds the rotary position of the
   next token needs the pictures); it is read again as before. Nothing is kept for a session whose context is full.
 - **Disk.** The caches are a backup of what the session's token history can rebuild, so when they take more than
