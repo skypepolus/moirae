@@ -153,12 +153,27 @@ all five native greedy oracle cases.
 | Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; text backend, gated attention | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
 [PERFORMANCE.md](PERFORMANCE.md) has the measurements. `make models_all`
 builds the default model identities; build Qwen3.5-27B separately with
 `make qwen3_5_v35_all`.
+
+`make muse_all` builds the text backend, Metal libraries, and session
+frontends under `build/muse-glimmer-1.5-30b/q4_k/`. `make muse_frontends`
+builds just `muse_session_create`, `muse_session_status`,
+`muse_input_frontend`, `muse_output_frontend`, and `muse_shutdown`. The input side emits the official Spark Open
+controls and o200k tokens from `muse_vocab_aot.bin`; the output side consumes
+`assistant to=self` as the normal `<think>` reasoning channel and emits
+`user`/`commentary` text without leaking channel headers. Run
+`make test_muse_frontends` for the framing and channel contract, and
+`make test_muse_forward` for split-K/flash attention against a NumPy reference.
+The first backend retains FP16 K/V for both cache classes: the 13 global layers
+grow to 1M positions and the 39 local layers remain 2,048-position rings.
+Quantized global K/V, persistent restart checkpoints, ATEM tools and the vision
+tower are follow-on work.
 
 Reference coverage differs by model and is documented in each section.
 `make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
@@ -1530,6 +1545,18 @@ make moirae_quantize kanana_all
   --output ~/.moirae/bin/kanana-2-30b-a3b/q4_k_m/kanana_weights_aot.bin
 ./build/kanana-2-30b-a3b/q4_k_m/kanana_backend --session-id "$SESSION_ID" &
 ```
+
+Streaming converters can send one or more complete 256-value FP16 blocks on
+standard input and write the corresponding packed blocks without an
+intermediate tensor:
+
+```bash
+./build/moirae_quantize --stream q4_k --values 65536 \
+  < matrix.fp16 > matrix.q4_k
+```
+
+Ananke uses the same shared encoder directly in its native Qwen and Granite
+installers, while its Python converters use this stream mode as a worker.
 
 The output goes in the model's `q4_k_m` directory with the same file name as
 the FP16 file, and each engine has a `q4_k_m` backend next to `fp16` and

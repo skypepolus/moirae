@@ -763,6 +763,195 @@ test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ana
 		-o build/bpe_tokenize_cli
 	python3 tests/test_bpe_tokenizer.py
 
+muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
+		engines/muse-glimmer/frontend/muse_tokens.c engines/muse-glimmer/frontend/muse_tokens.h \
+		$(ANANKE)/include/ananke_tokenizer.h | prep
+	$(CC) $(CFLAGS) -Iengines/muse-glimmer/frontend \
+		tests/muse_tokenizer_cli.c engines/muse-glimmer/frontend/muse_tokens.c \
+		$(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c -o build/muse_tokenizer_cli
+
+# Muse Glimmer 1.5's text-only backend, frontends and session tools. They
+# consume the streamed AOT weights/vocabulary and use the ordinary qwen session
+# history ABI.
+MUSE_DIR = build/muse-glimmer-1.5-30b/q4_k
+MUSE_SRC = engines/muse-glimmer
+MUSE_GRANITE_SRC = engines/granite-4.2
+MUSE_GRANITE_KERNEL_DIR = $(MUSE_GRANITE_SRC)/kernels
+MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"muse-glimmer-1.5-30b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"muse-glimmer-1.5-30b\" \
+	-DMOIRAE_CONTEXT_LIMIT=1048576u \
+	-DMOIRAE_EOS_TOKEN=200008u -DMOIRAE_ALT_EOS_TOKEN=200001u \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"muse-glimmer-1.5\" \
+	-I$(MUSE_SRC)/frontend
+MUSE_TOOLS = muse_session_create muse_session_status muse_shutdown \
+	muse_input_frontend muse_output_frontend
+MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
+	$(MUSE_SRC)/backend/muse_weights.c $(MUSE_SRC)/backend/muse_forward.c \
+	$(MUSE_SRC)/backend/muse_precision_q4_k.c \
+	$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
+	$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
+	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
+	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
+	include/moirae_sampler.h include/moirae_generation_limit.h \
+	include/shm_ipc_protocol.h
+MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B
+MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_MUSE_WEIGHTS\"
+MUSE_TINY_DIR = build/muse_tiny/fp16
+MUSE_TINY_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include \
+	-DGRANITE_8B -DMUSE_TINY
+
+$(MUSE_DIR):
+	mkdir -p $@
+
+$(MUSE_DIR)/muse_session_create: tools/qwen_session_create.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) tools/qwen_session_create.c shared/qwen_session.c -o $@
+
+$(MUSE_DIR)/muse_session_status: tools/qwen_session_status.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) tools/qwen_session_status.c shared/qwen_session.c -o $@
+
+$(MUSE_DIR)/muse_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) tools/qwen_shutdown.c shared/uds_client.c \
+		shared/qwen_session.c -o $@
+
+$(MUSE_DIR)/muse_input_frontend: $(MUSE_SRC)/frontend/input_muse.c \
+		$(MUSE_SRC)/frontend/muse_tokens.c $(MUSE_SRC)/frontend/muse_tokens.h \
+		include/input_protocol.h include/qwen_model_config.h $(ANANKE)/include/moirae_chat_templates.h \
+		$(ANANKE)/include/ananke_tokenizer.h | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) $(MUSE_SRC)/frontend/input_muse.c \
+		$(MUSE_SRC)/frontend/muse_tokens.c $(ANANKE_BPE) shared/shm_utils.c \
+		shared/uds_client.c shared/qwen_session.c -o $@
+
+$(MUSE_DIR)/muse_output_frontend: $(MUSE_SRC)/frontend/output_muse.c \
+		$(MUSE_SRC)/frontend/muse_tokens.c $(MUSE_SRC)/frontend/muse_tokens.h \
+		include/qwen_model_config.h | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) $(MUSE_SRC)/frontend/output_muse.c \
+		$(MUSE_SRC)/frontend/muse_tokens.c shared/shm_utils.c shared/uds_client.c \
+		shared/uds_server.c shared/qwen_session.c -o $@
+
+muse_frontends: $(foreach tool,$(MUSE_TOOLS),$(MUSE_DIR)/$(tool))
+.PHONY: muse_frontends
+
+$(MUSE_DIR)/muse_glimmer_kernels.metallib: \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal \
+		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_DIR)
+	xcrun -sdk macosx metal $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_DIR)/granite_attention.air
+	xcrun -sdk macosx metal $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_DIR)/granite_gemm_common.air
+	xcrun -sdk macosx metal $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal -o $(MUSE_DIR)/granite_gemm.air
+	xcrun -sdk macosx metal $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_DIR)/muse_glimmer.air
+	xcrun -sdk macosx metallib $(MUSE_DIR)/granite_attention.air $(MUSE_DIR)/granite_gemm_common.air \
+		$(MUSE_DIR)/granite_gemm.air $(MUSE_DIR)/muse_glimmer.air -o $@
+
+$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal \
+		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_DIR)/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_DIR)/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal -o $(MUSE_DIR)/granite_gemm_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_DIR)/muse_glimmer_metal4.air
+	xcrun -sdk macosx metallib $(MUSE_DIR)/granite_attention_metal4.air $(MUSE_DIR)/granite_gemm_common_metal4.air \
+		$(MUSE_DIR)/granite_gemm_metal4.air $(MUSE_DIR)/muse_glimmer_metal4.air -o $@
+
+$(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
+		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
+		$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib $(SAMPLING_STAMP) | $(MUSE_DIR)
+	$(CC) $(CFLAGS) $(MUSE_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib\" \
+		$(MUSE_BACKEND_SOURCES) $(LDFLAGS) -o $@
+
+muse_backend: $(MUSE_DIR)/muse_glimmer_backend
+muse_all: muse_frontends muse_backend
+.PHONY: muse_backend muse_all
+
+test_muse_frontends: muse_frontends
+	$(PYTHON) tests/test_muse_frontends.py
+.PHONY: test_muse_frontends
+
+$(MUSE_TINY_DIR):
+	mkdir -p $@
+
+$(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal \
+		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_TINY_DIR)
+	xcrun -sdk macosx metal $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_TINY_DIR)/granite_attention.air
+	xcrun -sdk macosx metal $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_TINY_DIR)/granite_gemm_common.air
+	xcrun -sdk macosx metal $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $(MUSE_TINY_DIR)/granite_gemm.air
+	xcrun -sdk macosx metal $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_TINY_DIR)/muse_glimmer.air
+	xcrun -sdk macosx metallib $(MUSE_TINY_DIR)/granite_attention.air $(MUSE_TINY_DIR)/granite_gemm_common.air \
+		$(MUSE_TINY_DIR)/granite_gemm.air $(MUSE_TINY_DIR)/muse_glimmer.air -o $@
+
+$(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
+		$(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal \
+		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_TINY_DIR)
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_TINY_DIR)/granite_attention_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_TINY_DIR)/granite_gemm_common_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $(MUSE_TINY_DIR)/granite_gemm_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_TINY_DIR)/muse_glimmer_metal4.air
+	xcrun -sdk macosx metallib $(MUSE_TINY_DIR)/granite_attention_metal4.air $(MUSE_TINY_DIR)/granite_gemm_common_metal4.air \
+		$(MUSE_TINY_DIR)/granite_gemm_metal4.air $(MUSE_TINY_DIR)/muse_glimmer_metal4.air -o $@
+
+$(MUSE_TINY_DIR)/test_muse_forward: tests/test_muse_forward.c \
+		$(MUSE_SRC)/backend/muse_weights.c $(MUSE_SRC)/backend/muse_forward.c \
+		$(MUSE_GRANITE_SRC)/backend/granite_precision_fp16.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
+		$(MUSE_HEADERS) $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib \
+		$(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib $(SAMPLING_STAMP)
+	$(CC) $(CFLAGS) -DMUSE_TINY -DGRANITE_8B \
+		-DMOIRAE_METALLIB_PATH=\"$(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib\" \
+		tests/test_muse_forward.c $(MUSE_SRC)/backend/muse_weights.c \
+		$(MUSE_SRC)/backend/muse_forward.c \
+		$(MUSE_GRANITE_SRC)/backend/granite_precision_fp16.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m \
+		$(SRC_SHARED)/shm_utils.c $(LDFLAGS) -o $@
+
+build/muse_tiny/test_muse_weight_map: tests/test_muse_weight_map.c \
+		$(MUSE_SRC)/backend/muse_weights.c $(MUSE_SRC)/backend/muse_precision_q4_k.c \
+		$(SRC_SHARED)/shm_utils.c $(MUSE_HEADERS)
+	mkdir -p build/muse_tiny
+	$(CC) $(CFLAGS) -DMUSE_TINY \
+		-DMOIRAE_METALLIB_PATH=\"unused\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"unused-m4\" \
+		tests/test_muse_weight_map.c $(MUSE_SRC)/backend/muse_weights.c \
+		$(MUSE_SRC)/backend/muse_precision_q4_k.c $(SRC_SHARED)/shm_utils.c \
+		$(LDFLAGS) -o $@
+
+$(MUSE_DIR)/test_muse_full_kernels: tests/test_muse_full_kernels.c \
+		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
+		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
+		$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib
+	$(CC) $(CFLAGS) $(MUSE_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib\" \
+		tests/test_muse_full_kernels.c \
+		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m \
+		$(SRC_SHARED)/shm_utils.c $(LDFLAGS) -o $@
+
+.PHONY: test_muse_forward
+test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
+		build/muse_tiny/test_muse_weight_map $(MUSE_DIR)/test_muse_full_kernels
+	$(PYTHON) -m unittest tests.test_muse_forward
+	$(MUSE_DIR)/test_muse_full_kernels
+
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
 # The Qwen FP16 weights must be converted from the original Safetensors checkpoint:
@@ -1409,9 +1598,11 @@ $(eval $(call BITNET_RULES,bitnet,bitnet-b1.58-2b-4t,BN_MODEL_BITNET_2B,MOIRAE_B
 $(eval $(call BITNET_RULES,falcon3,falcon3-10b-instruct-1.58bit,BN_MODEL_FALCON3_10B,MOIRAE_FALCON3_CHAT_TEMPLATE,11,11,32768))
 
 # Requantizes an FP16 AOT weight file as a Q4_K_M-style mix of Q4_K and Q6_K.
-build/moirae_quantize: tools/moirae_quantize.c include/shm_ipc_protocol.h
+build/moirae_quantize: tools/moirae_quantize.c include/shm_ipc_protocol.h \
+		$(ANANKE)/include/ananke_kquant.h $(ANANKE)/src/ananke_kquant.c
 	mkdir -p build
-	$(CC) -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) $< -o $@
+	$(CC) -Wall -O3 -I./include -I$(ANANKE)/include -isysroot $(SDKROOT) \
+		$< $(ANANKE)/src/ananke_kquant.c -o $@
 
 moirae_quantize: build/moirae_quantize
 .PHONY: moirae_quantize
@@ -1435,7 +1626,7 @@ test_generation_limit: tests/test_generation_limit.c include/moirae_generation_l
 # reported as skipped.
 models_all: qwen_all deepseek_all deepseek_backend_q8_0 deepseek_backend_q4_k_m deepseek_v2_all kanana_all \
 	granite_all r1_llama_70b_all qwen_72b_all devstral_123b_all qwen3_5_all qwen3_5_512k_q4_k_m granite_h_all codestral_all zamba2_all jamba_all bitnet_all falcon3_all \
-	rwkv7_all
+	rwkv7_all muse_all
 
 .PHONY: rwkv7_weights
 rwkv7_weights:
@@ -1586,7 +1777,9 @@ clean:
 	rm -rf $(RWKV7_BUILD_DIR)
 	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
 		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
-	rm -f build/bpe_tokenize_cli build/test_sampler build/test_generation_limit build/moirae_quantize $(SAMPLING_STAMP)
+	rm -rf build/muse-glimmer-1.5-30b build/muse_tiny
+	rm -f build/bpe_tokenize_cli build/muse_tokenizer_cli build/test_sampler build/test_generation_limit \
+		build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend
 	rm -f $(BUILD_DIR)/test_qwen_session $(BUILD_DIR)/qwen_session_create \
 		$(BUILD_DIR)/qwen_shutdown $(BUILD_DIR)/test_qwen_kv_cache $(BUILD_DIR)/qwen_session_status
