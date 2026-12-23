@@ -290,6 +290,9 @@ def main():
                     tokens_for(" to=self") + [200023] + tokens_for("plan") + [200007] +
                     [200022] + tokens_for("assistant to=commentary") + [200023] +
                     tokens_for("working; ") + [200007] +
+                    [200022] + tokens_for("assistant to=clock") + [200023] +
+                    tokens_for('<atem:function_calls>\n<atem:invoke name="clock">'
+                               '</atem:invoke>\n</atem:function_calls>') + [200007] +
                     [200022] + tokens_for("assistant to=user") + [200023] +
                     tokens_for("answer"))
                 before = len(session_tokens(directory))
@@ -311,6 +314,10 @@ def main():
                     b"\x02"
                     b"\x1d<think>\x1a" + framed("plan") +
                     b"\x1d</think>\x1a" + framed("working; ") +
+                    b"\x1d<tool_call>\x1a" +
+                    framed('<atem:function_calls>\n<atem:invoke name="clock">'
+                           '</atem:invoke>\n</atem:function_calls>') +
+                    b"\x1d</tool_call>\x1a" +
                     framed("answer") + b"\x03"), stdout
             finally:
                 if output.poll() is None:

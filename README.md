@@ -167,7 +167,10 @@ builds just `muse_session_create`, `muse_session_status`,
 `muse_input_frontend`, `muse_output_frontend`, and `muse_shutdown`. The input side emits the official Spark Open
 controls and o200k tokens from `muse_vocab_aot.bin`; the output side consumes
 `assistant to=self` as the normal `<think>` reasoning channel and emits
-`user`/`commentary` text without leaking channel headers. Run
+`user`/`commentary` text without leaking channel headers. Muse tool recipients
+are exposed to Moirai as bounded `<tool_call>` message boundaries around the
+model's ATEM body, while ordinary text that happens to contain ATEM markup stays
+user-visible. Run
 `make test_muse_frontends` for framing, picture, and video sidecar contracts,
 `make test_muse_image_prep` for Muse image/video preprocessing, and
 `make test_muse_forward` for split-K/flash attention and prompt-scoped visual

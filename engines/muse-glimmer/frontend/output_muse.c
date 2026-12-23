@@ -29,6 +29,7 @@ typedef enum {
     MUSE_HEADER,
     MUSE_TEXT,
     MUSE_REASONING,
+    MUSE_TOOL,
 } MuseOutputState;
 
 typedef struct {
@@ -37,6 +38,7 @@ typedef struct {
     size_t header_n;
     int color;
     int reasoning_open;
+    int tool_open;
 } MuseOutput;
 
 static void synthetic_control(const char *name, int color) {
@@ -52,8 +54,15 @@ static void close_reasoning(MuseOutput *out) {
     out->reasoning_open = 0;
 }
 
+static void close_tool(MuseOutput *out) {
+    if (!out->tool_open) return;
+    synthetic_control("</tool_call>", out->color);
+    out->tool_open = 0;
+}
+
 static void reset_reply(MuseOutput *out) {
     close_reasoning(out);
+    close_tool(out);
     memcpy(out->header, "assistant", 9);
     out->header_n = 9;
     out->state = MUSE_HEADER;
@@ -83,7 +92,16 @@ static void begin_message(MuseOutput *out) {
     } else if (out->header_n >= 13 &&
                !memcmp(out->header, "assistant to=", 13) &&
                memcmp(out->header + 13, "self", 4)) {
-        out->state = MUSE_TEXT;
+        size_t recipient_n = out->header_n - 13;
+        const char *recipient = out->header + 13;
+        if ((recipient_n == 10 && !memcmp(recipient, "commentary", 10)) ||
+            (recipient_n == 4 && !memcmp(recipient, "user", 4))) {
+            out->state = MUSE_TEXT;
+        } else {
+            out->state = MUSE_TOOL;
+            synthetic_control("<tool_call>", out->color);
+            out->tool_open = 1;
+        }
     } else {
         out->state = MUSE_TEXT;
     }
@@ -95,6 +113,7 @@ static int print_muse_token(MuseOutput *out, uint32_t token,
                             const uint8_t *strings) {
     if (token == MUSE_TOKEN_START) {
         close_reasoning(out);
+        close_tool(out);
         out->header_n = 0;
         out->state = MUSE_HEADER;
         return 0;
@@ -105,11 +124,13 @@ static int print_muse_token(MuseOutput *out, uint32_t token,
     }
     if (token == MUSE_TOKEN_EOM) {
         close_reasoning(out);
+        close_tool(out);
         out->state = MUSE_TEXT;
         return 0;
     }
     if (token == MUSE_TOKEN_EOT || token == MUSE_TOKEN_END_OF_TEXT) {
         close_reasoning(out);
+        close_tool(out);
         out->state = MUSE_TEXT;
         return 0;
     }
@@ -249,6 +270,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             close_reasoning(&output);
+            close_tool(&output);
             print_flush();
             delimiter(0x03);
             if (once) break;
