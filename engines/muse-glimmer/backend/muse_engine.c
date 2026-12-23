@@ -357,6 +357,21 @@ int main(int argc, char **argv) {
             exit_status = 1;
             break;
         }
+        const size_t visual_weights =
+            muse_images_weight_bytes(images);
+        if (visual_weights &&
+            moirae_budget_check(
+                "Muse Backend with visual prompt",
+                weights_size + visual_weights,
+                kv_bytes + metal_reserved_bytes())) {
+            muse_images_reset(images);
+            atomic_store_explicit(
+                &session.metadata->status, QWEN_SESSION_ERROR,
+                memory_order_release);
+            release_session_owner(&session, owner);
+            exit_status = 1;
+            break;
+        }
         while (processed_end < prefill_end) {
             uint32_t count =
                 (uint32_t)(prefill_end - processed_end);

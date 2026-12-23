@@ -20,6 +20,10 @@ uint8_t *muse_resize_lanczos(
 uint16_t *muse_patchify_image(
     const uint8_t *rgb, uint32_t height, uint32_t width);
 
+uint16_t *muse_patchify_slots(
+    const uint8_t *const *slots,
+    uint32_t height, uint32_t width);
+
 uint16_t *muse_prepare_image(
     const uint8_t *rgb, uint32_t height, uint32_t width,
     uint32_t max_tokens, uint32_t *grid_h, uint32_t *grid_w);

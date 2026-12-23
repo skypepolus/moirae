@@ -172,8 +172,9 @@ static uint16_t half_from_float(float value) {
     return bits;
 }
 
-uint16_t *muse_patchify_image(
-    const uint8_t *rgb, uint32_t height, uint32_t width) {
+uint16_t *muse_patchify_slots(
+    const uint8_t *const *slots,
+    uint32_t height, uint32_t width) {
     if (height % FACTOR || width % FACTOR) return NULL;
     const uint32_t grid_h = height / PATCH;
     const uint32_t grid_w = width / PATCH;
@@ -191,7 +192,8 @@ uint16_t *muse_patchify_image(
     for (uint32_t channel = 0; channel < 3; channel++)
         for (uint32_t value = 0; value < 256; value++)
             lookup[channel][value] = half_from_float(
-                ((float)value / 255.0f - mean[channel]) /
+                ((float)((double)value * (1.0 / 255.0)) -
+                 mean[channel]) /
                 standard[channel]);
     size_t at = 0;
     for (uint32_t by = 0; by < grid_h / MERGE; by++) {
@@ -204,13 +206,13 @@ uint16_t *muse_patchify_image(
                         (bx * MERGE + mx) * PATCH;
                     for (uint32_t temporal = 0;
                          temporal < TEMPORAL; temporal++) {
-                        (void)temporal;
                         for (uint32_t channel = 0;
                              channel < 3; channel++) {
                             for (uint32_t y = 0; y < PATCH; y++) {
                                 for (uint32_t x = 0; x < PATCH; x++) {
                                     const uint8_t pixel =
-                                        rgb[((size_t)(y0 + y) * width +
+                                        slots[temporal][
+                                            ((size_t)(y0 + y) * width +
                                              x0 + x) * 3 + channel];
                                     output[at++] =
                                         lookup[channel][pixel];
@@ -223,6 +225,14 @@ uint16_t *muse_patchify_image(
         }
     }
     return output;
+}
+
+uint16_t *muse_patchify_image(
+    const uint8_t *rgb, uint32_t height, uint32_t width) {
+    const uint8_t *slots[MUSE_IMAGE_TEMPORAL] = {
+        rgb, rgb
+    };
+    return muse_patchify_slots(slots, height, width);
 }
 
 uint16_t *muse_prepare_image(

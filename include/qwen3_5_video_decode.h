@@ -18,15 +18,20 @@ typedef struct {
     double fps;              /* frames / duration */
 } Q35VideoInfo;
 
+typedef uint8_t *(*Q35VideoResize)(
+    const uint8_t *rgb, uint32_t height, uint32_t width,
+    uint32_t out_height, uint32_t out_width);
+
 /* Opens `path` and counts its frames. 0, or -1 with a reason in *why. */
 int q35_video_info(const char *path, Q35VideoInfo *info, const char **why);
 
 /*
  * Decodes the frames at `indices` (increasing, below info->frames) and resizes each to out_height x out_width
- * (Pillow's bicubic, like a picture). One buffer of count frames, [count][out_height][out_width][3]; the caller
- * frees it. NULL, with a reason in *why, when the video cannot be read.
+ * with `resize`. One buffer of count frames,
+ * [count][out_height][out_width][3]; the caller frees it. NULL, with a reason
+ * in *why, when the video cannot be read.
  */
 uint8_t *q35_video_frames(const char *path, const Q35VideoInfo *info, const uint32_t *indices, uint32_t count,
-                          uint32_t out_height, uint32_t out_width, const char **why);
+                          uint32_t out_height, uint32_t out_width, Q35VideoResize resize, const char **why);
 
 #endif

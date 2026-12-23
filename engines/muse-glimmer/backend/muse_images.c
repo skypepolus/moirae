@@ -10,14 +10,16 @@
 #include "muse_vision.h"
 #include "qwen_model_config.h"
 
-#define MAX_IMAGES 16u
+#define MAX_MEDIA 16u
+#define MAX_MEDIA_RUNS \
+    (MAX_MEDIA + 2u * MUSE_VIDEO_MAX_GROUPS)
 #define MUSE_VISION_MERGE 2u
 
 struct MuseImages {
     uint64_t session_id;
     MuseVision *vision;
-    MuseImage images[MAX_IMAGES];
-    void *features[MAX_IMAGES];
+    MuseImage images[MAX_MEDIA_RUNS];
+    void *features[MAX_MEDIA_RUNS];
     uint32_t count;
 };
 
@@ -36,6 +38,10 @@ void muse_images_reset(MuseImages *images) {
         images->images[index] = (MuseImage){0};
     }
     images->count = 0;
+}
+
+size_t muse_images_weight_bytes(const MuseImages *images) {
+    return images->vision ? musev_weight_bytes(images->vision) : 0;
 }
 
 static MuseVision *tower(MuseImages *images) {
@@ -78,14 +84,15 @@ static FILE *open_patches(
     if (!file) {
         fprintf(
             stderr,
-            "[Muse Images] Image %llu has no patch file %s.\n",
+            "[Muse Images] Media %llu has no patch file %s.\n",
             (unsigned long long)start, path);
         return NULL;
     }
     int valid =
         fread(header, sizeof *header, 1, file) == 1 &&
         !memcmp(header->magic, MUSE_IMAGE_MAGIC, 8) &&
-        header->grid_t == 1 &&
+        header->grid_t >= 1 &&
+        header->grid_t <= MUSE_VIDEO_MAX_GROUPS &&
         header->grid_h && header->grid_w &&
         header->patch_values == MUSE_IMAGE_PATCH_VALUES &&
         (uint64_t)header->grid_h * header->grid_w <=
@@ -112,89 +119,83 @@ void *muse_images_features(
     return images->features[index];
 }
 
-int muse_images_scan(
-    MuseImages *images, const uint32_t *tokens,
-    uint64_t first, uint64_t end) {
-    muse_images_reset(images);
+typedef struct {
+    uint64_t first;
+    uint64_t length;
+    uint32_t token;
+} Run;
+
+static int find_runs(
+    const uint32_t *tokens, uint64_t first, uint64_t end,
+    Run *runs, uint32_t *count) {
+    uint32_t found = 0;
     for (uint64_t at = first; at < end;) {
-        if (tokens[at] != MUSE_IMAGE_PATCH_TOKEN) {
+        const uint32_t token = tokens[at];
+        if (token != MUSE_IMAGE_PATCH_TOKEN &&
+            token != MUSE_VIDEO_PATCH_TOKEN) {
             at++;
             continue;
         }
-        if (images->count >= MAX_IMAGES) {
+        uint64_t last = at + 1;
+        while (last < end && tokens[last] == token)
+            last++;
+        if (found >= MAX_MEDIA_RUNS) return -1;
+        runs[found++] = (Run){at, last - at, token};
+        at = last;
+    }
+    *count = found;
+    return 0;
+}
+
+static int encode_file(
+    MuseImages *images, MuseVision *vision, FILE *file,
+    const MuseImageHeader *header, const Run *runs,
+    uint32_t run, uint32_t count) {
+    const int video = runs[run].token == MUSE_VIDEO_PATCH_TOKEN;
+    const uint32_t tokens_each =
+        (header->grid_h / MUSE_VISION_MERGE) *
+        (header->grid_w / MUSE_VISION_MERGE);
+    if ((!video && header->grid_t != 1) ||
+        header->grid_h % MUSE_VISION_MERGE ||
+        header->grid_w % MUSE_VISION_MERGE ||
+        header->grid_t > count - run ||
+        !tokens_each) {
+        fprintf(
+            stderr,
+            "[Muse Images] The media at history index %llu "
+            "does not match its patch runs.\n",
+            (unsigned long long)runs[run].first);
+        return -1;
+    }
+    for (uint32_t group = 0; group < header->grid_t; group++) {
+        const Run *patch_run = &runs[run + group];
+        if (patch_run->token != runs[run].token ||
+            patch_run->length != tokens_each) {
             fprintf(
                 stderr,
-                "[Muse Images] A prompt holds at most %u images.\n",
-                MAX_IMAGES);
-            muse_images_reset(images);
+                "[Muse Images] Media at history index %llu needs "
+                "%u tokens per group, but a run has %llu.\n",
+                (unsigned long long)patch_run->first,
+                tokens_each,
+                (unsigned long long)patch_run->length);
             return -1;
         }
-        MuseVision *vision = tower(images);
-        if (!vision) {
-            muse_images_reset(images);
-            return -1;
-        }
-        MuseImageHeader header;
-        FILE *file = open_patches(images, at, &header);
-        if (!file) {
-            muse_images_reset(images);
-            return -1;
-        }
-        const uint64_t patch_count =
-            (uint64_t)header.grid_h * header.grid_w;
-        const uint64_t feature_count =
-            patch_count /
-            (MUSE_VISION_MERGE * MUSE_VISION_MERGE);
-        if (header.grid_h % MUSE_VISION_MERGE ||
-            header.grid_w % MUSE_VISION_MERGE) {
-            fprintf(
-                stderr,
-                "[Muse Images] Image %llu has a non-mergeable %ux%u grid.\n",
-                (unsigned long long)at,
-                header.grid_w, header.grid_h);
-            fclose(file);
-            muse_images_reset(images);
-            return -1;
-        }
-        if (!feature_count || feature_count > end - at) {
-            fprintf(
-                stderr,
-                "[Muse Images] Image %llu needs %llu patch tokens, "
-                "but only %llu remain in the prompt.\n",
-                (unsigned long long)at,
-                (unsigned long long)feature_count,
-                (unsigned long long)(end - at));
-            fclose(file);
-            muse_images_reset(images);
-            return -1;
-        }
-        for (uint64_t token = 0; token < feature_count; token++) {
-            if (tokens[at + token] == MUSE_IMAGE_PATCH_TOKEN)
-                continue;
-            fprintf(
-                stderr,
-                "[Muse Images] Image %llu has a non-patch token at offset %llu.\n",
-                (unsigned long long)at,
-                (unsigned long long)token);
-            fclose(file);
-            muse_images_reset(images);
-            return -1;
-        }
-        const size_t patch_bytes =
-            (size_t)patch_count * MUSE_IMAGE_PATCH_VALUES *
-            sizeof(uint16_t);
-        const size_t feature_bytes =
-            (size_t)feature_count * musev_output_width(vision) *
-            sizeof(uint16_t);
+    }
+    const size_t patch_bytes =
+        (size_t)header->grid_h * header->grid_w *
+        MUSE_IMAGE_PATCH_VALUES * sizeof(uint16_t);
+    const size_t feature_bytes =
+        (size_t)tokens_each * musev_output_width(vision) *
+        sizeof(uint16_t);
+    for (uint32_t group = 0; group < header->grid_t; group++) {
         uint16_t *patches = malloc(patch_bytes);
         uint16_t *features = malloc(feature_bytes);
         int valid =
             patches && features &&
             fread(patches, 1, patch_bytes, file) == patch_bytes &&
             !musev_encode(
-                vision, patches, header.grid_h, header.grid_w,
+                vision, patches, header->grid_h, header->grid_w,
                 features);
-        fclose(file);
         if (valid) {
             void *buffer = metal_allocate_buffer(feature_bytes);
             if (buffer) {
@@ -202,7 +203,7 @@ int muse_images_scan(
                     metal_buffer_contents(buffer),
                     features, feature_bytes);
                 images->images[images->count] = (MuseImage){
-                    at, (uint32_t)feature_count
+                    runs[run + group].first, tokens_each
                 };
                 images->features[images->count++] = buffer;
             } else {
@@ -214,12 +215,58 @@ int muse_images_scan(
         if (!valid) {
             fprintf(
                 stderr,
-                "[Muse Images] Cannot encode image %llu.\n",
-                (unsigned long long)at);
+                "[Muse Images] Cannot encode media group %u at %llu.\n",
+                group,
+                (unsigned long long)runs[run + group].first);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int muse_images_scan(
+    MuseImages *images, const uint32_t *tokens,
+    uint64_t first, uint64_t end) {
+    muse_images_reset(images);
+    Run runs[MAX_MEDIA_RUNS];
+    uint32_t count = 0;
+    if (find_runs(tokens, first, end, runs, &count)) {
+        fprintf(
+            stderr,
+            "[Muse Images] A prompt has too many temporal groups.\n");
+        return -1;
+    }
+    uint32_t media = 0;
+    for (uint32_t run = 0; run < count;) {
+        if (media++ >= MAX_MEDIA) {
+            fprintf(
+                stderr,
+                "[Muse Images] A prompt holds at most %u media items.\n",
+                MAX_MEDIA);
             muse_images_reset(images);
             return -1;
         }
-        at += feature_count;
+        MuseVision *vision = tower(images);
+        if (!vision) {
+            muse_images_reset(images);
+            return -1;
+        }
+        MuseImageHeader header;
+        FILE *file = open_patches(
+            images, runs[run].first, &header);
+        if (!file) {
+            muse_images_reset(images);
+            return -1;
+        }
+        int valid = !encode_file(
+            images, vision, file, &header,
+            runs, run, count);
+        fclose(file);
+        if (!valid) {
+            muse_images_reset(images);
+            return -1;
+        }
+        run += header.grid_t;
     }
     return 0;
 }

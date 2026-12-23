@@ -198,7 +198,9 @@ static int q35_input_video(const InputModel* model, const char* path, uint32_t f
     uint8_t* rgb = NULL;
     if (ok) {
         const char* problem = "has a video that could not be prepared";
-        rgb = q35_video_frames(path, &info, indices, frames, height, width, &problem);
+        rgb = q35_video_frames(
+            path, &info, indices, frames, height, width,
+            q35_resize_bicubic, &problem);
         if (!rgb) {
             ok = 0;
             *why = problem;

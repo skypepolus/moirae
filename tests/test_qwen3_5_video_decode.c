@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "qwen3_5_image_prep.h"
 #include "qwen3_5_video_decode.h"
 
 int main(int argc, char **argv) {
@@ -26,7 +27,9 @@ int main(int argc, char **argv) {
         const uint32_t height = (uint32_t)atoi(argv[3]), width = (uint32_t)atoi(argv[4]), count = (uint32_t)(argc - 6);
         uint32_t *indices = malloc(count * sizeof *indices);
         for (uint32_t i = 0; i < count; i++) indices[i] = (uint32_t)atoi(argv[6 + i]);
-        uint8_t *frames = q35_video_frames(argv[2], &info, indices, count, height, width, &why);
+        uint8_t *frames = q35_video_frames(
+            argv[2], &info, indices, count, height, width,
+            q35_resize_bicubic, &why);
         if (!frames) {
             fprintf(stderr, "%s\n", why);
             return 1;

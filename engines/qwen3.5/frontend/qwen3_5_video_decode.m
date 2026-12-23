@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "qwen3_5_image_prep.h"
 #include "qwen3_5_video_decode.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -89,7 +88,7 @@ static uint8_t *turned(const uint8_t *rgb, uint32_t width, uint32_t height, Turn
 }
 
 uint8_t *q35_video_frames(const char *path, const Q35VideoInfo *info, const uint32_t *indices, uint32_t count,
-                          uint32_t out_height, uint32_t out_width, const char **why) {
+                          uint32_t out_height, uint32_t out_width, Q35VideoResize resize, const char **why) {
     @autoreleasepool {
         *why = "is not a video that can be read";
         AVURLAsset *asset = open_asset(path);
@@ -138,7 +137,9 @@ uint8_t *q35_video_frames(const char *path, const Q35VideoInfo *info, const uint
                 if (upright != rgb) free(rgb);
                 const uint32_t shown_width = turn == TURN_90 || turn == TURN_270 ? height : width;
                 const uint32_t shown_height = turn == TURN_90 || turn == TURN_270 ? width : height;
-                uint8_t *resized = upright ? q35_resize_bicubic(upright, shown_height, shown_width, out_height, out_width) : NULL;
+                uint8_t *resized = upright && resize
+                    ? resize(upright, shown_height, shown_width, out_height, out_width)
+                    : NULL;
                 free(upright);
                 if (!resized) {
                     CFRelease(sample);

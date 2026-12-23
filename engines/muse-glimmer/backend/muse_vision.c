@@ -356,6 +356,10 @@ uint32_t musev_output_width(const MuseVision *vision) {
     return MUSE_TEXT_HIDDEN;
 }
 
+size_t musev_weight_bytes(const MuseVision *vision) {
+    return vision->map_size;
+}
+
 static void custom(
     const char *kernel, const MetalBinding *bindings,
     uint32_t count, const void *params, uint32_t params_size,

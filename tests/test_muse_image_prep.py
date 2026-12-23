@@ -52,6 +52,22 @@ def smart_resize(height, width, max_tokens):
     return [grid for grid, error in errors.items()
             if abs(error - best) < 1e-12]
 
+def sample_frames(total_frames, source_fps, fps=2.0, max_frames=600):
+    count = min(int(total_frames * fps / source_fps),
+                max_frames, total_frames)
+    count = max(TEMPORAL, count // TEMPORAL * TEMPORAL)
+    count = min(count, total_frames)
+    if count == total_frames:
+        return list(range(total_frames))
+    last = np.float32(total_frames - 1)
+    step = np.float32(last / np.float32(max(count - 1, 1)))
+    positions = np.arange(count, dtype=np.float32)
+    values = np.where(
+        positions < count // 2,
+        step * positions,
+        last - step * (np.float32(count - 1) - positions))
+    return values.astype(np.int32).tolist()
+
 
 @unittest.skipUnless(
     BINARY.exists(), "run `make test_muse_image_prep` to build the test binary")
@@ -140,6 +156,60 @@ class MuseImagePrepTests(unittest.TestCase):
                     actual[patch, 0], wanted, rtol=0.0, atol=1e-3)
                 np.testing.assert_array_equal(
                     actual[patch, 0], actual[patch, 1])
+
+    def test_video_sampling_matches_muse_processor(self):
+        for total, fps, target, maximum in (
+                (2, 24.0, 2.0, 600),
+                (3, 24.0, 2.0, 600),
+                (48, 24.0, 2.0, 600),
+                (125, 25.0, 2.0, 600),
+                (1000, 29.97, 2.0, 300),
+                (24000, 30.0, 1.5, 600)):
+            result = run("sample", total, fps, target, maximum)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                list(map(int, result.stdout.split())),
+                sample_frames(total, fps, target, maximum))
+
+    def test_video_pair_keeps_distinct_temporal_slots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            first = Path(temporary) / "first.rgb"
+            second = Path(temporary) / "second.rgb"
+            output = Path(temporary) / "pair.f16"
+            height = width = 56
+            images = [
+                self.picture(height, width, 101),
+                self.picture(height, width, 102),
+            ]
+            images[0].tofile(first)
+            images[1].tofile(second)
+            result = run(
+                "pair", first, second, height, width, output)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            actual = np.fromfile(output, dtype="<f2").reshape(
+                -1, TEMPORAL, 3, PATCH, PATCH)
+            normalized = [
+                ((image.astype(np.float32) / 255.0 - MEAN) /
+                 STD)
+                for image in images
+            ]
+            for patch in range(16):
+                by = patch // 8
+                bx = (patch // 4) % 2
+                my = (patch % 4) // 2
+                mx = patch % 2
+                start_y = (by * MERGE + my) * PATCH
+                start_x = (bx * MERGE + mx) * PATCH
+                for temporal in range(TEMPORAL):
+                    wanted = normalized[temporal][
+                        start_y:start_y + PATCH,
+                        start_x:start_x + PATCH, :].transpose(
+                            2, 0, 1)
+                    np.testing.assert_allclose(
+                        actual[patch, temporal], wanted,
+                        rtol=0.0, atol=1e-3)
+            self.assertFalse(
+                np.array_equal(actual[:, 0], actual[:, 1]))
 
 
 if __name__ == "__main__":

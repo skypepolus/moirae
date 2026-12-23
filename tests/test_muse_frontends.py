@@ -170,10 +170,10 @@ def image_contract(prefix, env):
             env=env, capture_output=True, timeout=10)
         assert done.returncode == 0, done.stderr
         assert done.stdout == b"\x06"
-        assert session_tokens(directory) == [200092]
+        assert session_tokens(directory) == [200080, 200092, 200081]
         frame = FRAME.unpack(backend.recv(1024))
         assert frame[0] == 1 and frame[1] == int(session_id, 16)
-        patches = directory / "images" / "0.patches"
+        patches = directory / "images" / "1.patches"
         header = patches.read_bytes()[:32]
         magic, grid_t, grid_h, grid_w, values, _, _ = struct.unpack(
             "<8s6I", header)
@@ -181,6 +181,69 @@ def image_contract(prefix, env):
             b"MUSEIM01", 1, 2, 2, PATCH_VALUES)
         assert patches.stat().st_size == (
             32 + grid_h * grid_w * values * 2)
+    finally:
+        if output.poll() is None:
+            output.terminate()
+            output.wait(timeout=5)
+        backend.close()
+
+def video_contract(prefix, env, home):
+    session_id = subprocess.check_output(
+        [BUILD / "muse_session_create"], env=env, text=True).strip()
+    directory = prefix / "session" / session_id
+    incoming = directory / "images" / "incoming"
+    incoming.mkdir(parents=True)
+    name = "v123456789abcdef0123456789abcdef"
+    make_video = home / "make_test_video"
+    subprocess.run(
+        ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O1",
+         str(ROOT / "tests/make_test_video.m"),
+         "-framework", "AVFoundation", "-framework", "CoreMedia",
+         "-framework", "CoreVideo", "-framework", "Foundation",
+         "-o", str(make_video)],
+        check=True, capture_output=True)
+    subprocess.run(
+        [str(make_video), str(incoming / name), "160", "96", "24", "48"],
+        check=True, capture_output=True)
+
+    backend = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    backend.bind(str(directory / "backend.sock"))
+    backend.settimeout(5)
+    output = subprocess.Popen(
+        [BUILD / "muse_output_frontend", "--session-id", session_id,
+         "--once", "--no-color"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: (directory / "output.sock").exists(), output)
+        done = subprocess.run(
+            [BUILD / "muse_input_frontend",
+             "--session-id", session_id, "--raw",
+             "--prompt", "\x1c%s\x1a" % name],
+            env=env, capture_output=True, timeout=120)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == b"\x06"
+        history = session_tokens(directory)
+        first_video = history.index(200091)
+        patches = directory / "images" / (
+            "%d.patches" % first_video)
+        header = patches.read_bytes()[:32]
+        magic, grid_t, grid_h, grid_w, values, _, _ = struct.unpack(
+            "<8s6I", header)
+        pads = grid_h * grid_w // 4
+        expected = (
+            [200082] +
+            tokens_for("Time: 0.0s") + [200091] * pads +
+            [200087] +
+            tokens_for("Time: 1.3s") + [200091] * pads +
+            [200083])
+        assert history == expected, history
+        assert (magic, grid_t, values) == (
+            b"MUSEIM01", 2, PATCH_VALUES)
+        assert patches.stat().st_size == (
+            32 + grid_t * grid_h * grid_w * values * 2)
+        assert not (incoming / name).exists()
+        frame = FRAME.unpack(backend.recv(1024))
+        assert frame[0] == 1 and frame[1] == int(session_id, 16)
     finally:
         if output.poll() is None:
             output.terminate()
@@ -195,6 +258,7 @@ def main():
         synthetic_vocab(prefix / "bin/muse-glimmer-1.5-30b/muse_vocab_aot.bin")
         env = dict(os.environ, MOIRAE_PATH=str(prefix), HOME=temporary)
         image_contract(prefix, env)
+        video_contract(prefix, env, home)
         session_id = subprocess.check_output(
             [BUILD / "muse_session_create"], env=env, text=True).strip()
         directory = prefix / "session" / session_id

@@ -794,7 +794,7 @@ MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
 MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
-	include/muse_images.h \
+	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
 	include/moirae_sampler.h include/moirae_generation_limit.h \
 	include/shm_ipc_protocol.h
@@ -823,16 +823,25 @@ $(MUSE_DIR)/muse_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen
 
 $(MUSE_DIR)/muse_input_frontend: $(MUSE_SRC)/frontend/input_muse.c \
 		$(MUSE_SRC)/frontend/muse_image_prep.c \
+		$(MUSE_SRC)/frontend/muse_video_prep.c \
 		engines/qwen3.5/frontend/qwen3_5_image_decode.c \
+		engines/qwen3.5/frontend/qwen3_5_video_decode.m \
 		$(MUSE_SRC)/frontend/muse_tokens.c $(MUSE_SRC)/frontend/muse_tokens.h \
-		include/input_protocol.h include/qwen_model_config.h $(ANANKE)/include/moirae_chat_templates.h \
+		include/input_protocol.h include/qwen_model_config.h \
+		include/muse_image.h include/muse_image_prep.h \
+		include/muse_video_prep.h include/qwen3_5_video_decode.h \
+		$(ANANKE)/include/moirae_chat_templates.h \
 		$(ANANKE)/include/ananke_tokenizer.h | $(MUSE_DIR)
 	$(CC) $(CFLAGS) $(MUSE_FLAGS) $(MUSE_SRC)/frontend/input_muse.c \
 		$(MUSE_SRC)/frontend/muse_image_prep.c \
+		$(MUSE_SRC)/frontend/muse_video_prep.c \
 		engines/qwen3.5/frontend/qwen3_5_image_decode.c \
+		engines/qwen3.5/frontend/qwen3_5_video_decode.m \
 		$(MUSE_SRC)/frontend/muse_tokens.c $(ANANKE_BPE) shared/shm_utils.c \
 		shared/uds_client.c shared/qwen_session.c \
-		-framework ImageIO -framework CoreGraphics -framework CoreFoundation -o $@
+		-framework ImageIO -framework CoreGraphics -framework CoreFoundation \
+		-framework AVFoundation -framework CoreMedia -framework CoreVideo \
+		-framework Foundation -o $@
 
 $(MUSE_DIR)/muse_output_frontend: $(MUSE_SRC)/frontend/output_muse.c \
 		$(MUSE_SRC)/frontend/muse_tokens.c $(MUSE_SRC)/frontend/muse_tokens.h \
@@ -893,9 +902,12 @@ test_muse_frontends: muse_frontends
 .PHONY: test_muse_frontends
 
 build/test_muse_image_prep: tests/test_muse_image_prep.c \
-		$(MUSE_SRC)/frontend/muse_image_prep.c include/muse_image_prep.h | prep
+		$(MUSE_SRC)/frontend/muse_image_prep.c \
+		$(MUSE_SRC)/frontend/muse_video_prep.c \
+		include/muse_image_prep.h include/muse_video_prep.h | prep
 	$(CC) $(CFLAGS) $(MUSE_FLAGS) tests/test_muse_image_prep.c \
-		$(MUSE_SRC)/frontend/muse_image_prep.c -o $@
+		$(MUSE_SRC)/frontend/muse_image_prep.c \
+		$(MUSE_SRC)/frontend/muse_video_prep.c -o $@
 
 test_muse_image_prep: build/test_muse_image_prep
 	$(PYTHON) -m unittest tests.test_muse_image_prep
