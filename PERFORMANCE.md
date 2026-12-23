@@ -21,6 +21,35 @@ hardware and prompts stated below; they are not general model rankings.
 
 ## Results
 
+### Muse Glimmer 1.5 Q4_K decode: 75% short-context bandwidth
+
+The text backend reads the pinned Muse AOT's 15.7 GB of Q4_K weights plus a
+small amount of mixed FP16 K/V cache on decode. On the 40-core M5 Max (614
+GB/s rated), 75% is 460.5 GB/s. With the default Muse sampling settings
+(`temperature=1`, `top-k=64`, `top-p=0.95`), a fresh 142-token "Hello" prompt
+and 64 generated tokens measured:
+
+| Build | Tokens/s | Modeled bandwidth |
+| --- | ---: | ---: |
+| Initial backend | 28.46 | 417.8 GB/s (68.0%) |
+| Fused sandwich norms | 30.79 | 452.0 GB/s (73.6%) |
+| Muse-only Q4_K GEMV + one-pass top-k sampler, run 1 | 31.62 | 464.1 GB/s |
+| Run 2 | 31.63 | 464.3 GB/s |
+| Run 3 | 31.58 | 463.5 GB/s |
+
+The optimized median is **31.62 tok/s, 464.1 GB/s, 75.6%**. This is a
+short-context result at 206 positions, not a claim about 1M-token bandwidth:
+the global layers still use FP16 K/V. The sandwich kernel combines the
+post-sub-layer normalization, residual addition and next normalization in one
+1,024-thread decode dispatch. The Muse-only GEMV compiles away the generic Q6_K
+branch and keeps the final LM-head binding at a Metal buffer offset. The
+top-k sampler now derives the maximum from its already-sorted candidate list,
+eliminating a second scan of the 202,048 logits.
+
+The full-size Q4_K smoke compares the specialized GEMV byte-for-byte with the
+generic Q4_K kernel, and the tiny forward tests compare every decode and
+batched path against a NumPy reference.
+
 ### RWKV-7 1.5B recurrent Metal decoder
 
 The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with

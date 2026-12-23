@@ -39,6 +39,12 @@ struct MuseNormParams {
     float eps;
 };
 
+struct MuseSandwichParams {
+    uint width;
+    float post_eps;
+    float next_eps;
+};
+
 struct MuseCacheAppendParams {
     uint kv_heads;
     uint head_dim;
@@ -52,6 +58,99 @@ struct MuseSoftcapParams {
     float cap;
     uint values;
 };
+
+struct MuseGemvParams {
+    uint k;
+    uint n;
+};
+
+struct MuseQ4Block {
+    half d;
+    half dmin;
+    uchar scales[12];
+    uchar qs[128];
+};
+
+/*
+ * Muse's model is all Q4_K. This is the established Granite/Qwen Q4_K decode
+ * shape without its Q6_K branch or runtime type selection, which lets Metal
+ * lower the kernel for the full 16-weight lane path with fewer live registers.
+ */
+kernel void muse_gemv_q4_k(
+    device half *y [[buffer(0)]],
+    device const half *x [[buffer(1)]],
+    device const uchar *weights [[buffer(2)]],
+    constant MuseGemvParams &p [[buffer(3)]],
+    uint threadgroup_row [[threadgroup_position_in_grid]],
+    uint simd_index [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = threadgroup_row * 4 + simd_index;
+    if (row >= p.n) return;
+    float lane_sum = 0.0f;
+    const uint blocks_per_row = p.k / 256;
+    const uint block_offset = lane / 16;
+    const uint lane16 = lane % 16;
+    const uint pair = lane16 / 4;
+    const uint element = (lane16 % 4) * 8;
+    const uint group = pair * 2;
+    const bool low = group < 4;
+    const uint low_offset = low ? group : group + 4;
+    const uint mid_offset = low ? group + 4 : group - 4;
+    const uint low_mask = low ? 63u : 15u;
+    const uint high_mask = low ? 0u : 0x30u;
+    const uint min_shift = low ? 0u : 4u;
+    device const MuseQ4Block *row_weights =
+        (device const MuseQ4Block *)(
+            weights + (ulong)row * blocks_per_row * 144);
+    for (uint block = 0; block < blocks_per_row; block += 2) {
+        const uint index = block + block_offset;
+        if (index >= blocks_per_row) continue;
+        device const MuseQ4Block &current = row_weights[index];
+        const float2 d_dmin =
+            float2(*(device const packed_half2 *)&current.d);
+        const uint lo =
+            *(device const ushort *)(current.scales + low_offset);
+        const uint mid =
+            *(device const ushort *)(current.scales + mid_offset);
+        const uint hi =
+            *(device const ushort *)(current.scales + group);
+        const uint mins = (low ? mid : lo) >> min_shift;
+        const float scale0 = d_dmin.x * float(
+            (lo & low_mask) | ((mid >> 2) & high_mask));
+        const float min0 = d_dmin.y * float(
+            (mins & low_mask) | ((hi >> 2) & high_mask));
+        const float scale1 = d_dmin.x * float(
+            ((lo >> 8) & low_mask) | ((mid >> 10) & high_mask));
+        const float min1 = d_dmin.y * float(
+            ((mins >> 8) & low_mask) | ((hi >> 10) & high_mask));
+        const uint4 packed0 = uint4(
+            *(device const packed_uchar4 *)(
+                current.qs + pair * 32 + element));
+        const uint4 packed1 = uint4(
+            *(device const packed_uchar4 *)(
+                current.qs + pair * 32 + element + 4));
+        const half4 w00 = half4(
+            scale0 * float4(packed0 & 15u) - min0);
+        const half4 w01 = half4(
+            scale0 * float4(packed1 & 15u) - min0);
+        const half4 w10 = half4(
+            scale1 * float4(packed0 >> 4u) - min1);
+        const half4 w11 = half4(
+            scale1 * float4(packed1 >> 4u) - min1);
+        const uint k = index * 256 + group * 32 + element;
+        lane_sum +=
+            dot(float4(w00),
+                float4(*(device const packed_half4 *)(x + k))) +
+            dot(float4(w01),
+                float4(*(device const packed_half4 *)(x + k + 4))) +
+            dot(float4(w10),
+                float4(*(device const packed_half4 *)(x + k + 32))) +
+            dot(float4(w11),
+                float4(*(device const packed_half4 *)(x + k + 36)));
+    }
+    const float result = simd_sum(lane_sum);
+    if (lane == 0) y[row] = half(result);
+}
 
 kernel void muse_embed_norm(
     device half *hidden [[buffer(0)]],
@@ -79,6 +178,67 @@ kernel void muse_embed_norm(
         const uint column = tid * per + i;
         if (column < p.width)
             hidden[(ulong)token * p.width + column] = half(values[i] * scale);
+    }
+}
+
+/*
+ * The Muse sandwich does two adjacent reductions for a decoded token:
+ *   post = RMSNorm(block, post_weight)
+ *   residual = half(residual + post)
+ *   next = RMSNorm(residual, next_weight)
+ * Keeping the block in registers avoids a temporary post-norm buffer and one
+ * dispatch. The second mean uses the pre-round residual value, matching the
+ * existing dense kernel, while its output multiplies the stored FP16 residual.
+ */
+kernel void muse_sandwich_add_norm(
+    device half *residual [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    device const half *block [[buffer(2)]],
+    device const float *post_weight [[buffer(3)]],
+    device const float *next_weight [[buffer(4)]],
+    constant MuseSandwichParams &p [[buffer(5)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_index [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[32];
+    const uint per = (p.width + 1023) / 1024;
+    const uint first = tid * per;
+    float block_values[8];
+    float post_squares = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+        const uint at = first + i;
+        const float value = at < p.width ? float(block[at]) : 0.0f;
+        block_values[i] = value;
+        post_squares += value * value;
+    }
+    post_squares = simd_sum(post_squares);
+    if (lane == 0) partial[simd_index] = post_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float post_scale = rsqrt(
+        simd_sum(partial[lane]) / float(p.width) + p.post_eps);
+
+    float residual_squares = 0.0f;
+    for (uint i = 0; i < per; ++i) {
+        const uint at = first + i;
+        if (at >= p.width) continue;
+        const half post = half(
+            block_values[i] * post_scale * post_weight[at]);
+        const float value = float(residual[at]) + float(post);
+        const half stored = half(value);
+        residual[at] = stored;
+        block_values[i] = float(stored);
+        residual_squares += value * value;
+    }
+    residual_squares = simd_sum(residual_squares);
+    if (lane == 0) partial[simd_index] = residual_squares;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float next_scale = rsqrt(
+        simd_sum(partial[lane]) / float(p.width) + p.next_eps);
+    for (uint i = 0; i < per; ++i) {
+        const uint at = first + i;
+        if (at < p.width)
+            out[at] = half(
+                block_values[i] * next_scale * next_weight[at]);
     }
 }
 

@@ -22,6 +22,8 @@ void *muse_norm(const MuseForward *forward);
 
 void muse_normalize_embeddings(
     MuseForward *forward, uint32_t tokens);
+void muse_lm_head(
+    MuseForward *forward, void *logits, uint32_t row);
 void muse_forward(
     MuseForward *forward, uint32_t tokens, uint32_t kv_start);
 void muse_softcap_logits(MuseForward *forward, void *logits);

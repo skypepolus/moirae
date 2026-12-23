@@ -67,25 +67,41 @@ uint32_t moirae_sampler_pick_penalized(MoiraeSampler *s, const uint16_t *logits,
 static uint32_t pick(MoiraeSampler *s, const _Float16 *values, uint32_t count, float penalty) {
     float best = -INFINITY;
     uint32_t best_token = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        float v = logit_of(values, i, penalty);
-        if (v > best) { best = v; best_token = i; }
+    uint32_t n = 0;
+    if (s->temperature > 0.0f &&
+        s->top_k && s->top_k < MAX_CANDIDATES) {
+        /* The sorted top-k list also identifies the maximum. Pruning below the
+         * logit window after the scan preserves the old candidate set without
+         * a second pass over a 200K-token vocabulary. */
+        for (uint32_t i = 0; i < count; ++i) {
+            Candidate candidate = {logit_of(values, i, penalty), i};
+            if (n == s->top_k &&
+                by_logit(&candidate, &candidates[n - 1]) >= 0) continue;
+            uint32_t at = n < s->top_k ? n++ : n - 1;
+            for (; at > 0 && by_logit(
+                    &candidate, &candidates[at - 1]) < 0; --at)
+                candidates[at] = candidates[at - 1];
+            candidates[at] = candidate;
+        }
+        if (!n) return 0;
+        best = candidates[0].logit;
+        best_token = candidates[0].token;
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            float value = logit_of(values, i, penalty);
+            if (value > best) {
+                best = value;
+                best_token = i;
+            }
+        }
     }
     if (!(s->temperature > 0.0f) || !isfinite(best)) return best_token;
 
     float floor_logit = best - LOGIT_WINDOW * s->temperature;
-    uint32_t n = 0;
     if (s->top_k && s->top_k < MAX_CANDIDATES) {
-        /* Only the top_k best survive, so keep just those, in order: nearly every token fails the comparison
-         * with the last one kept. Sorting a 248K-token vocabulary to keep 20 took 13 ms a token. */
-        for (uint32_t i = 0; i < count; ++i) {
-            Candidate c = {logit_of(values, i, penalty), i};
-            if (!(c.logit >= floor_logit) || (n == s->top_k && by_logit(&c, &candidates[n - 1]) >= 0)) continue;
-            uint32_t at = n < s->top_k ? n++ : n - 1;
-            for (; at > 0 && by_logit(&c, &candidates[at - 1]) < 0; --at) candidates[at] = candidates[at - 1];
-            candidates[at] = c;
-        }
+        while (n && candidates[n - 1].logit < floor_logit) --n;
     } else {
+        n = 0;
         for (uint32_t i = 0; i < count && n < MAX_CANDIDATES; ++i) {
             float v = logit_of(values, i, penalty);
             if (v >= floor_logit) candidates[n++] = (Candidate){v, i};

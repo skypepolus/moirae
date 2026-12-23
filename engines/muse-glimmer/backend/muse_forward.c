@@ -47,6 +47,17 @@ typedef struct {
 } MuseNormParams;
 
 typedef struct {
+    uint32_t width;
+    float post_eps;
+    float next_eps;
+} MuseSandwichParams;
+
+typedef struct {
+    uint32_t k;
+    uint32_t n;
+} MuseGemvParams;
+
+typedef struct {
     float multiplier;
     float cap;
     uint32_t values;
@@ -190,10 +201,29 @@ void muse_normalize_embeddings(MuseForward *forward, uint32_t tokens) {
         &params, sizeof params, tokens, 1, 1, 1024, 1, 1);
 }
 
+static void q4_decode_gemv(
+    const MuseForward *forward, void *out, void *in, uint64_t in_offset,
+    const TensorRef *weight, uint32_t n, uint32_t k) {
+    MuseGemvParams params = {k, n};
+    custom(
+        "muse_gemv_q4_k",
+        (MetalBinding[]){
+            {out, 0}, {in, in_offset},
+            {forward->weights_buffer, weight->offset},
+        },
+        3, &params, sizeof params,
+        (n + 3) / 4, 1, 1, 128, 1, 1);
+}
+
 static void project(
     const MuseForward *forward, void *out, const void *in,
     const TensorRef *weight, uint32_t tokens, uint32_t n, uint32_t k) {
     if (tokens == 1) {
+        if (weight->ggml_type == 12) {
+            q4_decode_gemv(
+                forward, out, (void *)in, 0, weight, n, k);
+            return;
+        }
         metal_dispatch_gemv_offset(
             out, (void *)in, 0, forward->weights_buffer, weight->offset,
             k, n, 0, 0, weight->ggml_type);
@@ -202,6 +232,14 @@ static void project(
             out, (void *)in, forward->weights_buffer, weight->offset,
             tokens, n, k, 0, 0, weight->ggml_type);
     }
+}
+
+void muse_lm_head(
+    MuseForward *forward, void *logits, uint32_t row) {
+    q4_decode_gemv(
+        forward, logits, muse_norm(forward),
+        (uint64_t)row * MUSE_HIDDEN * sizeof(uint16_t),
+        &forward->weights->lm_head, MUSE_VOCAB, MUSE_HIDDEN);
 }
 
 static void rms_norm(
@@ -229,6 +267,30 @@ static void add_and_norm(
             forward->hidden, forward->norm, in, forward->weights_buffer,
             weight->offset, MUSE_RMS_EPS, MUSE_HIDDEN, tokens);
     }
+}
+
+static void sandwich_add_norm(
+    MuseForward *forward, void *block,
+    const TensorRef *post_weight, const TensorRef *next_weight,
+    uint32_t tokens) {
+    if (tokens == 1) {
+        MuseSandwichParams params = {
+            MUSE_HIDDEN, MUSE_POST_NORM_EPS, MUSE_RMS_EPS
+        };
+        custom(
+            "muse_sandwich_add_norm",
+            (MetalBinding[]){
+                {forward->hidden, 0}, {forward->norm, 0}, {block, 0},
+                {forward->weights_buffer, post_weight->offset},
+                {forward->weights_buffer, next_weight->offset},
+            },
+            5, &params, sizeof params, 1, 1, 1, 1024, 1, 1);
+        return;
+    }
+    rms_norm(
+        forward, block, block, post_weight, tokens, MUSE_POST_NORM_EPS);
+    metal_barrier();
+    add_and_norm(forward, block, next_weight, tokens);
 }
 
 static void gated_attention(
@@ -361,11 +423,9 @@ void muse_forward(
     for (uint32_t layer = 0; layer < MUSE_LAYERS; layer++) {
         const MuseLayer *weights = &forward->weights->layers[layer];
         gated_attention(forward, layer, tokens, kv_start);
-        rms_norm(
-            forward, forward->mix, forward->mix,
-            &weights->post_attention_norm, tokens, MUSE_POST_NORM_EPS);
-        metal_barrier();
-        add_and_norm(forward, forward->mix, &weights->ffn_norm, tokens);
+        sandwich_add_norm(
+            forward, forward->mix, &weights->post_attention_norm,
+            &weights->ffn_norm, tokens);
         metal_barrier();
         project(
             forward, forward->gate_mlp, forward->norm,
@@ -382,14 +442,11 @@ void muse_forward(
             forward, forward->down, forward->inter,
             &weights->ffn_down, tokens, MUSE_HIDDEN, MUSE_MLP);
         metal_barrier();
-        rms_norm(
-            forward, forward->down, forward->down,
-            &weights->post_ffw_norm, tokens, MUSE_POST_NORM_EPS);
-        metal_barrier();
         const TensorRef *next = layer + 1 < MUSE_LAYERS
             ? &forward->weights->layers[layer + 1].attn_norm
             : &forward->weights->output_norm;
-        add_and_norm(forward, forward->down, next, tokens);
+        sandwich_add_norm(
+            forward, forward->down, &weights->post_ffw_norm, next, tokens);
         metal_barrier();
     }
 }

@@ -101,14 +101,9 @@ static uint32_t pick_token(
 }
 
 static uint32_t next_token_from_row(
-    MuseForward *forward, const MuseWeights *weights,
-    void *weights_buffer, uint32_t row, void *logits, void *out_token_id,
+    MuseForward *forward, uint32_t row, void *logits, void *out_token_id,
     const uint32_t *history, uint64_t history_count) {
-    metal_dispatch_gemv_offset(
-        logits, muse_norm(forward),
-        (uint64_t)row * MUSE_HIDDEN * sizeof(uint16_t),
-        weights_buffer, weights->lm_head.offset, MUSE_HIDDEN, MUSE_VOCAB,
-        0, 0, weights->lm_head.ggml_type);
+    muse_lm_head(forward, logits, row);
     muse_softcap_logits(forward, logits);
     if (!MOIRAE_SAMPLING)
         metal_dispatch_argmax(out_token_id, logits, MUSE_VOCAB);
@@ -357,8 +352,7 @@ int main(int argc, char **argv) {
             if (processed_end == prefill_end &&
                 sequence_length < MOIRAE_ACTIVE_CONTEXT_LIMIT) {
                 next_token = next_token_from_row(
-                    forward, &weights, weights_buffer, count - 1,
-                    logits, out_token_id,
+                    forward, count - 1, logits, out_token_id,
                     &session.tokens[context_start],
                     processed_end - context_start);
                 have_next = 1;
@@ -462,8 +456,7 @@ int main(int argc, char **argv) {
             metal_barrier();
             muse_forward(forward, 1, sequence_length);
             next_token = next_token_from_row(
-                forward, &weights, weights_buffer, 0,
-                logits, out_token_id,
+                forward, 0, logits, out_token_id,
                 &session.tokens[context_start],
                 offset + 1 - context_start);
             sequence_length++;
