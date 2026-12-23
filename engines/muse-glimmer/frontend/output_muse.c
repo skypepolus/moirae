@@ -90,8 +90,7 @@ static void begin_message(MuseOutput *out) {
         synthetic_control("<think>", out->color);
         out->reasoning_open = 1;
     } else if (out->header_n >= 13 &&
-               !memcmp(out->header, "assistant to=", 13) &&
-               memcmp(out->header + 13, "self", 4)) {
+               !memcmp(out->header, "assistant to=", 13)) {
         size_t recipient_n = out->header_n - 13;
         const char *recipient = out->header + 13;
         if ((recipient_n == 10 && !memcmp(recipient, "commentary", 10)) ||
@@ -274,15 +273,13 @@ int main(int argc, char **argv) {
             print_flush();
             delimiter(0x03);
             if (once) break;
-        } else if (frame.cmd == UDS_CMD_ECHO_TRUNCATED) {
+        } else if (frame.cmd == UDS_CMD_ECHO_TRUNCATED ||
+                   frame.cmd == UDS_CMD_ECHO_ERROR) {
             close_reasoning(&output);
+            /* Abandon an incomplete call without emitting a successful close. */
+            output.tool_open = 0;
             print_flush();
-            delimiter(0x17);
-            if (once) break;
-        } else if (frame.cmd == UDS_CMD_ECHO_ERROR) {
-            close_reasoning(&output);
-            print_flush();
-            delimiter(0x18);
+            delimiter(frame.cmd == UDS_CMD_ECHO_TRUNCATED ? 0x17 : 0x18);
             if (once) break;
         }
     }

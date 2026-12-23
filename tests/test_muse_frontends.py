@@ -251,6 +251,38 @@ def video_contract(prefix, env, home):
         backend.close()
 
 
+def interrupted_tools(directory, session_id, env):
+    output = subprocess.Popen(
+        [BUILD / "muse_output_frontend", "--session-id", session_id,
+         "--stream", "--no-color"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: (directory / "output.sock").exists(), output)
+        sid = int(session_id, 16)
+        before = len(session_tokens(directory))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.connect(str(directory / "output.sock"))
+            for recipient, end in (("clock", 0x40), ("clock", 0x80), ("self_check", 0x10)):
+                generated = tokens_for(" to=" + recipient) + [200023, ord("x")]
+                after = append_history(directory, generated, before)
+                sender.send(FRAME.pack(0x20, sid, 0, 0))
+                for index in range(before, after):
+                    sender.send(FRAME.pack(2, sid, 1, index))
+                    time.sleep(0.001)
+                sender.send(FRAME.pack(end, sid, 200008 if end == 0x10 else 0, 0))
+                before = after
+            sender.send(FRAME.pack(8, sid, 0, 0))
+        stdout, stderr = output.communicate(timeout=10)
+        assert output.returncode == 0, stderr
+        call = b"\x02\x1d<tool_call>\x1a\x1ex\x1a"
+        assert stdout == (b"\x01" + call + b"\x17" + call + b"\x18" +
+                          call + b"\x1d</tool_call>\x1a\x03\x04"), stdout
+    finally:
+        if output.poll() is None:
+            output.terminate()
+            output.wait(timeout=5)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="muse-", dir="/tmp") as temporary:
         home = Path(temporary)
@@ -328,6 +360,7 @@ def main():
                 output.terminate()
                 output.wait(timeout=5)
             backend.close()
+        interrupted_tools(directory, session_id, env)
     print("test_muse_frontends: passed")
 
 

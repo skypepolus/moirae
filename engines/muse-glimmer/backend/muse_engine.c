@@ -409,6 +409,9 @@ int main(int argc, char **argv) {
                     &session.tokens[context_start],
                     processed_end - context_start);
                 have_next = 1;
+            } else {
+                /* The next chunk reuses the GPU's input token buffer. */
+                metal_commit_and_wait();
             }
         }
         muse_images_reset(images);

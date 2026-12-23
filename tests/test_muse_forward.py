@@ -172,6 +172,9 @@ def write_aot(directory, weights, q4=False):
     offset = align(32 + len(weights) * 64)
     for name in sorted(weights):
         values = weights[name]
+        if name.endswith((".attn_q.weight", ".attn_k.weight")):
+            # Keep the reference in HF order; only the GGUF-derived AOT interleaves rows.
+            values = values.reshape(-1, 2, HEAD_DIM // 2, HIDDEN).transpose(0, 2, 1, 3)
         if q4 and values.dtype.itemsize == 2:
             raw = bytes(values.size // 256 * 144)
             type_id = 12

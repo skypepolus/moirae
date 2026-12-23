@@ -1014,6 +1014,11 @@ test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 	$(MUSE_DIR)/test_muse_full_kernels
 	build/test_muse_images
 
+.PHONY: test_muse_oracle
+test_muse_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
+	$(PYTHON) tests/test_greedy_oracle.py --engine muse-glimmer-1.5-30b --precision q4_k
+
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
 # The Qwen FP16 weights must be converted from the original Safetensors checkpoint:
@@ -1697,8 +1702,8 @@ rwkv7_weights:
 
 RWKV7_PRECISION ?= fp16
 
-test_all_oracles: models_all
-	python3 tests/test_greedy_oracle.py --all
+test_all_oracles: models_all $(MUSE_DIR)/test_muse_vision
+	$(PYTHON) tests/test_greedy_oracle.py --all
 
 .PHONY: models_all test_all_oracles
 

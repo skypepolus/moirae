@@ -22,7 +22,7 @@ enum {
     MUSE_VISION_TEMPORAL = 2,
     MUSE_VISION_MERGE = 2,
     MUSE_VISION_POSITION_SIDE = 32,
-    MUSE_VISION_WINDOW_SIDE = 8,
+    MUSE_VISION_WINDOW_SIDE = MUSE_VISION_POSITION_SIDE,
     MUSE_VISION_PATCH_VALUES =
         3 * MUSE_VISION_TEMPORAL *
         MUSE_VISION_PATCH * MUSE_VISION_PATCH,
@@ -74,6 +74,7 @@ typedef struct {
 typedef struct {
     uint32_t tokens;
     uint32_t width;
+    uint32_t head_dim;
 } MuseVisionPackParams;
 
 typedef struct {
@@ -495,12 +496,15 @@ static int fill_tables(
             }
         }
 
+        /* HF interpolates the learned table on a (width, height) grid
+         * but keeps the original raster index. RoPE above uses the actual axes. */
+        const uint32_t raster = row * grid_w + column;
         const double row_source =
-            (row + 0.5) * MUSE_VISION_POSITION_SIDE /
-            (double)grid_h - 0.5;
-        const double column_source =
-            (column + 0.5) * MUSE_VISION_POSITION_SIDE /
+            (raster / grid_h + 0.5) * MUSE_VISION_POSITION_SIDE /
             (double)grid_w - 0.5;
+        const double column_source =
+            (raster % grid_h + 0.5) * MUSE_VISION_POSITION_SIDE /
+            (double)grid_h - 0.5;
         const int row_low = (int)floor(row_source);
         const int column_low = (int)floor(column_source);
         const int rows[2] = {row_low, row_low + 1};
@@ -673,7 +677,7 @@ int musev_encode(
         MuseVisionBlock *block = &vision->blocks[layer];
         project_block(vision, block, count);
         MuseVisionPackParams pack = {
-            count, MUSE_VISION_HIDDEN
+            count, MUSE_VISION_HIDDEN, MUSE_VISION_HEAD_DIM
         };
         custom(
             "muse_vision_pack_qkv",
@@ -726,20 +730,21 @@ int musev_encode(
         vision, vision->norm, vision->x,
         vision->post_ln_w, vision->post_ln_b, count);
     metal_commit_and_wait();
-    uint16_t *ordered =
+    const uint16_t *ordered =
         metal_buffer_contents(vision->norm);
     uint16_t *original =
         metal_buffer_contents(vision->reordered);
+    const uint32_t unit = MUSE_VISION_MERGE * MUSE_VISION_MERGE;
     for (uint32_t at = 0; at < count; at++) {
-        memcpy(
-            original + (uint64_t)vision->order[at] *
-                MUSE_VISION_HIDDEN,
-            ordered + (uint64_t)at * MUSE_VISION_HIDDEN,
-            MUSE_VISION_HIDDEN * 2);
+        /* Undo window order and pack [merged token][channel][subpatch]. */
+        const uint32_t patch = vision->order[at];
+        const uint16_t *src = ordered + at * MUSE_VISION_HIDDEN;
+        uint16_t *dst = original + (patch / unit) * MUSE_VISION_MERGED + patch % unit;
+        for (uint32_t c = 0; c < MUSE_VISION_HIDDEN; c++)
+            dst[c * unit] = src[c];
     }
 
-    const uint32_t tokens =
-        count / (MUSE_VISION_MERGE * MUSE_VISION_MERGE);
+    const uint32_t tokens = count / unit;
     gemm(
         vision, GEMM_GELU_ERF, vision->reordered, 0,
         vision->weights, vision->adapter0_w,

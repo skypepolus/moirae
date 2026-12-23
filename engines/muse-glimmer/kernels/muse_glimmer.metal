@@ -73,6 +73,7 @@ struct MuseVisionRmsParams {
 struct MuseVisionPackParams {
     uint tokens;
     uint width;
+    uint head_dim;
 };
 
 struct MuseCopyRowsParams {
@@ -258,8 +259,13 @@ kernel void muse_vision_pack_qkv(
     const uint part = id / values;
     const uint row = (id - part * values) / p.width;
     const uint column = (id - part * values) % p.width;
+    // The shared vision RoPE expects split halves. GGUF interleaves Q and K, not V.
+    const uint d = column % p.head_dim;
+    const uint half_dim = p.head_dim / 2;
+    const uint input_column = part < 2
+        ? column - d + 2 * (d % half_dim) + d / half_dim : column;
     packed[((ulong)row * 3 + part) * p.width + column] =
-        planar[(ulong)part * values + row * p.width + column];
+        planar[(ulong)part * values + row * p.width + input_column];
 }
 
 kernel void muse_copy_rows(
@@ -320,6 +326,8 @@ kernel void muse_sandwich_add_norm(
         residual_squares += value * value;
     }
     residual_squares = simd_sum(residual_squares);
+    // All SIMD groups must have read the first reduction before reusing partial.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) partial[simd_index] = residual_squares;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float next_scale = rsqrt(
@@ -361,22 +369,24 @@ kernel void muse_attn_prep(
     }
     sum = simd_sum(sum);
     const float scale = 1.0f / sqrt(sum / float(p.head_dim) + p.eps);
-    for (uint d = lane; d < p.head_dim; d += 32) {
-        target[d] = half(float(source[d]) * scale * weight[d]);
+    if (!p.rotary) {
+        for (uint d = lane; d < p.head_dim; d += 32)
+            target[d] = half(float(source[d]) * scale * weight[d]);
+        return;
     }
-    if (!p.rotary) return;
+    // The GGUF already interleaves the two halves of each HF Q/K head.
     const uint half_rotary = p.rotary / 2;
     const float log_theta = precise::log(p.theta);
     for (uint i = lane; i < half_rotary; i += 32) {
-        const float first = float(source[i]) * scale * weight[i];
-        const float second =
-            float(source[i + half_rotary]) * scale * weight[i + half_rotary];
+        const uint d = 2 * i;
+        const float first = float(source[d]) * scale * weight[d];
+        const float second = float(source[d + 1]) * scale * weight[d + 1];
         const float inverse = precise::exp(
             -log_theta * float(2 * i) / float(p.rotary));
         const float angle = float(p.first_position + token) * inverse;
         const float c = precise::cos(angle), s = precise::sin(angle);
-        target[i] = half(first * c - second * s);
-        target[i + half_rotary] = half(second * c + first * s);
+        target[d] = half(first * c - second * s);
+        target[d + 1] = half(second * c + first * s);
     }
 }
 

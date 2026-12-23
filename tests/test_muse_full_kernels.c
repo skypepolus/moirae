@@ -41,6 +41,12 @@ static uint16_t half_value(float value) {
     return bits;
 }
 
+static float half_to_float(uint16_t bits) {
+    _Float16 value;
+    memcpy(&value, &bits, sizeof value);
+    return (float)value;
+}
+
 static void custom(
     const char *name, const MetalBinding *bindings, uint32_t count,
     const void *params, uint32_t params_size,
@@ -67,6 +73,8 @@ int main(void) {
         TOKENS * MUSE_Q_WIDTH * sizeof(uint16_t));
     void *output = metal_allocate_buffer(
         TOKENS * MUSE_Q_WIDTH * sizeof(uint16_t));
+    void *split_output = metal_allocate_buffer(
+        TOKENS * MUSE_Q_WIDTH * sizeof(uint16_t));
     void *keys = metal_allocate_buffer(
         TOKENS * MUSE_KV_WIDTH * sizeof(uint16_t));
     void *values = metal_allocate_buffer(
@@ -84,7 +92,7 @@ int main(void) {
         GEMV_ROWS * sizeof(uint16_t));
     void *gemv_weights = metal_allocate_buffer(
         GEMV_ROWS * (MUSE_HIDDEN / 256) * 144);
-    if (!q_raw || !q || !k_raw || !k || !value || !gate || !output ||
+    if (!q_raw || !q || !k_raw || !k || !value || !gate || !output || !split_output ||
         !keys || !values || !q_norm || !k_norm || !partials ||
         !gemv_in || !gemv_out || !gemv_reference ||
         !gemv_weights) return 1;
@@ -96,20 +104,20 @@ int main(void) {
     float *qn_host = metal_buffer_contents(q_norm);
     float *kn_host = metal_buffer_contents(k_norm);
     for (size_t i = 0; i < TOKENS * MUSE_Q_WIDTH; i++)
-        q_host[i] = half_value(0.01f * (float)(i % 11 - 5));
+        q_host[i] = half_value(0.01f * ((int)(i % 11) - 5));
     for (size_t i = 0; i < TOKENS * MUSE_KV_WIDTH; i++) {
-        k_host[i] = half_value(0.01f * (float)(i % 13 - 6));
-        v_host[i] = half_value(0.01f * (float)(i % 17 - 8));
+        k_host[i] = half_value(0.01f * ((int)(i % 13) - 6));
+        v_host[i] = half_value(0.01f * ((int)(i % 17) - 8));
     }
     for (size_t i = 0; i < TOKENS * MUSE_Q_WIDTH; i++)
-        g_host[i] = half_value(0.1f * (float)(i % 7 - 3));
+        g_host[i] = half_value(0.1f * ((int)(i % 7) - 3));
     for (size_t i = 0; i < MUSE_HEAD_DIM; i++) {
         qn_host[i] = 3.87f;
         kn_host[i] = 1.0f;
     }
     uint16_t *gemv_input = metal_buffer_contents(gemv_in);
     for (size_t i = 0; i < MUSE_HIDDEN; i++)
-        gemv_input[i] = half_value(0.01f * (float)(i % 13 - 6));
+        gemv_input[i] = half_value(0.01f * ((int)(i % 13) - 6));
     TestQ4Block *gemv_blocks = metal_buffer_contents(gemv_weights);
     const uint64_t gemv_blocks_per_row = MUSE_HIDDEN / 256;
     memset(gemv_blocks, 0,
@@ -172,7 +180,7 @@ int main(void) {
         (const uint32_t[3]){256, 1, 1});
     custom(
         "muse_attention_merge",
-        (MetalBinding[]){{output, 0}, {partials, 0}, {gate, 0}},
+        (MetalBinding[]){{split_output, 0}, {partials, 0}, {gate, 0}},
         3, &split, sizeof split,
         (const uint32_t[3]){TOKENS, MUSE_HEADS, 1},
         (const uint32_t[3]){256, 1, 1});
@@ -191,14 +199,23 @@ int main(void) {
         (const uint32_t[3]){128, 1, 1});
     metal_commit_and_wait();
     uint16_t *result = metal_buffer_contents(output);
+    uint16_t *split_result = metal_buffer_contents(split_output);
     for (size_t i = 0; i < TOKENS * MUSE_Q_WIDTH; i++) {
-        uint16_t exponent = result[i] & 0x7fffu;
-        if (exponent == 0x7c00u) return 1;
+        float a = half_to_float(result[i]), b = half_to_float(split_result[i]);
+        if (!isfinite(a) || !isfinite(b) || fabsf(a - b) > 1e-4f) {
+            fprintf(stderr, "Muse attention[%zu]: flash=%g, split=%g\n", i, a, b);
+            return 1;
+        }
     }
     uint16_t *gemv_result = metal_buffer_contents(gemv_out);
     uint16_t *gemv_expected = metal_buffer_contents(gemv_reference);
-    for (size_t i = 0; i < GEMV_ROWS; i++)
-        if (gemv_result[i] != gemv_expected[i]) return 1;
+    for (size_t i = 0; i < GEMV_ROWS; i++) {
+        if (!isfinite(half_to_float(gemv_result[i])) || gemv_result[i] != gemv_expected[i]) {
+            fprintf(stderr, "Muse GEMV[%zu]: got %g, expected %g\n", i,
+                    half_to_float(gemv_result[i]), half_to_float(gemv_expected[i]));
+            return 1;
+        }
+    }
     puts("muse full-size Q4_K, split and flash kernels: passed");
     return 0;
 }

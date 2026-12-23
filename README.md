@@ -170,15 +170,46 @@ controls and o200k tokens from `muse_vocab_aot.bin`; the output side consumes
 `user`/`commentary` text without leaking channel headers. Muse tool recipients
 are exposed to Moirai as bounded `<tool_call>` message boundaries around the
 model's ATEM body, while ordinary text that happens to contain ATEM markup stays
-user-visible. Run
+user-visible. A truncated or failed call is not closed as if it had succeeded.
+Run
 `make test_muse_frontends` for framing, picture, and video sidecar contracts,
 `make test_muse_image_prep` for Muse image/video preprocessing, and
 `make test_muse_forward` for split-K/flash attention and prompt-scoped visual
 feature lifetime.
-The first backend retains FP16 K/V for both cache classes: the 13 global layers
+
+The backend retains FP16 K/V for both cache classes: the 13 global layers
 grow to 1M positions and the 39 local layers remain 2,048-position rings.
-Quantized global K/V, persistent restart checkpoints, and ATEM tools are
-follow-on work.
+The GGUF interleaves Q/K projection rows within a head. Local text attention
+rotates adjacent pairs; global attention does not rotate. The vision tower
+restores split halves before the shared vision RoPE and packs each 2x2 merge
+in channel-major order. Update the backend, both Metal libraries and the
+[Ananke projector](../ananke/README.md) together. Quantized global K/V and
+persistent restart checkpoints remain follow-on work.
+
+`make test_muse_oracle` builds greedy and runs **offline** with NumPy and the
+installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
+`~/.moirae`). It uses temporary sessions and the [captured HF
+references](tests/fixtures/muse/), not a second copy of the model. Run
+`make muse_all` afterwards to restore normal sampling.
+
+- The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
+  EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
+  prefill boundary. Set `MOIRAE_MUSE_PREFILL_CHUNK=64` to stress buffer reuse.
+  Hello and arithmetic use the native template; the other cases submit the
+  captured controls and text through the tokenizer, not a gateway.
+- Every prompt ID must match. A first generation difference is a **near-tie**,
+  not an exact match, only if the native token is in the HF top five and less
+  than 0.25 logits below the winner. The media cases compare 16 generated
+  tokens each and require finite projected features with cosine at least
+  0.995 against the full FP32 CPU vectors. The tool case also requires one
+  ordered pair of tool boundaries, even on a near-tie.
+- Capture: Transformers 5.24.1 `MuseGlimmerForConditionalGeneration`, PyTorch
+  2.15.0, [Meta's trained INT4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf)
+  with the [base configuration, tokenizer and processor](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa).
+  The weights were unpacked through BF16, not taken from a separately trained
+  BF16 model. Generation used eager attention, FP16 text and KV, FP32 vision,
+  cached argmax and no dynamic date. The video uses source frames 0, 15, 31
+  and 47 at 24 fps.
 
 Reference coverage differs by model and is documented in each section.
 `make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
