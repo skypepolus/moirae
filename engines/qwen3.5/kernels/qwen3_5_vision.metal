@@ -244,6 +244,7 @@ static inline void attention_body(device half *out, device const half *qkv, cons
     }
 
 ATTENTION_KERNEL(v_attention_12, 12)
+ATTENTION_KERNEL(v_attention_96, 96)
 
 /*
  * The real tower's head size, on the matrix units. One SIMD group owns 8 queries and a threadgroup of four

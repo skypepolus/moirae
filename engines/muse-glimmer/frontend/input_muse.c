@@ -11,6 +11,8 @@
 
 void *map_readonly_aot_file(const char *filepath, size_t *out_size);
 
+#include "muse_input_images.h"
+
 typedef struct {
     void *map;
     size_t size;
@@ -173,6 +175,9 @@ int main(int argc, char **argv) {
         .tokenize = muse_tokenize,
         .control = muse_control,
         .submit_text = submit_prompt,
+        .image = muse_input_image,
+        .commit_images = muse_commit_images,
+        .begin_message = muse_forget_images,
         .open = muse_open,
     };
     return input_protocol_main(argc, argv, &model);

@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import zlib
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,6 +17,7 @@ BUILD = ROOT / "build/muse-glimmer-1.5-30b/q4_k"
 FRAME = struct.Struct("<IQIQ")
 VOCAB = 200000
 CONTROL_FIRST = 200000
+PATCH_VALUES = 1176
 
 SYSTEM = (
     "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
@@ -125,12 +127,74 @@ def append_history(directory, values, before):
     return end
 
 
+def png(width, height, color):
+    def chunk(kind, data):
+        body = kind + data
+        return (
+            struct.pack(">I", len(data)) + body +
+            struct.pack(">I", zlib.crc32(body)))
+
+    rows = b"".join(
+        b"\x00" + bytes(color) * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n" +
+        chunk(
+            b"IHDR",
+            struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+        chunk(b"IDAT", zlib.compress(rows)) +
+        chunk(b"IEND", b""))
+
+
+def image_contract(prefix, env):
+    session_id = subprocess.check_output(
+        [BUILD / "muse_session_create"], env=env, text=True).strip()
+    directory = prefix / "session" / session_id
+    incoming = directory / "images" / "incoming"
+    incoming.mkdir(parents=True)
+    name = "0123456789abcdef0123456789abcdef"
+    (incoming / name).write_bytes(png(28, 28, (20, 100, 220)))
+
+    backend = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    backend.bind(str(directory / "backend.sock"))
+    backend.settimeout(5)
+    output = subprocess.Popen(
+        [BUILD / "muse_output_frontend", "--session-id", session_id,
+         "--once", "--no-color"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: (directory / "output.sock").exists(), output)
+        done = subprocess.run(
+            [BUILD / "muse_input_frontend",
+             "--session-id", session_id, "--raw",
+             "--prompt", "\x1c%s\x1a" % name],
+            env=env, capture_output=True, timeout=10)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == b"\x06"
+        assert session_tokens(directory) == [200092]
+        frame = FRAME.unpack(backend.recv(1024))
+        assert frame[0] == 1 and frame[1] == int(session_id, 16)
+        patches = directory / "images" / "0.patches"
+        header = patches.read_bytes()[:32]
+        magic, grid_t, grid_h, grid_w, values, _, _ = struct.unpack(
+            "<8s6I", header)
+        assert (magic, grid_t, grid_h, grid_w, values) == (
+            b"MUSEIM01", 1, 2, 2, PATCH_VALUES)
+        assert patches.stat().st_size == (
+            32 + grid_h * grid_w * values * 2)
+    finally:
+        if output.poll() is None:
+            output.terminate()
+            output.wait(timeout=5)
+        backend.close()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="muse-", dir="/tmp") as temporary:
         home = Path(temporary)
         prefix = home / ".moirae"
         synthetic_vocab(prefix / "bin/muse-glimmer-1.5-30b/muse_vocab_aot.bin")
         env = dict(os.environ, MOIRAE_PATH=str(prefix), HOME=temporary)
+        image_contract(prefix, env)
         session_id = subprocess.check_output(
             [BUILD / "muse_session_create"], env=env, text=True).strip()
         directory = prefix / "session" / session_id

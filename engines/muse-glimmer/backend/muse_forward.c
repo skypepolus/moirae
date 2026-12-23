@@ -71,6 +71,11 @@ typedef struct {
     uint32_t cache_capacity;
 } MuseCacheAppendParams;
 
+typedef struct {
+    uint32_t tokens;
+    uint32_t width;
+} MuseCopyRowsParams;
+
 enum {
     MUSE_SPLIT_MAX_TOKENS = 8,
     MUSE_SPLIT_MAX_RANGES = 128,
@@ -199,6 +204,22 @@ void muse_normalize_embeddings(MuseForward *forward, uint32_t tokens) {
         "muse_embed_norm",
         (MetalBinding[]){{forward->hidden, 0}}, 1,
         &params, sizeof params, tokens, 1, 1, 1024, 1, 1);
+}
+
+void muse_copy_rows(
+    MuseForward *forward, uint32_t destination,
+    void *features, uint64_t source, uint32_t tokens) {
+    MuseCopyRowsParams params = {tokens, MUSE_HIDDEN};
+    custom(
+        "muse_copy_rows",
+        (MetalBinding[]){
+            {forward->hidden,
+             (uint64_t)destination * MUSE_HIDDEN * 2},
+            {features, source},
+        },
+        2, &params, sizeof params,
+        ((uint64_t)tokens * MUSE_HIDDEN + 255) / 256,
+        1, 1, 256, 1, 1);
 }
 
 static void q4_decode_gemv(

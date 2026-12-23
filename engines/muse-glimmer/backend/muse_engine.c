@@ -21,6 +21,7 @@
 #include "moirae_generation_limit.h"
 #include "moirae_memory.h"
 #include "moirae_sampler.h"
+#include "muse_images.h"
 #include "muse_forward.h"
 #include "muse_weights.h"
 #include "qwen_model_config.h"
@@ -47,6 +48,7 @@ static int metadata_owned;
 static int session_opened;
 static QwenSession session;
 static QwenSessionBackendLink backend_link;
+static MuseImages *images;
 
 static double monotonic_seconds(void) {
     struct timeval now;
@@ -127,6 +129,27 @@ static int parse_prefill_limit(uint32_t *limit) {
     }
     *limit = (uint32_t)value;
     return 0;
+}
+
+static void inject_images(
+    MuseForward *forward, uint64_t chunk_first, uint64_t chunk_end) {
+    uint32_t image_count = 0;
+    const MuseImage *list = muse_images_list(images, &image_count);
+    for (uint32_t index = 0; index < image_count; index++) {
+        const uint64_t image_first = list[index].first;
+        const uint64_t image_end =
+            image_first + list[index].length;
+        const uint64_t overlap_first =
+            image_first > chunk_first ? image_first : chunk_first;
+        const uint64_t overlap_end =
+            image_end < chunk_end ? image_end : chunk_end;
+        if (overlap_first >= overlap_end) continue;
+        muse_copy_rows(
+            forward, (uint32_t)(overlap_first - chunk_first),
+            muse_images_features(images, index),
+            (overlap_first - image_first) * MUSE_HIDDEN * 2,
+            (uint32_t)(overlap_end - overlap_first));
+    }
 }
 
 int main(int argc, char **argv) {
@@ -243,6 +266,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[Backend] Failed to allocate Muse buffers.\n");
         return 1;
     }
+    images = muse_images_create(session_id);
+    if (!images) return 1;
     if (metal_reserve(MOIRAE_ACTIVE_CONTEXT_LIMIT) ||
         moirae_budget_check(
             "Muse Backend", weights_size,
@@ -322,6 +347,16 @@ int main(int argc, char **argv) {
         uint32_t next_token = 0;
         int have_next = 0;
 
+        if (muse_images_scan(
+                images, session.tokens,
+                prefill_start, prefill_end)) {
+            atomic_store_explicit(
+                &session.metadata->status, QWEN_SESSION_ERROR,
+                memory_order_release);
+            release_session_owner(&session, owner);
+            exit_status = 1;
+            break;
+        }
         while (processed_end < prefill_end) {
             uint32_t count =
                 (uint32_t)(prefill_end - processed_end);
@@ -344,6 +379,9 @@ int main(int argc, char **argv) {
             }
             metal_barrier();
             muse_normalize_embeddings(forward, count);
+            metal_barrier();
+            inject_images(
+                forward, processed_end, processed_end + count);
             metal_barrier();
             muse_forward(forward, count, sequence_length);
             processed_end += count;

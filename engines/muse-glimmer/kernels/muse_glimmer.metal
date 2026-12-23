@@ -64,6 +64,22 @@ struct MuseGemvParams {
     uint n;
 };
 
+struct MuseVisionRmsParams {
+    uint rows;
+    uint width;
+    float eps;
+};
+
+struct MuseVisionPackParams {
+    uint tokens;
+    uint width;
+};
+
+struct MuseCopyRowsParams {
+    uint tokens;
+    uint width;
+};
+
 struct MuseQ4Block {
     half d;
     half dmin;
@@ -179,6 +195,80 @@ kernel void muse_embed_norm(
         if (column < p.width)
             hidden[(ulong)token * p.width + column] = half(values[i] * scale);
     }
+}
+
+kernel void muse_vision_rms_norm(
+    device half *out [[buffer(0)]],
+    device const half *in [[buffer(1)]],
+    constant MuseVisionRmsParams &p [[buffer(2)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 4 + simd;
+    if (row >= p.rows) return;
+    float squares = 0.0f;
+    device const half *source = in + (ulong)row * p.width;
+    for (uint column = lane; column < p.width; column += 32) {
+        const float value = float(source[column]);
+        squares += value * value;
+    }
+    const float scale = rsqrt(
+        simd_sum(squares) / float(p.width) + p.eps);
+    device half *target = out + (ulong)row * p.width;
+    for (uint column = lane; column < p.width; column += 32)
+        target[column] = half(float(source[column]) * scale);
+}
+
+kernel void muse_vision_pre_norm(
+    device float *out [[buffer(0)]],
+    device const float *in [[buffer(1)]],
+    device const float *weight [[buffer(2)]],
+    device const float *bias [[buffer(3)]],
+    constant MuseVisionRmsParams &p [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = group * 4 + simd;
+    if (row >= p.rows) return;
+    device const float *source = in + (ulong)row * p.width;
+    float sum = 0.0f;
+    for (uint column = lane; column < p.width; column += 32)
+        sum += source[column];
+    const float mean = simd_sum(sum) / float(p.width);
+    float squares = 0.0f;
+    for (uint column = lane; column < p.width; column += 32) {
+        const float delta = source[column] - mean;
+        squares += delta * delta;
+    }
+    const float scale = rsqrt(
+        simd_sum(squares) / float(p.width) + p.eps);
+    device float *target = out + (ulong)row * p.width;
+    for (uint column = lane; column < p.width; column += 32)
+        target[column] = (source[column] - mean) * scale *
+            weight[column] + bias[column];
+}
+
+kernel void muse_vision_pack_qkv(
+    device half *packed [[buffer(0)]],
+    device const half *planar [[buffer(1)]],
+    constant MuseVisionPackParams &p [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {
+    const uint values = p.tokens * p.width;
+    if (id >= values * 3) return;
+    const uint part = id / values;
+    const uint row = (id - part * values) / p.width;
+    const uint column = (id - part * values) % p.width;
+    packed[((ulong)row * 3 + part) * p.width + column] =
+        planar[(ulong)part * values + row * p.width + column];
+}
+
+kernel void muse_copy_rows(
+    device half *hidden [[buffer(0)]],
+    device const half *features [[buffer(1)]],
+    constant MuseCopyRowsParams &p [[buffer(2)]],
+    uint id [[thread_position_in_grid]]) {
+    const ulong values = (ulong)p.tokens * p.width;
+    if (id < values) hidden[id] = features[id];
 }
 
 /*

@@ -22,6 +22,9 @@ void *muse_norm(const MuseForward *forward);
 
 void muse_normalize_embeddings(
     MuseForward *forward, uint32_t tokens);
+void muse_copy_rows(
+    MuseForward *forward, uint32_t destination,
+    void *features, uint64_t source, uint32_t tokens);
 void muse_lm_head(
     MuseForward *forward, void *logits, uint32_t row);
 void muse_forward(
