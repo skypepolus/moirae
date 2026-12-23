@@ -13,6 +13,8 @@ int   metal_init(void);
 int   metal_build_pipelines(const char* metallib_path);
 void* metal_bind_buffer_no_copy(void* host_ptr, size_t length);
 void* metal_allocate_buffer(size_t length);
+/* Releases a completed buffer returned by metal_allocate_buffer. */
+void  metal_release_buffer(void* buffer);
 uint64_t metal_reserved_bytes(void);
 /* Creates the buffers a run would otherwise grow on demand. */
 int   metal_reserve(uint32_t max_seq_len);

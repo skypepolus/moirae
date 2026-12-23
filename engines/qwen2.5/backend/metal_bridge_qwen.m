@@ -626,6 +626,14 @@ void* metal_allocate_buffer(size_t length) {
     return (__bridge_retained void*)buffer;
 }
 
+void metal_release_buffer(void *buffer) {
+    if (!buffer) return;
+    id<MTLBuffer> owned = (__bridge_transfer id<MTLBuffer>)buffer;
+    const uint64_t bytes = owned.allocatedSize;
+    if (bytes <= reserved_total) reserved_total -= bytes;
+    else reserved_total = 0;
+}
+
 uint64_t metal_reserved_bytes(void) {
     return reserved_total;
 }

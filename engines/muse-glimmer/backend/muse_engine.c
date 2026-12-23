@@ -396,6 +396,7 @@ int main(int argc, char **argv) {
                 have_next = 1;
             }
         }
+        muse_images_reset(images);
         const double prefill_elapsed =
             monotonic_seconds() - prefill_began;
         printf(

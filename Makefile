@@ -901,6 +901,16 @@ test_muse_image_prep: build/test_muse_image_prep
 	$(PYTHON) -m unittest tests.test_muse_image_prep
 .PHONY: test_muse_image_prep
 
+build/test_muse_images: tests/test_muse_images.c \
+		$(MUSE_SRC)/backend/muse_images.c \
+		include/muse_image.h include/muse_images.h include/muse_vision.h | prep
+	$(CC) $(CFLAGS) $(MUSE_FLAGS) tests/test_muse_images.c \
+		$(MUSE_SRC)/backend/muse_images.c -o $@
+
+test_muse_images: build/test_muse_images
+	build/test_muse_images
+.PHONY: test_muse_images
+
 $(MUSE_TINY_DIR):
 	mkdir -p $@
 
@@ -986,9 +996,11 @@ $(MUSE_DIR)/test_muse_vision: tests/test_muse_vision.c \
 
 .PHONY: test_muse_forward
 test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
-		build/muse_tiny/test_muse_weight_map $(MUSE_DIR)/test_muse_full_kernels
+		build/muse_tiny/test_muse_weight_map $(MUSE_DIR)/test_muse_full_kernels \
+		build/test_muse_images
 	$(PYTHON) -m unittest tests.test_muse_forward
 	$(MUSE_DIR)/test_muse_full_kernels
+	build/test_muse_images
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
