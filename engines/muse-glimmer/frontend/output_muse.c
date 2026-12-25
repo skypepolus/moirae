@@ -155,6 +155,21 @@ static void delimiter(int value) {
     fflush(stdout);
 }
 
+static void replay_progress(
+    uint32_t current, uint64_t total, int color) {
+    moirae_wire_flush();
+    if (color) {
+        printf(
+            "\n[replaying %u/%llu tokens]\n",
+            current, (unsigned long long)total);
+    } else {
+        printf(
+            "%c%u/%llu%c", MOIRAE_WIRE_PROGRESS, current,
+            (unsigned long long)total, MOIRAE_WIRE_SUB);
+    }
+    fflush(stdout);
+}
+
 int main(int argc, char **argv) {
     uint64_t session_id;
     int color = -1, have_id = 0, usage = 0, stream = 0, once = 0;
@@ -234,6 +249,9 @@ int main(int argc, char **argv) {
             continue;
         if (frame.cmd == UDS_CMD_SHUTDOWN) {
             shutting_down = 1;
+        } else if (frame.cmd == UDS_CMD_ECHO_PROGRESS) {
+            replay_progress(
+                frame.token_count, frame.history_offset, color);
         } else if (frame.cmd == UDS_CMD_ECHO_BEGIN) {
             reset_reply(&output);
             delimiter(0x02);

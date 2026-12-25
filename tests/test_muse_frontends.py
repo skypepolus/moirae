@@ -262,6 +262,7 @@ def interrupted_tools(directory, session_id, env):
         before = len(session_tokens(directory))
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
             sender.connect(str(directory / "output.sock"))
+            sender.send(FRAME.pack(0x400, sid, 24576, 131144))
             for recipient, end in (("clock", 0x40), ("clock", 0x80), ("self_check", 0x10)):
                 generated = tokens_for(" to=" + recipient) + [200023, ord("x")]
                 after = append_history(directory, generated, before)
@@ -275,7 +276,7 @@ def interrupted_tools(directory, session_id, env):
         stdout, stderr = output.communicate(timeout=10)
         assert output.returncode == 0, stderr
         call = b"\x02\x1d<tool_call>\x1a\x1ex\x1a"
-        assert stdout == (b"\x01" + call + b"\x17" + call + b"\x18" +
+        assert stdout == (b"\x01\x0e24576/131144\x1a" + call + b"\x17" + call + b"\x18" +
                           call + b"\x1d</tool_call>\x1a\x03\x04"), stdout
     finally:
         if output.poll() is None:

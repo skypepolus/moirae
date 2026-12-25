@@ -183,8 +183,28 @@ The GGUF interleaves Q/K projection rows within a head. Local text attention
 rotates adjacent pairs; global attention does not rotate. The vision tower
 restores split halves before the shared vision RoPE and packs each 2x2 merge
 in channel-major order. Update the backend, both Metal libraries and the
-[Ananke projector](../ananke/README.md) together. Quantized global K/V and
-persistent restart checkpoints remain follow-on work.
+[Ananke projector](../ananke/README.md) together.
+
+Muse restarts from a persistent checkpoint by default. The 13 global K/V
+blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
+names the covered history and holds an immutable snapshot of the 39
+2,048-position sliding rings. The latter is important because a later turn
+overwrites ring slots: the previous marker must remain able to restore its
+own checkpoint after a crash. The backend flushes global rows with explicit
+writes and `fsync`, verifies the model, precision, weights, context, history
+epoch, start offset and token-prefix SHA-256, then renames the marker. A
+mismatch is not fatal; the session history is replayed as before.
+
+A checkpoint is written after a completed reply when at least 8,192 tokens
+have passed since the last one and on a clean stop after 256 new tokens.
+`MOIRAE_MUSE_CHECKPOINT=0` disables it, and
+`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During a resume that
+needs replay, the output transport reports bounded `current/total` token
+progress; Moirai displays it without putting progress into the assistant's
+answer and resets its inactivity deadline on each frame. The persistent
+files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
+policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
+with clean and killed restarts, and exercises an invalid-marker full replay.
 
 `make test_muse_oracle` builds greedy and runs **offline** with NumPy and the
 installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
@@ -471,10 +491,10 @@ For a clean shutdown, stop submitting new prompts and run:
 The backend finishes any in-flight prompt, synchronously flushes its active
 `history.tokens` and `context.meta` mappings with `msync(MS_SYNC)`, then signals
 the output frontend through the session's `output.sock` to flush and exit.
-The command waits for both socket files to be removed. Each backend uses a
-uniquely named `/tmp/moirae-kv-<session-id>-*` file (under `$MOIRAE_TMP` instead, when it is set) for its KV mapping;
-the file is discarded on clean exit and rebuilt from history on restart. (A Qwen3.5/3.8 backend keeps its cache in the
-session directory instead, with a checkpoint: see "Checkpoints of a Qwen3.8 session".)
+The command waits for both socket files to be removed. Most backends use a uniquely named `/tmp/moirae-kv-<session-id>-*` file (under
+`$MOIRAE_TMP` instead, when it is set); the file is discarded on clean exit
+and rebuilt from history on restart. Qwen3.5/3.8 and Muse keep their cache in
+the session directory with a checkpoint instead.
 An abrupt crash or forced termination may leave the temporary file and socket
 files behind: after confirming the corresponding processes have stopped, remove
 those stale files before restarting. Unix socket paths have a platform length

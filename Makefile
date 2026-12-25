@@ -791,13 +791,14 @@ MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
 	$(MUSE_SRC)/backend/muse_precision_q4_k.c \
 	$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
 	$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
-	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c
+	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c \
+	$(SRC_SHARED)/kv_cache_limit.c
 MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
 	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
 	include/moirae_sampler.h include/moirae_generation_limit.h \
-	include/shm_ipc_protocol.h
+	include/shm_ipc_protocol.h include/mamba_checkpoint.h include/kv_cache_limit.h
 MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B
 MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_MUSE_WEIGHTS\"
@@ -845,7 +846,8 @@ $(MUSE_DIR)/muse_input_frontend: $(MUSE_SRC)/frontend/input_muse.c \
 
 $(MUSE_DIR)/muse_output_frontend: $(MUSE_SRC)/frontend/output_muse.c \
 		$(MUSE_SRC)/frontend/muse_tokens.c $(MUSE_SRC)/frontend/muse_tokens.h \
-		include/qwen_model_config.h | $(MUSE_DIR)
+		include/qwen_model_config.h include/shm_ipc_protocol.h \
+		$(ANANKE)/include/moirae_wire.h | $(MUSE_DIR)
 	$(CC) $(CFLAGS) $(MUSE_FLAGS) $(MUSE_SRC)/frontend/output_muse.c \
 		$(MUSE_SRC)/frontend/muse_tokens.c shared/shm_utils.c shared/uds_client.c \
 		shared/uds_server.c shared/qwen_session.c -o $@
@@ -1018,6 +1020,11 @@ test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 test_muse_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
 	$(PYTHON) tests/test_greedy_oracle.py --engine muse-glimmer-1.5-30b --precision q4_k
+
+.PHONY: test_muse_checkpoint
+test_muse_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_muse_checkpoint: muse_all
+	$(PYTHON) -m unittest tests.test_muse_checkpoint
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
