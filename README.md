@@ -206,6 +206,12 @@ files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
 policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
 with clean and killed restarts, and exercises an invalid-marker full replay.
 
+With neither `MOIRAE_MUSE_MAX_GEN_TOKENS` nor its `MOIRAE_QWEN_MAX_GEN_TOKENS`
+fallback set, a reply's ceiling defaults to a quarter of the system-imposed
+context limit (1,048,576 positions, so 262,144 tokens); the effective limit
+still keeps any reply inside three quarters of the context and history
+headroom that remains.
+
 `make test_muse_oracle` builds greedy and runs **offline** with NumPy and the
 installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
 `~/.moirae`). It uses temporary sessions and the [captured HF

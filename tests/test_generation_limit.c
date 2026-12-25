@@ -25,6 +25,23 @@ static void test_parse(void) {
     assert(moirae_parse_generation_limit("18446744073709551616", &limit) == -1);
 }
 
+static void test_parse_with_default(void) {
+    uint32_t limit = 0;
+    /* Muse's default: a quarter of its 1M-position context limit. */
+    assert(moirae_parse_generation_limit_with_default(NULL, 1048576u / 4u, &limit) == 0);
+    assert(limit == 262144);
+    assert(moirae_parse_generation_limit_with_default("", 1048576u / 4u, &limit) == 0);
+    assert(limit == 262144);
+    /* An explicit value still wins over the supplied default. */
+    assert(moirae_parse_generation_limit_with_default("512", 262144, &limit) == 0 &&
+           limit == 512);
+    /* Invalid values report an error and leave the default in place. */
+    assert(moirae_parse_generation_limit_with_default("0", 262144, &limit) == -1);
+    assert(limit == 262144);
+    assert(moirae_parse_generation_limit_with_default("512x", 1, &limit) == -1);
+    assert(limit == 1);
+}
+
 static void test_effective_limit(void) {
     assert(moirae_effective_generation_limit(8192, 65536, 65536) == 8192);
     assert(moirae_effective_generation_limit(8192, 65536, 65536) == 8192);
@@ -43,6 +60,7 @@ static void test_effective_limit(void) {
 
 int main(void) {
     test_parse();
+    test_parse_with_default();
     test_effective_limit();
     puts("test_generation_limit: ok");
     return 0;

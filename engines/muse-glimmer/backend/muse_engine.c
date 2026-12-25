@@ -966,7 +966,14 @@ int main(int argc, char **argv) {
         const char *generation = getenv("MOIRAE_MUSE_MAX_GEN_TOKENS");
         if (!generation || !generation[0])
             generation = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (moirae_parse_generation_limit(generation, &maximum)) {
+        /* Unset means a quarter of the system-imposed context limit
+         * (1M positions for this build, so 262144); an explicit value
+         * still wins, and moirae_effective_generation_limit() below
+         * keeps any reply inside three quarters of the headroom left. */
+        uint32_t default_limit = MOIRAE_ACTIVE_CONTEXT_LIMIT / 4u;
+        if (!default_limit) default_limit = 1;
+        if (moirae_parse_generation_limit_with_default(
+                generation, default_limit, &maximum)) {
             atomic_store_explicit(
                 &session.metadata->status, QWEN_SESSION_ERROR,
                 memory_order_release);

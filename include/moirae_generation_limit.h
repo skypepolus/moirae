@@ -7,8 +7,13 @@
 
 #define MOIRAE_DEFAULT_GENERATION_LIMIT 8192u
 
-static inline int moirae_parse_generation_limit(const char* configured, uint32_t* limit) {
-    *limit = MOIRAE_DEFAULT_GENERATION_LIMIT;
+/* Like moirae_parse_generation_limit, but the unset/empty default is the
+ * caller-supplied one, so an engine whose context limit differs from the
+ * shared default (e.g. Muse's 1M-position window) can derive its ceiling
+ * from that limit instead of inheriting 8192. */
+static inline int moirae_parse_generation_limit_with_default(
+        const char* configured, uint32_t default_limit, uint32_t* limit) {
+    *limit = default_limit;
     if (!configured || !*configured) return 0;
 
     errno = 0;
@@ -20,6 +25,11 @@ static inline int moirae_parse_generation_limit(const char* configured, uint32_t
 
     *limit = (uint32_t)parsed;
     return 0;
+}
+
+static inline int moirae_parse_generation_limit(const char* configured, uint32_t* limit) {
+    return moirae_parse_generation_limit_with_default(
+        configured, MOIRAE_DEFAULT_GENERATION_LIMIT, limit);
 }
 
 /*
