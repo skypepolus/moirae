@@ -138,6 +138,7 @@ all five native greedy oracle cases.
 | Granite 4.2 8B | dense GQA | `granite-4.2` | `granite_8b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B Extended | dense GQA, split file-backed K/V | `granite-4.2` | `granite_30b_512k_q4_k_m` | Q4_K_M | 512K managed; 278,528 active |
+| Granite 4.2 30B Extended KIVI-8 G128 | dense GQA, asymmetric 8-bit K/V | `granite-4.2` | `granite_30b_512k_kivi8_g128_q4_k_m` | Q4_K_M | 512K active; 256K managed compaction |
 | DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
 | Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
 | Devstral 2 123B | dense GQA, YaRN | `granite-4.2` | `devstral_123b_all` | Q4_K_M | 64K (build option) |
@@ -895,7 +896,7 @@ SESSION_ID=$(./build/granite-4.2/8b/granite_session_create)
 
 For the 30B, replace `8b` with `30b` throughout; both sizes ship the same
 tokenizer, so the vocabulary file and control-token source are identical.
-`make granite_all` builds both ordinary sizes and the 30B Extended Q4 profile.
+`make granite_all` builds both ordinary sizes and both 30B Extended Q4 profiles.
 The converter checks the configuration
 and every tensor before writing. Set `MOIRAE_GRANITE_WEIGHTS` to use a weight
 file elsewhere.
@@ -923,12 +924,67 @@ IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. The steps above make FP16;
 see [Q8_0 weights](#q8_0-weights) and [Q4_K_M weights](#q4_k_m-weights) for the others.
 
+### Granite 4.2 8B TransMLA (experimental, 50% K/V cache)
+
+All three improved CARE-E builds keep the **model weights in FP16**. The cache
+format determines how many key and value coordinates fit beside the 128
+FP16 RoPE coordinates. Each row takes 2,048 bytes instead of 4,096: 10 GiB
+at 131,072 tokens across 40 layers instead of 20 GiB. This is the cache
+mapping, not total memory or a claim of 131K retrieval quality.
+
+| Build | Latents per layer/token | RoPE | Cache bytes |
+| --- | ---: | ---: | ---: |
+| `granite_8b_transmla_fp16` | 896 FP16 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int8_fp16` | 1,792 INT8 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int4_fp16` | 1,792 INT4 + 448 FP16 scales | 128 FP16 | 896 + 896 + 256 |
+
+`--improved-care-e` selects K/V ranks by marginal spectral energy and projects
+the original weights onto the calibrated bases without fine-tuning. For INT8,
+each latent channel's calibration peak sets its scale. The converter folds
+the scale into the two projections; the cache stores signed bytes rounded
+and clipped to [-127, 127], with no per-token scales. The INT8 build requires
+its own export, not an FP16-cache AOT or Q8_0 model weights.
+
+The INT4 build **reuses the INT8 profile's normalized FP16 AOT and
+vocabulary**. It quantizes the projection output directly, not already
+rounded INT8 codes. Each group of four consecutive latent coordinates
+stores four signed nibbles and one FP16 scale. Grouping the combined K/V
+row avoids padding when a group straddles an odd K rank. This spends the
+saved bytes on finer scale granularity, not a smaller cache than INT8.
+
+From `moirae`, use a local Granite 8B checkpoint, the ordinary vocabulary,
+the [export dependencies](../ananke/tools/granite_export/requirements-transmla.txt)
+and a representative UTF-8 corpus with at least 16 chunks of 256 tokens:
+
+```bash
+python3 ../ananke/tools/granite_export/convert_transmla_safetensors_aot.py \
+  --input-dir ~/.moirae/models/granite-4.2-8b \
+  --calibration-file calibration.txt \
+  --improved-care-e int8 --stats granite-8b-care-e-int8.json \
+  --output ~/.moirae/bin/granite-4.2/8b-transmla-int8/fp16/qwen_weights_aot.bin
+cp ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
+  ~/.moirae/bin/granite-4.2/8b-transmla-int8/
+make granite_8b_transmla_int8_fp16 granite_8b_transmla_int4_fp16
+make test_granite_8b_transmla_int8_contract test_granite_8b_transmla_int8_kernels
+make test_granite_8b_transmla_int4_contract test_granite_8b_transmla_int4_kernels
+```
+
+For the FP16-cache control use `--improved-care-e fp16` with the
+`8b-transmla` directory and `granite_8b_transmla_fp16`. The original
+ridge-fit CARE-U and CARE-E exports remain available by omitting
+`--improved-care-e` and optionally adding `--care-adaptive-ranks`.
+
+All three use 64-token Metal 4 prefill and a temporary cache. The INT8 and
+INT4 variants are standalone experiments, not gateway defaults. All three
+retrieved the code at 8K and 32K, but none reproduced a full greedy
+continuation. See [measurements and commands](PERFORMANCE.md#granite-42-8b-transmla-experimental-50-kv-cache).
+
 ### Granite 4.2 30B Extended (512K managed context)
 
 `granite-4.2-30b-512k-q4_k_m` uses the same 30B checkpoint, tokenizer,
 vocabulary and AOT weights as the ordinary 30B profile. It has a 512K session
 history and compaction budget, but a managed conversation is compacted at
-262,144 tokens. The backend enforces a 278,528-token active ceiling so a live
+262,144 tokens. This FP16-cache backend enforces a 278,528-token active ceiling so a live
 summary and one last reply have room before the model session is replaced.
 Its split K and V mappings are 34 GiB each; direct sessions that do not use the
 managed compaction configuration cannot claim a full 512K active prompt.
@@ -949,6 +1005,76 @@ engine's K/V cache is split into separate 34 GiB Metal buffers, so neither
 buffer reaches the device's single-buffer limit. `make
 test_granite_30b_512k_oracle` compares the extended Q4 output token for token
 with the ordinary 30B Q4 build on every installed Granite oracle.
+
+#### KIVI-8 G128 (optional compressed cache)
+
+Select `granite-4.2-30b-512k-kivi8-g128-q4_k_m` for **524,288 active tokens**
+(prompt and generation together). The K/V mapping is **66.03125 GiB**,
+versus 128 GiB for FP16 at the same length. No conversion, calibration or fine-tuning
+is needed if the 30B Q4_K_M assets are already installed. The backend and
+frontends live under `granite-4.2/30b-512k-kivi8-g128`, not the shared
+`granite-4.2/30b` asset directory.
+
+Moirai discovery keeps the managed compaction threshold at **262,144 tokens**
+(50%). At a safe turn or tool boundary, Moirai asks the live session to
+summarize from its in-memory K/V and preserves the canonical history. The
+threshold is not a second engine limit: standalone sessions can use the
+full window, and the backend does not truncate an in-progress reply at 50%.
+
+After RoPE, each key channel is quantized across 128 consecutive positions.
+Each value is quantized across the 128 channels of one head at one position.
+Both store unsigned bytes with an FP16 step and minimum. Unfinished key
+groups and the most recent 128 values stay in FP16. Decode reads compressed
+history directly and includes the current token before evicting any value.
+Quantization is lossy and can change replies.
+
+Prefill expands prior history one layer at a time. New tokens in the same
+prompt attend to each other in FP16, including across chunk boundaries.
+The backend reserves 2 GiB for one layer of K/V and 8 GiB for multi-chunk
+activations in addition to the cache and ordinary engine buffers. The
+dashboard estimates 95.5 GiB including weights. This is more total memory
+than the smaller active window of the FP16-cache profile.
+
+```bash
+make -C moirae granite_30b_512k_kivi8_g128_q4_k_m
+make -C moirae test_granite_kivi          # Metal vs CPU; no model assets needed
+make -C moirae test_granite_kivi_oracle   # greedy vs Extended using installed 30B oracles
+```
+
+The oracle target builds both backends greedy. Rebuild the sampled targets
+before installing or [measuring decode bandwidth](PERFORMANCE.md#granite-42-30b-extended-kivi-8-g128).
+
+#### Suspending at the prefill boundary
+
+Both 30B Extended backends support an opt-in, one-shot checkpoint. This
+is for separating prefill from decode, not an automatic delay between
+prompts. The ordinary launch and the gateway's turn/idle policies are unchanged.
+
+1. Start `granite_output_frontend` and `q4_k_m/granite_backend` for the
+   same `--session-id` as usual, adding `--suspend-after-prefill` to the
+   backend. Submit the prompt **once**. After prefill the backend saves the
+   pending first token, sampler position, generation cap and live K/V
+   prefixes, then both processes exit without emitting a reply.
+2. After the desired idle period, start the output frontend again. Run
+   the same backend with `--session-id ID --resume-prefill` instead. It
+   restores the saved state and starts decoding without another submission.
+   Add `--shutdown-on-complete` to exit after this reply.
+
+The backend writes a compact `<session>/attention.kv` atomically, not the
+entire sparse mapping. It includes the FP16 residual rings for KIVI.
+Restore checks the session, history, model, precision, local weights file
+identity, sampler configuration and snapshot digest. A missing, stale or
+damaged checkpoint fails explicitly rather than replaying a prompt or
+silently changing the continuation. Successful replay-free generation
+consumes the checkpoint. While stopped, the file counts against the
+normal `MOIRAE_KV_CACHE_LIMIT_BYTES` eviction policy.
+The active capacity is part of the checkpoint identity. Resume any pending
+278,528-slot KIVI checkpoint with the old build before upgrading to 512K.
+
+`make -C moirae test_granite_checkpoint` compares uninterrupted and restarted
+sampled replies in isolated sessions using the installed Q4_K_M assets,
+then checks for stale, corrupted and already-consumed checkpoints. The
+target builds with seed 21; rebuild with the default sampler before installing.
 
 ## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
 

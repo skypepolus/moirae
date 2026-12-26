@@ -267,6 +267,236 @@ The kernels are the DeepSeek-R1 FP16 ones with new sizes; nothing has been
 tuned for these models. Decode reads all layer and output weights once per
 token; the backend reported 410-435 GB/s of memory traffic for either size.
 
+### Granite 4.2 30B Extended KIVI-8 G128
+
+The two Extended profiles use the same Q4_K_M checkpoint. The KIVI profile
+stores post-RoPE keys per channel over 128 positions, and values per position
+over the 128 channels of a KV head. A block per head is 16,384 unsigned codes
+and 128 FP16 (step, minimum) pairs. Each layer also has two 128-row FP16 rings.
+At 524,288 active tokens the two planes map 70,900,514,816 bytes
+(66.03125 GiB). Another 10 GiB holds one layer's dense K/V and the hidden
+and normalized prompt states. The M5 Max backend reported a 95,500.2 MiB
+total budget including weights. Managed compaction still starts at 262,144.
+The CPU/Metal attention check covers the final slot. In one full-model
+smoke run at 32,758 tokens, the enlarged mapping produced the same 96
+token IDs as the earlier build at 22.48 tok/s (492.98 effective GB/s).
+This is not a 512K full-model quality or throughput measurement.
+
+During prefill only **prior** history is expanded; tokens of one submission attend to the new
+FP16 states across all chunks before the layer is packed.
+
+In Metal 4 prefill the value product reads the staging buffer directly,
+without a strided transpose into threadgroup memory. Keeping the output
+accumulator in registers allows 32 queries instead of 16 per tile, still
+reducing 32 keys at a time. For one layer with 2,048 new positions after
+30,720 earlier ones, this took 59.69 ms instead of 155.52 ms. All outputs
+matched on five synthetic shapes, including non-aligned prefixes and
+partial tiles. Running the whole inner dimension of the predecoded MLP
+product in one MPP call looked promising on small matrices but slowed the
+32,768-wide down projection, so the 32-column loop stays.
+
+Decode does not expand the cache. Each group of 128 threads shares a KV head
+across four queries. Folding key scales into the queries and value scales into
+the softmax weights avoids reconstructing every coordinate. Four-channel K
+and four-position V loads are contiguous across lanes. At 32K, the split
+pass alone over 64 layers of a synthetic cache took 10.49 ms with 32 ranges,
+9.65 ms with 40 and 11.86 ms with 64. The merge uses four partial sums per
+channel. The 40-range cap is for the M5 Max, not a property of KIVI.
+
+The remaining bottleneck after a long prefill was the weight products.
+Packing the Q4_K scales, minima and codes into word operations before widening
+helped especially under thermal pressure. In a separate alternating test just
+after a 32K prefill the 449 products took 44.26 and 45.99 ms before, 40.02
+and 41.10 ms with the Q4_K change alone. The final implementation also
+unpacks Q6_K codes as words, retaining unaligned loads for the 210-byte
+stride. Load order mattered: moving the Q6_K scales before the code loads
+changed 416 of 5,212,160 projected FP16 values for a fixed input. With the
+code loads first, all matched the ordinary products bit for bit. The five
+installed greedy prompts matched Extended on all 160 generated tokens.
+This is a comparison to the **Q4** backend, not to an unquantized checkpoint.
+In a separate direct-answer check both profiles retrieved an early code
+from 8,140- and 32,710-token prompts and a different identifier from that
+same history on the next turn. All four answers per profile matched exactly.
+
+**Apple M5 Max, 40 GPU cores, 128 GiB, 2026-12-26.** Medians of three
+pairs per condition, 96 generated tokens each. These measurements predate
+the active-window increase: both builds allowed 278,528 active tokens,
+mapping 35.09375 GiB for KIVI and 68 GiB for FP16. A previous run interrupted
+by laptop sleep was discarded. No sleep or wake events occurred during the
+reruns. The two profiles and the restarts produced the same token IDs for
+each benchmark prompt.
+
+| Active tokens | Cache | Prefill (s) | Decode (tok/s) | Effective GB/s | % of 614 GB/s | Elapsed (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,452 | FP16 | 3.83 | 25.60 | 457.72 | 74.55% | 8.00 |
+| 1,452 | KIVI-8 | 3.25 | 27.98 | 495.31 | 80.67% | 7.11 |
+| 32,758 | FP16 | 135.09 | 10.52 | 274.50 | 44.71% | 144.67 |
+| 32,758 | KIVI-8 | 100.02 | 21.91 | 480.49 | 78.26% | 104.84 |
+| 32,758 | FP16, restart after 60 s | 135.08 | 9.57 | 249.76 | 40.68% | 212.92 |
+| 32,758 | KIVI-8, restart after 60 s | 101.83 | 20.05 | 439.84 | 71.63% | 171.02 |
+
+Both direct KIVI medians cleared 66%. At 32K, decoding was 2.08 times as
+fast as FP16-cache Extended. Restarting **did not help this workload**:
+KIVI finished at thermal pressure 0 instead of 2 but decoded 8.5% more
+slowly. Its 4,445,438,024-byte checkpoint took 1.80 s to save and 1.65 s
+to restore; the 8,587,313,224-byte FP16 checkpoint took 3.50 s and 3.23 s.
+All six restarts replayed zero tokens. Elapsed time includes process startup
+and shutdown, plus the save, wait and restore when requested. Keep suspension
+opt-in for releasing memory, not as a throughput optimization.
+
+**Method.** From `moirae/`, with the shared 30B assets in `MOIRAE_PATH`
+(default `~/.moirae`):
+
+```sh
+make granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m SAMPLING=-DMOIRAE_SEED=21
+python3 tests/benchmark_granite_kivi.py --profile paired --context both --trials 3 --tokens 96 --cooldown 60
+python3 tests/benchmark_granite_kivi.py --profile paired --context 32k --trials 3 --tokens 96 --cooldown 60 --suspend-seconds 60
+```
+
+Each run uses a fresh session with temperature 1, top-k off and top-p 0.95.
+The profiles alternate order between pairs. The 60-second gaps separate
+runs. The first command decodes immediately after prefill. The second
+saves a checkpoint **before emitting any tokens**, exits both processes,
+waits 60 seconds and launches new processes for the same request. The
+benchmark checks that the resumed engine prefills zero tokens and logs a
+digest of each reply's token IDs. It reports checkpoint I/O, wait time
+and total elapsed time separately. Decode includes CPU sampling and
+output notifications; the resumed numbers are not pooled with the direct ones.
+
+Count 17,486,661,888 bytes per step for the actual weight tensors and one
+embedding row, with no padding. Add the live KV bytes
+before each step. At `n` preceding tokens, FP16 reads `64 * 1024 * 4 * n`
+bytes. KIVI has `r = n % 128 + min(n, 128)` raw rows across K and V and reads
+`64 * 1024 * (2*r + (2*n - r) * 132/128)` bytes including metadata.
+Divide the sum over the reply by elapsed decode seconds and `1e9`. This is
+**effective decimal GB/s**, not a hardware DRAM counter. No repeated loads,
+scratch traffic or prefill bytes are credited. Both KIVI medians must reach
+405.24 GB/s (66% of 614 GB/s); these are short replies, not sustained rates.
+
+### Granite 4.2 8B TransMLA (experimental, 50% K/V cache)
+
+#### Improved CARE-E: same byte budget, different latent precision
+
+On an M5 Max, both exports used the same 16 local 256-token calibration
+chunks, frequency folding of 4 and the original FP16 model weights. Instead
+of fitting a new projection on 512 examples, the converter projects the
+original K/V weights onto the leading activation directions. No fine-tuning.
+The FP16 version used 305-435 K ranks and 461-591 V ranks, totaling 896 in
+each layer. INT8 and INT4 shared one normalized FP16 AOT, with 768-822 K
+and 970-1,024 V ranks totaling 1,792. Both have 128 FP16 RoPE coordinates.
+All three **live cache files measured 10,737,418,240 bytes** at 131,072
+capacity, versus 21,474,836,480 for GQA. This does not halve total memory:
+the AOTs were 17.59 and 18.13 GiB respectively, and the low-bit prefill
+expands one layer of keys into scratch also used for transposing values.
+
+The INT4 trial changed only the cache encoding relative to INT8. Four
+signed codes use 16 bits, plus 16 bits for a shared scale. The largest
+magnitude maps to -8; the scale can be negative. The 448 groups occupy
+896 bytes of codes and 896 bytes of scales, plus 256 bytes for RoPE per
+layer/token. Of the 40 layers, 25 have a group crossing the K/V boundary.
+This is eight effective bits per latent including scales.
+
+| Profile | Reference next-token matches | Exact native greedy continuations | 8K prefill | 32K prefill |
+| --- | ---: | ---: | ---: | ---: |
+| Granite FP16 GQA | 160/160 | 5/5 | 1,267.39 tok/s | 488.36 tok/s |
+| Improved CARE-E FP16 | 127/160 | 0/5 | 492.27 tok/s | 213.36 tok/s |
+| Improved CARE-E INT8 | 150/160 | 0/5 | 415.90 tok/s | 157.99 tok/s |
+| Improved CARE-E INT4 | 151/160 | 0/5 | 412.64 tok/s | 163.00 tok/s |
+| Calibrated INT8 GQA (PyTorch control only) | 158/160 | not run | not run | not run |
+
+The first metric scores each prediction given the **correct** preceding
+tokens in PyTorch with eager attention, not the model's own continuation.
+The GQA INT8 control uses fixed per-channel scales (160 KiB outside the
+cache). Native INT4 first differed from the reference after 19, 5, 24, 2
+and 7 matching tokens on the five oracles, compared with 19, 5, 22, 2 and
+7 for INT8. One more correct prediction out of 160 does not establish a
+quality advantage.
+
+All four native builds returned exactly the six token IDs for `VIOLET-7391`
+in three direct-answer prompts: 8,152 tokens with 9 or 151 filler repetitions
+after the code, and 32,749 tokens with 8 after it. The table shows the
+near-end cases, one run per profile in the INT4 comparison. At 32K the
+six tokens took 0.416 s for GQA, 2.699 s for FP16 CARE-E, 3.051 s for
+INT8 and 3.355 s for INT4. These are not sustained decode benchmarks.
+No retrieval test at 131K was performed.
+
+Use [the two improved exports](README.md#granite-42-8b-transmla-experimental-50-kv-cache)
+with the same corpus and the ordinary Granite 8B oracles. From `moirae`:
+
+```bash
+python3 tests/benchmark_granite_transmla_quality.py --calibration-file calibration.txt
+make granite_8b_backend_fp16 granite_8b_session_create \
+    granite_8b_input_frontend granite_8b_output_frontend \
+    granite_8b_transmla_fp16 granite_8b_transmla_int8_fp16 granite_8b_transmla_int4_fp16 \
+    GRANITE_THINKING=0 SAMPLING=-DMOIRAE_TEMPERATURE=0
+for profile in gqa care-e-fp16 care-e-int8 care-e-int4; do
+    python3 tests/benchmark_granite_transmla.py "$profile" 8192 --needle-distance 256
+    python3 tests/benchmark_granite_transmla.py "$profile" 8192 --needle-distance 4096
+    python3 tests/benchmark_granite_transmla.py "$profile" 32768 --needle-distance 238
+done
+```
+
+For the free-running oracle check, rebuild with `GRANITE_THINKING=1` and
+the same greedy sampling flag. Run
+`python3 tests/test_greedy_oracle.py --engine granite-8b-transmla-int4`
+(or `granite-8b-transmla-int8` / `granite-8b-transmla` for INT8 / FP16).
+The measured divergences are expected to give a nonzero exit status.
+
+#### Earlier conversions (superseded)
+
+These historical runs predate fixes to prompt-buffer reuse between chunks,
+the FP16 score matrix's cache row stride and uneven V ranks. They cannot
+isolate conversion quality. The initial joint K/V profile used an
+896-dimensional latent and a 128-dimensional decoupled RoPE key. Its
+converted AOT was 17.9 GiB versus 16.4 GiB ordinary FP16.
+
+The evaluated conversion used 64 local 256-token calibration samples, exact
+per-layer covariance eigensolves, RoRoPE/FreqFold, balanced K/V PCA and no
+fine-tuning. Mean retained joint activation energy was 97.81%; layer 39 was
+the lowest at 96.07%.
+
+| Context | Profile | Prefill | Decode |
+| ---: | --- | ---: | ---: |
+| 8,152 | Granite 8B | 1,285.55 tok/s | 23.26 tok/s |
+| 8,152 | TransMLA | 428.74 tok/s | 8.43 tok/s |
+| 32,749 | Granite 8B | 524.95 tok/s | 14.53 tok/s |
+| 32,749 | TransMLA | 175.02 tok/s | 1.95 tok/s |
+
+Paired direct-answer retrieval tests put `VIOLET-7391` 256 tokens from the
+end of a repeated 8K prompt. Ordinary Granite returned the exact code, while
+TransMLA echoed the prompt and did not return the code. At 32K, ordinary
+Granite also failed the retrieval and continued the repeated filler; TransMLA
+again continued the filler. Five existing Granite 8B Hugging Face greedy
+oracles all diverged from the TransMLA conversion at token zero.
+
+These measurements did **not** pass the no-fine-tuning quality gate.
+The 128K benchmark was not run because
+the 32K result already failed and was 3.0x slower in prefill and 7.5x slower
+in decode.
+
+A covariance-aware follow-up split the 896-value latent into separate K and V
+factors. CARE-U used 448 + 448 values in every layer. It was calibrated from
+16 256-token spectral samples and 2 256-token ridge-solve samples. The sampled
+relative reconstruction error was 2.28%/3.71% for K (mean/max) and
+6.29%/9.29% for V.
+
+CARE-E kept the same global and per-layer 896-latent budget but allocated one
+rank at a time to the K or V tensor with the largest normalized marginal
+spectral energy. Its 40 layer allocations ranged from 305/591 to 435/461
+K/V ranks, and every layer stored 896 latent values. Sampled reconstruction
+error was 3.52%/5.27% for K and 4.38%/6.66% for V.
+
+| 8,152-token profile | Prefill | Decode |
+| --- | ---: | ---: |
+| CARE-U (448 K + 448 V) | 505.67 tok/s | 7.14 tok/s |
+| CARE-E (305-435 K + 461-591 V) | 496.44 tok/s | 7.09 tok/s |
+
+Both CARE profiles failed the same near-needle 8K direct-answer gate. They
+generated repetitive fragment tokens and did not contain `VIOLET-7391`;
+CARE-U also diverged from the Hugging Face short-prompt reference at token
+zero when evaluated in a separate PyTorch reconstruction. No 32K run was
+made with those ridge-fit CARE exports.
+
 ### Granite 4.0 H Small (Mamba2 + attention hybrid, MoE, FP16)
 
 Fresh greedy backends were run one at a time on an M5 Max with the

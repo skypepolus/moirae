@@ -59,12 +59,31 @@ ENGINES = {
     "granite-8b": dict(build="build/granite-4.2/8b", prefix="granite",
                        backend="build/granite-4.2/8b/{precision}/granite_backend",
                        aot="granite-4.2/8b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "granite-8b-transmla": dict(
+        build="build/granite-4.2/8b-transmla", prefix="granite",
+        backend="build/granite-4.2/8b-transmla/{precision}/granite_backend",
+        aot="granite-4.2/8b-transmla", oracle_aot="granite-4.2/8b",
+        weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "granite-8b-transmla-int8": dict(
+        build="build/granite-4.2/8b-transmla-int8", prefix="granite",
+        backend="build/granite-4.2/8b-transmla-int8/{precision}/granite_backend",
+        aot="granite-4.2/8b-transmla-int8", oracle_aot="granite-4.2/8b",
+        weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "granite-8b-transmla-int4": dict(
+        build="build/granite-4.2/8b-transmla-int4", prefix="granite",
+        backend="build/granite-4.2/8b-transmla-int4/{precision}/granite_backend",
+        aot="granite-4.2/8b-transmla-int8", oracle_aot="granite-4.2/8b",
+        weights_env="MOIRAE_GRANITE_WEIGHTS"),
     "granite-30b": dict(build="build/granite-4.2/30b", prefix="granite",
                         backend="build/granite-4.2/30b/{precision}/granite_backend",
                         aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
     "granite-30b-512k": dict(build="build/granite-4.2/30b-512k", prefix="granite",
                              backend="build/granite-4.2/30b-512k/{precision}/granite_backend",
                              aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
+    "granite-30b-512k-kivi8-g128": dict(
+        build="build/granite-4.2/30b-512k-kivi8-g128", prefix="granite",
+        backend="build/granite-4.2/30b-512k-kivi8-g128/{precision}/granite_backend",
+        aot="granite-4.2/30b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
     "r1-llama-70b": dict(build="build/deepseek-r1-distill-llama-70b", prefix="r1_llama",
                          backend="build/deepseek-r1-distill-llama-70b/{precision}/r1_llama_backend",
                          aot="deepseek-r1-distill-llama-70b", weights_env="MOIRAE_GRANITE_WEIGHTS"),
@@ -100,6 +119,7 @@ SUITE = {
     "granite-8b": ("fp16", "q8_0", "q4_k_m"),
     "granite-30b": ("fp16", "q8_0", "q4_k_m"),
     "granite-30b-512k": ("q4_k_m",),
+    "granite-30b-512k-kivi8-g128": ("q4_k_m",),
     "granite-h": ("fp16", "q8_0", "q4_k_m"),
     "codestral": ("fp16", "q8_0", "q4_k_m"),
     "zamba2": ("fp16", "q8_0", "q4_k_m"),
@@ -112,7 +132,8 @@ SUITE = {
     "bitnet": ("fp16",),
     "falcon3": ("fp16",),
 }
-COMPARE = {"granite-30b-512k": "granite-30b"}
+COMPARE = {"granite-30b-512k": "granite-30b",
+           "granite-30b-512k-kivi8-g128": "granite-30b-512k"}
 
 
 def wait_for(path, seconds, process=None):
@@ -554,7 +575,7 @@ def main():
                    for name, case in cases.items()]
     else:
         engine = ENGINES[args.engine]
-        oracle_dir = args.oracle_dir or MOIRAE / "bin" / engine["aot"] / "oracles"
+        oracle_dir = args.oracle_dir or MOIRAE / "bin" / engine.get("oracle_aot", engine["aot"]) / "oracles"
         oracles = sorted(oracle_dir.glob("*.npz"))
         if not oracles:
             sys.exit(f"no oracles in {oracle_dir}; run capture_hf_oracle.py first")

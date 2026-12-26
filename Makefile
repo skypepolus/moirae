@@ -1078,20 +1078,21 @@ $$($(1)_$(2)):
 	mkdir -p $$@
 
 $$($(1)_$(2))/granite_kernels.metallib: $$($(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h $$($(1)_KERNEL_DEPS) | $$($(1)_$(2))
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention.air
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common.air
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm.air
 	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention.air $$($(1)_$(2))/granite_gemm_common.air $$($(1)_$(2))/granite_gemm.air -o $$@
 
 $$($(1)_$(2))/granite_kernels_metal4.metallib: $$($(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h $$($(1)_KERNEL_DEPS) | $$($(1)_$(2))
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm_metal4.air
 	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention_metal4.air $$($(1)_$(2))/granite_gemm_common_metal4.air $$($(1)_$(2))/granite_gemm_metal4.air -o $$@
 
 $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
+		$$($(1)_EXTRA_BACKEND) $$($(1)_BACKEND_DEPS) \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
 		include/moirae_generation_limit.h \
@@ -1100,7 +1101,7 @@ $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
 		-DMOIRAE_METALLIB_PATH=\"$$($(1)_$(2))/granite_kernels.metallib\" \
 		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_$(2))/granite_kernels_metal4.metallib\" \
-		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
+		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$($(1)_EXTRA_BACKEND) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
 
 $(1)_backend_$(2): $$($(1)_$(2))/$$($(1)_BIN)_backend
 .PHONY: $(1)_backend_$(2)
@@ -1149,36 +1150,103 @@ $(1)_all: $(1)_backend $(1)_input_frontend $(1)_output_frontend \
 	$(1)_session_create $(1)_session_status $(1)_shutdown
 endef
 
-# $(1) = size (8b, 30b); $(2) = model macro.
-GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(1)\" \
+# $(1) = profile; $(2) = optional shared weights and vocabulary profile.
+GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(if $(2),$(2),$(1))\" \
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
 	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"$(1)\"
 $(eval $(call DENSE_RULES,granite_8b,GRANITE_8B,build/granite-4.2/8b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b)))
 $(eval $(call DENSE_RULES,granite_30b,GRANITE_30B,build/granite-4.2/30b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,30b)))
+GRANITE_8B_TRANSMLA_FLAGS = \
+	-DMOIRAE_MODEL_ID=\"granite-4.2-8b-transmla\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/8b-transmla\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2-transmla\" \
+	-DMOIRAE_SESSION_LINK_SIZE=\"8b-50pct\"
+$(eval $(call DENSE_RULES,granite_8b_transmla,GRANITE_8B_TRANSMLA,build/granite-4.2/8b-transmla,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(GRANITE_8B_TRANSMLA_FLAGS)))
+$(eval $(call DENSE_RULES,granite_8b_transmla_int8,GRANITE_8B_TRANSMLA_INT8,build/granite-4.2/8b-transmla-int8,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b-transmla-int8)))
+$(eval $(call DENSE_RULES,granite_8b_transmla_int4,GRANITE_8B_TRANSMLA_INT4,build/granite-4.2/8b-transmla-int4,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b-transmla-int4,8b-transmla-int8)))
 
-# Granite 4.2 30B's 512K profile has the checkpoint's ordinary dimensions and
-# reuses the 30B AOT weights and vocabulary. Managed conversations are compacted
-# at 256K and the backend keeps a 68 GiB active cache: 34 GiB each for K and V,
-# enough for 272K tokens (256K plus 16K generation/summary headroom). The
-# canonical conversation and session history still have 512K-token capacity.
+define GRANITE_TRANSMLA_RULES
+$$($(1)_DIR)/test_contract: tests/test_granite_transmla_contract.c \
+		include/granite_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$< -o $$@
+
+test_$(1)_contract: $$($(1)_DIR)/test_contract
+	$$<
+
+$$($(1)_DIR)/test_kernels: \
+		tests/test_granite_transmla_kernels.c \
+		$$(SRC_GRANITE)/backend/metal_bridge_granite.m \
+		$$(SRC_GRANITE)/backend/granite_precision_fp16.c \
+		$$(SRC_SHARED)/shm_utils.c \
+		$$($(1)_FP16)/granite_kernels.metallib \
+		$$($(1)_FP16)/granite_kernels_metal4.metallib
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$$($(1)_FP16)/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_FP16)/granite_kernels_metal4.metallib\" \
+		$$(filter %.c %.m,$$^) $$(LDFLAGS) -o $$@
+
+test_$(1)_kernels: $$($(1)_DIR)/test_kernels
+	$$<
+
+$(1)_fp16: $(1)_backend_fp16 $(1)_input_frontend $(1)_output_frontend \
+		$(1)_session_create $(1)_session_status $(1)_shutdown
+.PHONY: $(1)_fp16 test_$(1)_contract test_$(1)_kernels
+endef
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla))
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla_int8))
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla_int4))
+
+# Both 512K profiles share the ordinary 30B AOT weights and vocabulary.
+# Managed conversations compact at 256K. FP16 reserves 272K active slots
+# (68 GiB); KIVI-8 can keep the full 512K active (66.03 GiB).
 GRANITE_30B_512K_CONTEXT ?= 524288
 GRANITE_30B_512K_ACTIVE_CONTEXT ?= 278528
+# $(1) = profile suffix, $(2) = active capacity for the backend and frontends.
 GRANITE_30B_512K_FLAGS = \
-	-DMOIRAE_MODEL_ID=\"granite-4.2-30b-512k\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/30b\" \
+	-DMOIRAE_MODEL_ID=\"granite-4.2-30b-512k$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/30b\" \
+	-DGRANITE_PREFILL_CHECKPOINT \
 	-DMOIRAE_CONTEXT_LIMIT=$(GRANITE_30B_512K_CONTEXT)u \
-	-DMOIRAE_ACTIVE_CONTEXT_LIMIT=$(GRANITE_30B_512K_ACTIVE_CONTEXT)u \
+	-DMOIRAE_ACTIVE_CONTEXT_LIMIT=$(2)u \
 	-DMOIRAE_RMS_NORM_EPS=1e-5f -DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
-	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"30b-512k\"
-$(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(GRANITE_30B_512K_FLAGS)))
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"30b-512k$(1)\"
+granite_30b_512k_EXTRA_BACKEND = $(SRC_GRANITE)/backend/granite_checkpoint.c $(SRC_SHARED)/kv_cache_limit.c
+granite_30b_512k_BACKEND_DEPS = include/granite_checkpoint.h include/mamba_checkpoint.h include/kv_cache_limit.h
+$(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,,$(GRANITE_30B_512K_ACTIVE_CONTEXT))))
+granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
+granite_30b_512k_kivi8_g128_BACKEND_DEPS = $(granite_30b_512k_BACKEND_DEPS) Makefile
+granite_30b_512k_kivi8_g128_EXTRA_BACKEND = $(granite_30b_512k_EXTRA_BACKEND) $(SRC_GRANITE)/backend/granite_kivi.c
+$(eval $(call DENSE_RULES,granite_30b_512k_kivi8_g128,GRANITE_30B_KIVI8_G128,build/granite-4.2/30b-512k-kivi8-g128,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,-kivi8-g128,$(GRANITE_30B_512K_CONTEXT))))
 
 # Q4_K_M is the supported default for the 512K profile on the 128 GiB target.
 granite_30b_512k_q4_k_m: granite_30b_512k_backend_q4_k_m \
 	granite_30b_512k_input_frontend granite_30b_512k_output_frontend \
 	granite_30b_512k_session_create granite_30b_512k_session_status granite_30b_512k_shutdown
 .PHONY: granite_30b_512k_q4_k_m
+
+granite_30b_512k_kivi8_g128_q4_k_m: granite_30b_512k_kivi8_g128_backend_q4_k_m \
+	granite_30b_512k_kivi8_g128_input_frontend granite_30b_512k_kivi8_g128_output_frontend \
+	granite_30b_512k_kivi8_g128_session_create granite_30b_512k_kivi8_g128_session_status granite_30b_512k_kivi8_g128_shutdown
+.PHONY: granite_30b_512k_kivi8_g128_q4_k_m
+
+$(granite_30b_512k_kivi8_g128_DIR)/test_kivi: tests/test_granite_kivi.c \
+		$(SRC_GRANITE)/backend/granite_kivi.c $(SRC_GRANITE)/backend/metal_bridge_granite.m \
+		$(SRC_GRANITE)/backend/granite_precision_q4_k_m.c $(SRC_SHARED)/shm_utils.c \
+		$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels.metallib \
+		$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels_metal4.metallib
+	$(CC) $(CFLAGS) $(granite_30b_512k_kivi8_g128_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels_metal4.metallib\" \
+		$(filter %.c %.m,$^) $(LDFLAGS) -o $@
+
+test_granite_kivi: $(granite_30b_512k_kivi8_g128_DIR)/test_kivi
+	$<
+.PHONY: test_granite_kivi
 
 test_granite_8b_oracle: granite_8b_all
 	python3 tests/test_greedy_oracle.py --engine granite-8b
@@ -1191,6 +1259,17 @@ test_granite_30b_512k_oracle: granite_30b_512k_q4_k_m \
 		granite_30b_backend_q4_k_m granite_30b_session_create granite_30b_input_frontend granite_30b_output_frontend
 	python3 tests/test_greedy_oracle.py --engine granite-30b-512k \
 		--compare-engine granite-30b --precision q4_k_m
+
+.PHONY: test_granite_kivi_oracle
+test_granite_kivi_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_granite_kivi_oracle: granite_30b_512k_kivi8_g128_q4_k_m granite_30b_512k_q4_k_m
+	python3 tests/test_greedy_oracle.py --engine granite-30b-512k-kivi8-g128 \
+		--compare-engine granite-30b-512k --precision q4_k_m
+
+.PHONY: test_granite_checkpoint
+test_granite_checkpoint: override SAMPLING = -DMOIRAE_SEED=21
+test_granite_checkpoint: granite_30b_512k_kivi8_g128_q4_k_m granite_30b_512k_q4_k_m
+	$(PYTHON) tests/test_granite_checkpoint.py
 
 # Context sizes of the larger models. The KV cache is reserved up front (40 GB
 # for 131072 tokens), which together with Q8_0 weights is more than 128 GB allows.
@@ -1475,7 +1554,7 @@ QWEN35_512K = QWEN35_27B_MODEL=qwen3.8-27b-512k \
 qwen3_5_512k_q4_k_m:
 	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K)
 
-granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m
+granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m
 
 # ---- Mamba2 engine: Granite 4.0 H Small (hybrid with attention and MoE), Mamba-Codestral-7B (pure Mamba2) ----
 SRC_GRANITE_H = engines/granite-4.0-h-small
@@ -1583,6 +1662,8 @@ test_granite_h_oracle: granite_h_all
 
 # The input and output frontends of three model families against ananke/docs/PROTOCOL.md; no weights.
 test_input_protocol: granite_8b_input_frontend granite_8b_output_frontend granite_8b_session_create \
+		granite_30b_512k_kivi8_g128_input_frontend granite_30b_512k_kivi8_g128_output_frontend \
+		granite_30b_512k_kivi8_g128_session_create \
 		codestral_input_frontend codestral_output_frontend codestral_session_create rwkv7_frontends \
 		rwkv7_session_tools
 	$(PYTHON) tests/test_input_protocol.py

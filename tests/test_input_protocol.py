@@ -37,6 +37,8 @@ FRONTENDS = [
      "<|im_end|>", 100257),
     ("granite-4.2-512k", BUILD / "granite-4.2/30b-512k", "granite_input_frontend",
      "granite_session_create", [], "<|im_end|>", 100257),
+    ("granite-4.2-512k-kivi8-g128", BUILD / "granite-4.2/30b-512k-kivi8-g128",
+     "granite_input_frontend", "granite_session_create", [], "<|im_end|>", 100257),
     ("mamba-codestral", BUILD / "mamba-codestral-7b", "codestral_input_frontend", "codestral_session_create",
      [], "[INST]", 3),
     ("rwkv7", BUILD / "rwkv7", "rwkv7_input", "rwkv7_session_create",
@@ -85,6 +87,7 @@ def _reply(output, eos, control, shown=b"Hello"):
 
 
 OUTPUTS.update({
+    "granite-4.2-512k-kivi8-g128": _reply("granite_output_frontend", 100257, "<think>"),
     "qwen2.5-32b": _reply("qwen_output_frontend", 151643, "<tool_call>"),
     "qwen2.5-72b": _reply("qwen72_output_frontend", 151643, "<tool_call>"),
     "deepseek-r1-qwen": _reply("deepseek_output_frontend", 151643, "<think>"),
@@ -102,6 +105,7 @@ ECHO_TOKEN, SHUTDOWN, ECHO_EOS, ECHO_BEGIN, ECHO_TRUNCATED, ECHO_ERROR = 0x02, 0
 
 # The other families take at least 16 KB (a 4,096-token context), so 12 KB of text fits all of them.
 LONG = {"granite-4.2": 300_000, "granite-4.2-512k": 1_200_000,
+        "granite-4.2-512k-kivi8-g128": 1_200_000,
         "mamba-codestral": 300_000, "rwkv7": 60_000}
 LONG.update({name: 12_000 for name in ("qwen2.5-32b", "qwen2.5-72b", "deepseek-r1-qwen", "deepseek-r1-llama",
                                       "deepseek-v2", "kanana", "bitnet", "falcon3", "granite-h", "zamba2", "jamba")})
@@ -286,6 +290,17 @@ class ProtocolTests(unittest.TestCase):
                 with self.subTest(case=label, bytes=len(body)):
                     self.frontend(spec, identifier, arguments, framed, expect=ACK)
                     self.assertGreater(len(self.history(path)), len(body) // 10)
+
+    def test_granite_kivi_accepts_all_512k_active_slots(self):
+        spec = next(spec for spec in FRONTENDS if spec[0] == "granite-4.2-512k-kivi8-g128")
+        if not (spec[1] / spec[2]).exists() or not (spec[1] / spec[3]).exists():
+            self.skipTest("the Granite KIVI frontend is not built")
+        token = US + b"1" + SUB
+        for count, expected in ((524288, ACK), (524289, CAN)):
+            with self.subTest(tokens=count):
+                identifier, path = self.session(spec[1], spec[3])
+                self.frontend(spec, identifier, ["--raw"], message(token * count), expect=expected)
+                self.assertEqual(len(self.history(path)), count if expected == ACK else 0)
 
     # What a refusal for size says on standard error. Moirai's gateways read these phrases to answer
     # context_length_exceeded instead of a server error, so they are part of the protocol (PROTOCOL.md).
