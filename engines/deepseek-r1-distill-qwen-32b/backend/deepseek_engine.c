@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
+#include "moirae_generation_limit.h"
+#include "moirae_memory.h"
 #include "qwen_weights.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
@@ -367,16 +369,13 @@ int main(int argc, char** argv) {
     printf("[Backend] Loaded and compiled all Metal compute pipelines.\n");
 
     // 3. Map AOT Weights File
-    const char* home_dir = getenv("HOME");
-    if (!home_dir) {
-        fprintf(stderr, "[Backend] Fatal: HOME environment variable not set.\n");
-        return 1;
-    }
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
 
     char default_weights_path[4096];
     int weights_path_length = snprintf(default_weights_path, sizeof(default_weights_path),
-                                       "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
-                                       home_dir, qwen_weight_format);
+                                       "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
+                                       moirae_root, qwen_weight_format);
     if (weights_path_length < 0 || (size_t)weights_path_length >= sizeof(default_weights_path)) {
         fprintf(stderr, "[Backend] Default AOT weights path is too long.\n");
         return 1;
@@ -474,6 +473,11 @@ int main(int argc, char** argv) {
         !fstate.batched_gate || !fstate.batched_up || !fstate.batched_mlp_inter ||
         !fstate.batched_down) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
+        return 1;
+    }
+    if (metal_reserve(MOIRAE_CONTEXT_LIMIT) != 0 ||
+        moirae_budget_check("Backend", weights_size,
+                            kv_pool_size + metal_reserved_bytes()) != 0) {
         return 1;
     }
 
@@ -599,7 +603,7 @@ int main(int argc, char** argv) {
                 }
 
                 metal_dispatch_embed_batched(fstate.batched_hidden, fstate.mtl_weights_buffer,
-                                             model_weights.token_embd.offset, fstate.prompt_ids_buf,
+                                             model_weights.token_embd.offset, fstate.prompt_ids_buf, 0,
                                              chunk_tokens, 5120, model_weights.token_embd.ggml_type);
                 metal_barrier();
                 forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
@@ -644,28 +648,33 @@ int main(int argc, char** argv) {
         double prefill_tok_per_sec =
             prefill_elapsed > 0 ? prefill_token_count / prefill_elapsed : 0.0;
         printf("[Backend] Pre-fill complete: %llu tokens from offset %llu in %.3f s "
-               "(%.2f tok/s | TTFT: %.2f ms)\n",
+               "(%.2f tok/s | TTFT: %.2f ms | context: %u/%u tokens)\n",
                (unsigned long long)prefill_token_count,
                (unsigned long long)prefill_start, prefill_elapsed,
-               prefill_tok_per_sec, prefill_elapsed * 1000.0);
+               prefill_tok_per_sec, prefill_elapsed * 1000.0,
+               current_seq_len, session.metadata->context_limit);
         fflush(stdout);
 
         uint32_t generated_tokens = 0;
-        uint32_t max_gen_tokens = 512;
+        uint32_t max_gen_tokens = 0;
         const char* max_gen_tokens_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (max_gen_tokens_env && max_gen_tokens_env[0]) {
-            char* end = NULL;
-            unsigned long parsed = strtoul(max_gen_tokens_env, &end, 10);
-            if (!end || *end || parsed == 0 || parsed > 512) {
-                fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; expected 1-512.\n");
-                atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
-                                      memory_order_release);
-                release_session_owner(&session, backend_owner);
-                exit_status = 1;
-                goto backend_cleanup;
-            }
-            max_gen_tokens = (uint32_t)parsed;
+        if (moirae_parse_generation_limit(max_gen_tokens_env, &max_gen_tokens) != 0) {
+            fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; "
+                            "expected a positive 32-bit integer.\n");
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
+                                  memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
+        uint64_t history_capacity =
+            atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+        uint64_t context_remaining = session.metadata->context_limit > current_seq_len
+            ? session.metadata->context_limit - current_seq_len : 0;
+        uint64_t history_remaining = history_capacity > history_end
+            ? history_capacity - history_end : 0;
+        max_gen_tokens = moirae_effective_generation_limit(
+            max_gen_tokens, context_remaining, history_remaining);
 
         int out_sock = connect_uds(output_path);
         if (out_sock < 0) {
@@ -759,8 +768,9 @@ int main(int argc, char** argv) {
         double tok_per_sec = elapsed > 0 ? generated_tokens / elapsed : 0.0;
         double model_size_gb = (double)weights_size / (1024.0 * 1024.0 * 1024.0);
         printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | "
-               "~%.1f GB/s DRAM BW)%s\n",
+               "~%.1f GB/s DRAM BW | context: %u/%u tokens)%s\n",
                generated_tokens, elapsed, tok_per_sec, tok_per_sec * model_size_gb,
+               current_seq_len, session.metadata->context_limit,
                final_status == QWEN_SESSION_CONTEXT_FULL ? " [context full]" :
                final_status == QWEN_SESSION_HISTORY_FULL ? " [history storage full]" : "");
         fflush(stdout);

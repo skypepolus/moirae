@@ -2,6 +2,7 @@
 #define SHM_IPC_PROTOCOL_H
 
 #include <stdint.h> //[cite: 1]
+#include <ananke_vocab.h>
 
 #define PAGE_SIZE_BYTES 16384 // 16 KB VM Alignment Boundary[cite: 1]
 
@@ -14,8 +15,11 @@ typedef enum {
      * three end frames, which it writes as the control characters shown. */
     UDS_CMD_ECHO_EOS       = 0x10, // ETX: the model ended its reply
     UDS_CMD_ECHO_BEGIN     = 0x20, // STX: decoding starts
-    UDS_CMD_ECHO_TRUNCATED = 0x40, // EOT: cut off by the token limit or a full context
-    UDS_CMD_ECHO_ERROR     = 0x80  // CAN: the backend failed mid-reply
+    UDS_CMD_ECHO_TRUNCATED = 0x40, // ETB: cut off by the token limit or a full context or history
+    UDS_CMD_ECHO_ERROR     = 0x80, // CAN: the backend failed mid-reply
+    UDS_CMD_ROLLBACK       = 0x100, // restore the pre-prompt in-process checkpoint and truncate its history tail
+    UDS_CMD_SUBMIT_ROLLBACK = 0x200, // submit a prompt and keep that pre-prompt checkpoint until it is validated
+    UDS_CMD_ECHO_PROGRESS  = 0x400 // token_count / history_offset: completed and total prefill work
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket
@@ -30,18 +34,6 @@ typedef struct __attribute__((packed)) {
 } UDSControlFrame; //[cite: 1]
 
 // AOT Binary Header Layout
-typedef struct __attribute__((packed)) {
-    char magic[4];
-    uint32_t version;
-    uint32_t vocab_size;
-    uint64_t string_pool_size;
-    uint64_t off_offset_table;
-    uint64_t off_string_pool;
-    uint64_t off_trie;
-    uint64_t total_size;
-    uint64_t off_tokenizer; // Version 2: pre-tokenizer rules and BPE merges
-} AOTVocabHeader;
-
 // AOT Weight Header (32 bytes)
 typedef struct __attribute__((packed)) {
     char magic[4];          // "AOTW"

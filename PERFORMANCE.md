@@ -1,8 +1,8 @@
 # Performance
 
-This document records measured performance work on Moirae's Qwen 2.5 32B
-Metal backends and the optimizations worth pursuing next. Results are specific
-to the hardware and prompts stated below; they are not general model rankings.
+This document records measured performance work across Moirae's native Metal
+engines and the optimizations worth pursuing next. Results are specific to the
+hardware and prompts stated below; they are not general model rankings.
 
 ## Test setup and caveats
 
@@ -11,12 +11,134 @@ to the hardware and prompts stated below; they are not general model rankings.
   the direct-read experiment below used FP16 weights.
 - **Metrics:** prefill throughput and TTFT are measured by the backend; decode
   throughput is measured separately.
+- **Evidence policy:** numbers are historical snapshots of the named run and
+  code state, not current universal results. Later kernel, compiler, weight, or
+  thermal conditions can supersede them.
 - Runs can vary with GPU clock, thermal state, prompt length, and startup state.
   Treat small changes from separate runs as indicative, not definitive.
 - Unless stated otherwise, generated-token counts can differ because generation
   ends at EOS. Decode comparisons with different token counts are not paired.
 
 ## Results
+
+### Muse Glimmer 1.5 Q4_K short-context decode
+
+The text backend reads the pinned Muse AOT's 15.7 GB of Q4_K weights plus a
+small amount of mixed FP16 K/V cache on decode. On the 40-core M5 Max,
+with the default Muse sampling settings
+(`temperature=1`, `top-k=64`, `top-p=0.95`), a fresh 142-token "Hello" prompt
+and 64 generated tokens measured:
+
+| Build | Tokens/s | Modeled bandwidth (GiB/s) |
+| --- | ---: | ---: |
+| Initial backend | 28.46 | 417.8 |
+| Fused sandwich norms | 30.79 | 452.0 |
+| Muse-only Q4_K GEMV + one-pass top-k sampler, run 1 | 31.62 | 464.1 |
+| Run 2 | 31.63 | 464.3 |
+| Run 3 | 31.58 | 463.5 |
+
+These historical measurements (median 31.62 tok/s) predate the Q/K rotary,
+normalization synchronization and prefill fixes. They measure speed, not
+correct generation. The backend's aggregate estimate divides bytes by
+2^30, so its printed GB/s is not directly comparable to a decimal GB/s rating.
+
+With the fixes, three fresh sessions at the same 142 + 64 token counts ran
+at **32.03, 31.92 and 31.90 tok/s** (median 31.92). The previous build ran at
+31.89, 31.89 and 31.47 tok/s in the same comparison, but produced malformed
+headers in two runs. The builds ran in alternating order by pair with six
+seconds between runs; sampled tokens differ. These are burst results, not a
+claim about sustained or 1M-token throughput.
+
+The sandwich kernel combines post-sub-layer normalization, residual addition
+and the next normalization in one
+1,024-thread decode dispatch. The Muse-only GEMV compiles away the generic Q6_K
+branch and keeps the final LM-head binding at a Metal buffer offset. The
+top-k sampler now derives the maximum from its already-sorted candidate list,
+eliminating a second scan of the 202,048 logits.
+
+The full-size smoke checks finite results, compares the specialized GEMV
+byte-for-byte with the generic Q4_K kernel and compares split and flash
+attention in separate buffers. The tiny forward tests use a NumPy reference;
+`make test_muse_oracle` checks the real model against Hugging Face captures.
+
+### RWKV-7 1.5B recurrent Metal decoder
+
+The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with
+the committed two-token oracle prompt (`33155, 40213`) and eight generated
+tokens. Runs were serialized and assert exact Phase 2 token IDs; these figures
+measure the native Metal decoder before Phase 5 session/frontend overhead.
+
+| Model | Precision | Prefill (tok/s) | Decode (tok/s) | State | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| RWKV-7 1.5B | FP16 | 4.8 | 9.1 | 12.98 MB | 359 dispatches/generated token, zero-copy AOT |
+| RWKV-7 1.5B | Q8_0 | 5.9 | 9.6 | 12.98 MB | 144 dense projection tensors quantized; 1.92 GB file |
+
+Both paths generated exactly
+`45, 40213, 363, 11, 6884, 261, 24242, 57260`. FP16 selected logits remain
+within `2e-3` of the official eager oracle. Q8_0 preserves greedy IDs rather
+than exact logit parity. RWKV uses constant recurrent state and no attention KV
+cache, so decode work and state size do not grow with token history.
+
+After recurrent-buffer reuse and direct transposed low-rank projections, two
+serialized runs of the same eight-token native test on the same machine
+measured FP16 at 17.17–17.19 decode tok/s and Q8_0 at 16.29–17.97 decode
+tok/s. The immediately preceding single-run baselines were 9.08 and 9.62
+tok/s respectively. These short runs are indicative, not a product benchmark.
+Both optimized paths retained exact greedy IDs, 359 dispatches per token,
+and zero new Metal buffers during the measured decode after prefill (down from
+2,864 buffers across eight tokens). Reusable buffers remain resident. At that
+benchmark revision, snapshot loading temporarily allocated a complete state
+payload to avoid partial mutation on failure; the current loader validates the
+payload size and reads directly into the reserved state arrays. Peak RSS was
+not measured for this comparison.
+
+Submitting independent projections in one concurrent command buffer, and
+fusing the FFN key, ReLU-square and value projections into a second GPU
+submission, reduced command buffers from 359 to 121 per generated token while
+dispatches stayed at 359. The same eight-token native test then measured FP16
+at 36.3–36.5 decode tok/s and Q8_0 at 40.3–40.4 tok/s (two serialized runs
+each; previous 17.2 and 16.3–18.0). Logits are unchanged: FP16 selected logits
+and both greedy sequences matched exactly, and the decode test asserts 968
+command buffers and zero new Metal buffers for the eight generated tokens.
+The remaining cost is per-submission latency (about five waits per layer), so
+further gains would need CPU-side normalization, mixing and WKV readout moved
+onto the GPU. These short runs are indicative, not a product benchmark.
+
+**Whole-model GPU forward pass.** That remaining cost was removed by moving everything onto the
+GPU (`engines/rwkv7/backend/rwkv7_forward.m`, kernels in `rwkv7_state.metal`): a token is one
+command buffer of about 500 dispatches, the recurrent state is shared memory the GPU updates in
+place, and a prompt is run up to 16 tokens at a time so that each weight is read once per batch.
+`tests/bench_rwkv7.c` measures a 512-token prompt and then 64 greedy tokens (M5 Max, serialized):
+
+| Precision | Prefill (tok/s) | Decode (tok/s) | Before (prefill / decode) |
+| --- | ---: | ---: | ---: |
+| FP16 | about 1,490 | about 142 | about 35 / 36 |
+| Q8_0 | about 1,360 | about 205 | about 35 / 40 |
+
+Decode is close to the memory limit: the large projections move the 2.9 GB of weights in about
+4.8 ms of each 7 ms token (about 600 GB/s), and removing them leaves 1.4 ms of small kernels.
+Prefill multiplies the weights of FP16 projections by the 16 tokens of a batch on the matrix units
+(`simdgroup_matrix`, half weights times float activations, staged in threadgroup memory with
+contiguous reads); that took prefill from 740 to 1,490 tokens/s once a first version that loaded
+tiles straight from memory (985) showed the strided reads were the limit. The projections now take
+about 7 ms of each 16-token batch against about 5 ms to read the weights. Q8_0 prefill (660 before)
+uses the same kernel with the weights dequantized into a float tile, so its products match the
+single-token kernel. The first-stage low-rank matrices are kept transposed (50 MB) because
+reading them as stored took 1.5 ms of each decode token. Logits match the earlier implementation to 1e-4 over 300
+tokens, the eight greedy IDs are unchanged, and `test_rwkv7_decode` also checks that batched
+prefill equals one token at a time and that a real 1,280-token tool prompt gives finite logits.
+Metal's fast-math `tanh` returns NaN for large inputs, so the kernel clamps its input.
+In use, a Continue CLI case through the gateway takes about 6 s instead of 54 s.
+
+For snapshot AOT identity, a separate CommonCrypto SHA-256 benchmark compared
+serialized `pread` sizes on the same M5 Max, with warm filesystem cache and
+three runs per size. The FP16 AOT took 1.008–1.018 s with 64 KiB reads and
+0.992–0.995 s with 256 KiB reads; Q8_0 took 0.631–0.634 s and 0.622–0.625 s,
+respectively. All digests matched. The 256 KiB buffer is temporary, increasing
+buffer memory by 192 KiB (the shipped code in `rwkv7_model.m` reads in 16 KiB pieces); cold-cache and end-to-end startup were not measured.
+A separate mmap-based benchmark was only slightly faster and raised the
+standalone process's peak RSS to approximately the file size, so the engine
+retains buffered reads. These timings are indicative, not a general guarantee.
 
 ### Serialized Qwen and DeepSeek comparison
 
@@ -144,6 +266,236 @@ equal.
 The kernels are the DeepSeek-R1 FP16 ones with new sizes; nothing has been
 tuned for these models. Decode reads all layer and output weights once per
 token; the backend reported 410-435 GB/s of memory traffic for either size.
+
+### Granite 4.2 30B Extended KIVI-8 G128
+
+The two Extended profiles use the same Q4_K_M checkpoint. The KIVI profile
+stores post-RoPE keys per channel over 128 positions, and values per position
+over the 128 channels of a KV head. A block per head is 16,384 unsigned codes
+and 128 FP16 (step, minimum) pairs. Each layer also has two 128-row FP16 rings.
+At 524,288 active tokens the two planes map 70,900,514,816 bytes
+(66.03125 GiB). Another 10 GiB holds one layer's dense K/V and the hidden
+and normalized prompt states. The M5 Max backend reported a 95,500.2 MiB
+total budget including weights. Managed compaction still starts at 262,144.
+The CPU/Metal attention check covers the final slot. In one full-model
+smoke run at 32,758 tokens, the enlarged mapping produced the same 96
+token IDs as the earlier build at 22.48 tok/s (492.98 effective GB/s).
+This is not a 512K full-model quality or throughput measurement.
+
+During prefill only **prior** history is expanded; tokens of one submission attend to the new
+FP16 states across all chunks before the layer is packed.
+
+In Metal 4 prefill the value product reads the staging buffer directly,
+without a strided transpose into threadgroup memory. Keeping the output
+accumulator in registers allows 32 queries instead of 16 per tile, still
+reducing 32 keys at a time. For one layer with 2,048 new positions after
+30,720 earlier ones, this took 59.69 ms instead of 155.52 ms. All outputs
+matched on five synthetic shapes, including non-aligned prefixes and
+partial tiles. Running the whole inner dimension of the predecoded MLP
+product in one MPP call looked promising on small matrices but slowed the
+32,768-wide down projection, so the 32-column loop stays.
+
+Decode does not expand the cache. Each group of 128 threads shares a KV head
+across four queries. Folding key scales into the queries and value scales into
+the softmax weights avoids reconstructing every coordinate. Four-channel K
+and four-position V loads are contiguous across lanes. At 32K, the split
+pass alone over 64 layers of a synthetic cache took 10.49 ms with 32 ranges,
+9.65 ms with 40 and 11.86 ms with 64. The merge uses four partial sums per
+channel. The 40-range cap is for the M5 Max, not a property of KIVI.
+
+The remaining bottleneck after a long prefill was the weight products.
+Packing the Q4_K scales, minima and codes into word operations before widening
+helped especially under thermal pressure. In a separate alternating test just
+after a 32K prefill the 449 products took 44.26 and 45.99 ms before, 40.02
+and 41.10 ms with the Q4_K change alone. The final implementation also
+unpacks Q6_K codes as words, retaining unaligned loads for the 210-byte
+stride. Load order mattered: moving the Q6_K scales before the code loads
+changed 416 of 5,212,160 projected FP16 values for a fixed input. With the
+code loads first, all matched the ordinary products bit for bit. The five
+installed greedy prompts matched Extended on all 160 generated tokens.
+This is a comparison to the **Q4** backend, not to an unquantized checkpoint.
+In a separate direct-answer check both profiles retrieved an early code
+from 8,140- and 32,710-token prompts and a different identifier from that
+same history on the next turn. All four answers per profile matched exactly.
+
+**Apple M5 Max, 40 GPU cores, 128 GiB, 2026-12-26.** Medians of three
+pairs per condition, 96 generated tokens each. These measurements predate
+the active-window increase: both builds allowed 278,528 active tokens,
+mapping 35.09375 GiB for KIVI and 68 GiB for FP16. A previous run interrupted
+by laptop sleep was discarded. No sleep or wake events occurred during the
+reruns. The two profiles and the restarts produced the same token IDs for
+each benchmark prompt.
+
+| Active tokens | Cache | Prefill (s) | Decode (tok/s) | Effective GB/s | % of 614 GB/s | Elapsed (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,452 | FP16 | 3.83 | 25.60 | 457.72 | 74.55% | 8.00 |
+| 1,452 | KIVI-8 | 3.25 | 27.98 | 495.31 | 80.67% | 7.11 |
+| 32,758 | FP16 | 135.09 | 10.52 | 274.50 | 44.71% | 144.67 |
+| 32,758 | KIVI-8 | 100.02 | 21.91 | 480.49 | 78.26% | 104.84 |
+| 32,758 | FP16, restart after 60 s | 135.08 | 9.57 | 249.76 | 40.68% | 212.92 |
+| 32,758 | KIVI-8, restart after 60 s | 101.83 | 20.05 | 439.84 | 71.63% | 171.02 |
+
+Both direct KIVI medians cleared 66%. At 32K, decoding was 2.08 times as
+fast as FP16-cache Extended. Restarting **did not help this workload**:
+KIVI finished at thermal pressure 0 instead of 2 but decoded 8.5% more
+slowly. Its 4,445,438,024-byte checkpoint took 1.80 s to save and 1.65 s
+to restore; the 8,587,313,224-byte FP16 checkpoint took 3.50 s and 3.23 s.
+All six restarts replayed zero tokens. Elapsed time includes process startup
+and shutdown, plus the save, wait and restore when requested. Keep suspension
+opt-in for releasing memory, not as a throughput optimization.
+
+**Method.** From `moirae/`, with the shared 30B assets in `MOIRAE_PATH`
+(default `~/.moirae`):
+
+```sh
+make granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m SAMPLING=-DMOIRAE_SEED=21
+python3 tests/benchmark_granite_kivi.py --profile paired --context both --trials 3 --tokens 96 --cooldown 60
+python3 tests/benchmark_granite_kivi.py --profile paired --context 32k --trials 3 --tokens 96 --cooldown 60 --suspend-seconds 60
+```
+
+Each run uses a fresh session with temperature 1, top-k off and top-p 0.95.
+The profiles alternate order between pairs. The 60-second gaps separate
+runs. The first command decodes immediately after prefill. The second
+saves a checkpoint **before emitting any tokens**, exits both processes,
+waits 60 seconds and launches new processes for the same request. The
+benchmark checks that the resumed engine prefills zero tokens and logs a
+digest of each reply's token IDs. It reports checkpoint I/O, wait time
+and total elapsed time separately. Decode includes CPU sampling and
+output notifications; the resumed numbers are not pooled with the direct ones.
+
+Count 17,486,661,888 bytes per step for the actual weight tensors and one
+embedding row, with no padding. Add the live KV bytes
+before each step. At `n` preceding tokens, FP16 reads `64 * 1024 * 4 * n`
+bytes. KIVI has `r = n % 128 + min(n, 128)` raw rows across K and V and reads
+`64 * 1024 * (2*r + (2*n - r) * 132/128)` bytes including metadata.
+Divide the sum over the reply by elapsed decode seconds and `1e9`. This is
+**effective decimal GB/s**, not a hardware DRAM counter. No repeated loads,
+scratch traffic or prefill bytes are credited. Both KIVI medians must reach
+405.24 GB/s (66% of 614 GB/s); these are short replies, not sustained rates.
+
+### Granite 4.2 8B TransMLA (experimental, 50% K/V cache)
+
+#### Improved CARE-E: same byte budget, different latent precision
+
+On an M5 Max, both exports used the same 16 local 256-token calibration
+chunks, frequency folding of 4 and the original FP16 model weights. Instead
+of fitting a new projection on 512 examples, the converter projects the
+original K/V weights onto the leading activation directions. No fine-tuning.
+The FP16 version used 305-435 K ranks and 461-591 V ranks, totaling 896 in
+each layer. INT8 and INT4 shared one normalized FP16 AOT, with 768-822 K
+and 970-1,024 V ranks totaling 1,792. Both have 128 FP16 RoPE coordinates.
+All three **live cache files measured 10,737,418,240 bytes** at 131,072
+capacity, versus 21,474,836,480 for GQA. This does not halve total memory:
+the AOTs were 17.59 and 18.13 GiB respectively, and the low-bit prefill
+expands one layer of keys into scratch also used for transposing values.
+
+The INT4 trial changed only the cache encoding relative to INT8. Four
+signed codes use 16 bits, plus 16 bits for a shared scale. The largest
+magnitude maps to -8; the scale can be negative. The 448 groups occupy
+896 bytes of codes and 896 bytes of scales, plus 256 bytes for RoPE per
+layer/token. Of the 40 layers, 25 have a group crossing the K/V boundary.
+This is eight effective bits per latent including scales.
+
+| Profile | Reference next-token matches | Exact native greedy continuations | 8K prefill | 32K prefill |
+| --- | ---: | ---: | ---: | ---: |
+| Granite FP16 GQA | 160/160 | 5/5 | 1,267.39 tok/s | 488.36 tok/s |
+| Improved CARE-E FP16 | 127/160 | 0/5 | 492.27 tok/s | 213.36 tok/s |
+| Improved CARE-E INT8 | 150/160 | 0/5 | 415.90 tok/s | 157.99 tok/s |
+| Improved CARE-E INT4 | 151/160 | 0/5 | 412.64 tok/s | 163.00 tok/s |
+| Calibrated INT8 GQA (PyTorch control only) | 158/160 | not run | not run | not run |
+
+The first metric scores each prediction given the **correct** preceding
+tokens in PyTorch with eager attention, not the model's own continuation.
+The GQA INT8 control uses fixed per-channel scales (160 KiB outside the
+cache). Native INT4 first differed from the reference after 19, 5, 24, 2
+and 7 matching tokens on the five oracles, compared with 19, 5, 22, 2 and
+7 for INT8. One more correct prediction out of 160 does not establish a
+quality advantage.
+
+All four native builds returned exactly the six token IDs for `VIOLET-7391`
+in three direct-answer prompts: 8,152 tokens with 9 or 151 filler repetitions
+after the code, and 32,749 tokens with 8 after it. The table shows the
+near-end cases, one run per profile in the INT4 comparison. At 32K the
+six tokens took 0.416 s for GQA, 2.699 s for FP16 CARE-E, 3.051 s for
+INT8 and 3.355 s for INT4. These are not sustained decode benchmarks.
+No retrieval test at 131K was performed.
+
+Use [the two improved exports](README.md#granite-42-8b-transmla-experimental-50-kv-cache)
+with the same corpus and the ordinary Granite 8B oracles. From `moirae`:
+
+```bash
+python3 tests/benchmark_granite_transmla_quality.py --calibration-file calibration.txt
+make granite_8b_backend_fp16 granite_8b_session_create \
+    granite_8b_input_frontend granite_8b_output_frontend \
+    granite_8b_transmla_fp16 granite_8b_transmla_int8_fp16 granite_8b_transmla_int4_fp16 \
+    GRANITE_THINKING=0 SAMPLING=-DMOIRAE_TEMPERATURE=0
+for profile in gqa care-e-fp16 care-e-int8 care-e-int4; do
+    python3 tests/benchmark_granite_transmla.py "$profile" 8192 --needle-distance 256
+    python3 tests/benchmark_granite_transmla.py "$profile" 8192 --needle-distance 4096
+    python3 tests/benchmark_granite_transmla.py "$profile" 32768 --needle-distance 238
+done
+```
+
+For the free-running oracle check, rebuild with `GRANITE_THINKING=1` and
+the same greedy sampling flag. Run
+`python3 tests/test_greedy_oracle.py --engine granite-8b-transmla-int4`
+(or `granite-8b-transmla-int8` / `granite-8b-transmla` for INT8 / FP16).
+The measured divergences are expected to give a nonzero exit status.
+
+#### Earlier conversions (superseded)
+
+These historical runs predate fixes to prompt-buffer reuse between chunks,
+the FP16 score matrix's cache row stride and uneven V ranks. They cannot
+isolate conversion quality. The initial joint K/V profile used an
+896-dimensional latent and a 128-dimensional decoupled RoPE key. Its
+converted AOT was 17.9 GiB versus 16.4 GiB ordinary FP16.
+
+The evaluated conversion used 64 local 256-token calibration samples, exact
+per-layer covariance eigensolves, RoRoPE/FreqFold, balanced K/V PCA and no
+fine-tuning. Mean retained joint activation energy was 97.81%; layer 39 was
+the lowest at 96.07%.
+
+| Context | Profile | Prefill | Decode |
+| ---: | --- | ---: | ---: |
+| 8,152 | Granite 8B | 1,285.55 tok/s | 23.26 tok/s |
+| 8,152 | TransMLA | 428.74 tok/s | 8.43 tok/s |
+| 32,749 | Granite 8B | 524.95 tok/s | 14.53 tok/s |
+| 32,749 | TransMLA | 175.02 tok/s | 1.95 tok/s |
+
+Paired direct-answer retrieval tests put `VIOLET-7391` 256 tokens from the
+end of a repeated 8K prompt. Ordinary Granite returned the exact code, while
+TransMLA echoed the prompt and did not return the code. At 32K, ordinary
+Granite also failed the retrieval and continued the repeated filler; TransMLA
+again continued the filler. Five existing Granite 8B Hugging Face greedy
+oracles all diverged from the TransMLA conversion at token zero.
+
+These measurements did **not** pass the no-fine-tuning quality gate.
+The 128K benchmark was not run because
+the 32K result already failed and was 3.0x slower in prefill and 7.5x slower
+in decode.
+
+A covariance-aware follow-up split the 896-value latent into separate K and V
+factors. CARE-U used 448 + 448 values in every layer. It was calibrated from
+16 256-token spectral samples and 2 256-token ridge-solve samples. The sampled
+relative reconstruction error was 2.28%/3.71% for K (mean/max) and
+6.29%/9.29% for V.
+
+CARE-E kept the same global and per-layer 896-latent budget but allocated one
+rank at a time to the K or V tensor with the largest normalized marginal
+spectral energy. Its 40 layer allocations ranged from 305/591 to 435/461
+K/V ranks, and every layer stored 896 latent values. Sampled reconstruction
+error was 3.52%/5.27% for K and 4.38%/6.66% for V.
+
+| 8,152-token profile | Prefill | Decode |
+| --- | ---: | ---: |
+| CARE-U (448 K + 448 V) | 505.67 tok/s | 7.14 tok/s |
+| CARE-E (305-435 K + 461-591 V) | 496.44 tok/s | 7.09 tok/s |
+
+Both CARE profiles failed the same near-needle 8K direct-answer gate. They
+generated repetitive fragment tokens and did not contain `VIOLET-7391`;
+CARE-U also diverged from the Hugging Face short-prompt reference at token
+zero when evaluated in a separate PyTorch reconstruction. No 32K run was
+made with those ridge-fit CARE exports.
 
 ### Granite 4.0 H Small (Mamba2 + attention hybrid, MoE, FP16)
 
@@ -415,6 +767,19 @@ all three in full; Q4_K_M matched two in full and 23 of 24 tokens on the
 third. Before the MLP was padded to a whole number of K-quant blocks (see the
 README), Q4_K_M produced one constant wrong token while Q8_0 was correct.
 
+### Devstral 2 123B (dense, Q4_K_M)
+
+Same engine, 64K context (22 GB of KV cache; 71.4 GiB of weights, 94.6 GiB in all). One run each on
+an M5 Max, sampling at the model's temperature of 0.15.
+
+| Prompt (tokens) | Prefill (tok/s) | Decode (tok/s) | Decode bandwidth |
+| ---: | ---: | ---: | ---: |
+| 408 | 29.7-38.3 (cold) | 5.1 | ~359 GB/s |
+| 1,422 new, 1,872 in context | 67.9 | 4.5 | ~316 GB/s |
+
+Decode is memory-bound at about 70 GB per token, as expected; the 408-token figure includes the
+first run's page-in of the weights.
+
 ### FP16, Q8_0, and Q4_K_M comparison
 
 On an Apple M5 Max, each precision used the same 954-token chat-formatted
@@ -528,7 +893,7 @@ threadgroups or require more accumulation storage. The 128 × 32 benchmark
 above is therefore a reuse-versus-tiling experiment, not evidence that each
 weight is fetched from DRAM exactly once.
 
-### Tiled MPP attention (experimental)
+### Tiled MPP attention
 
 An opt-in Metal 4 attention kernel uses MPP for tiled QKᵀ and PV products with
 online softmax and causal masking. On the M5 Max, interleaved baseline and
@@ -541,9 +906,17 @@ tokens gave these medians after one warm-up and five measured runs per variant:
 | Tiled MPP | 186.37 | 4,614 | 10.64 |
 
 The measured prefill gain was about 1.3%, small enough to be within run
-variation. Generated text matched for the checked runs. The prototype remains
-opt-in with `MOIRAE_QWEN_MPP_ATTENTION=1`; it requires a 28 KiB threadgroup
-allocation and otherwise falls back to the existing attention kernel.
+variation. Generated text matched for the checked runs. The other dense engines
+retain the opt-in `MOIRAE_QWEN_MPP_ATTENTION=1` path for this reason.
+
+Granite 4.2 is now measured on its own profile rather than using the older
+generic result. On a 1,448-token Granite 30B Q4_K_M prompt, three alternating
+fresh-backend trials after one warm-up gave a 310.23 tok/s median for the
+legacy attention path and 345.40 tok/s for tiled MPP (+11.3%). Median TTFT fell
+from 4,667.5 ms to 4,192.3 ms. Granite therefore selects MPP attention by
+default on a supporting Metal 4 device; `MOIRAE_QWEN_MPP_ATTENTION=0` restores
+the legacy path. Both paths matched the pre-change token streams on all five
+installed Granite 30B oracle cases.
 
 ### Q4_K_M decode GEMV
 
@@ -614,6 +987,21 @@ On a 269-token prompt, three-run medians versus the prior MPP baseline were:
 
 These were separate-run comparisons, so the modest gains are indicative.
 
+Granite's decode value pass was then changed from one SIMD group per query
+head to one SIMD group per KV head. The group reads each V-cache value vector
+once and updates all four Granite query heads that share it. On the 30B
+Q4_K_M 512K profile, otherwise identical runs measured:
+
+| Active context | Decode before | Decode after | Change |
+| ---: | ---: | ---: | ---: |
+| 1,448 | 19.70 tok/s | 20.30 tok/s | +3% |
+| 31,621 | 7.20 tok/s | 9.64 tok/s | +34% |
+| 63,213 | 3.98 tok/s | 5.16 tok/s | +30% |
+
+The output was identical to the pre-change baseline for all five installed
+Granite 30B oracles. The gain grows with context because the optimized path
+removes three redundant reads of every V-cache entry per KV head.
+
 ### Tile-size experiment
 
 Repeated tests showed that widening the legacy prefill tile from 32×32 to
@@ -667,16 +1055,16 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
 
 ## Optimization priorities
 
-1. **Profile and tune tiled MPP attention.** The opt-in prototype shows only a
-   modest gain on an 860-token prompt. Measure longer prompts and attention
-   time directly before considering enabling it by default.
+1. **Tune Granite MPP attention by prompt shape.** The default now wins on the
+   measured Granite 30B prompt, but thresholds and tile dimensions should be
+   checked at 64, 128, 256, 512, 1,024 and 2,048 tokens.
 2. **Tune by prompt size and precision.** Benchmark MPP thresholds, tile sizes,
    and direct-versus-staged operands at several prompt lengths (for example
    128, 256, 512, 1,024, and 2,048 tokens). Keep the legacy path for shapes or
    devices where it wins.
 3. **Keep decode bandwidth-focused.** Investigate weight/KV-cache traffic and
-   fusion for the single-token path rather than expecting MPP GEMM alone to
-   accelerate decode.
+   fusion for the single-token path. Shared GQA V reads help, but Q8/Q4 K/V
+   cache quantization is now the larger remaining long-context opportunity.
 4. **Treat Q8_0 separately.** Its per-block scales and dequantization mean the
    FP16 direct-read result does not imply the same gain. Measure Q8_0-specific
    MPP layouts and fused dequantization before changing its current path.
@@ -694,13 +1082,14 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   batches and unsupported devices use legacy SIMD-group GEMM.
 - Q4_K_M uses the 128×32 MPP tile by default; set
   `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` for the 64×64 fallback.
-- Tiled MPP attention is experimental, opt-in with
-  `MOIRAE_QWEN_MPP_ATTENTION=1`, and falls back when unavailable or when
-  `M < 64`.
+- Granite 4.2 uses tiled MPP attention by default when Metal 4 supports it and
+  `M >= 64`; `MOIRAE_QWEN_MPP_ATTENTION=0` selects the legacy path. The other
+  dense engines opt in with `MOIRAE_QWEN_MPP_ATTENTION=1`.
 - Backends accept `--shutdown-on-eos` or `--shutdown-on-complete` for
   benchmark automation.
-  `MOIRAE_QWEN_MAX_GEN_TOKENS` caps generation at 1-512 tokens for controlled
-  decode measurements.
+  `MOIRAE_QWEN_MAX_GEN_TOKENS` sets the controlled decode ceiling (default
+  8192); the effective limit is also at most 75% of remaining context/history
+  headroom.
 
 ## Kernel source reorganization benchmark
 
@@ -734,3 +1123,395 @@ trials, so their medians do not establish performance parity. Because the
 prompt text differed from the earlier test and the FP16/Q8_0 results were
 unstable, treat this as a runtime smoke benchmark rather than a conclusive
 before/after comparison.
+
+### Qwen3.8 vision tower (27 blocks, 1,152 wide, FP16 on Apple M5 Max)
+
+The tower (`engines/qwen3.5/backend/qwen3_5_vision.c`) turns an image's patches (four to a token the model sees)
+into features; `tests/test_qwen3_5_vision.c` times a second pass after a warm-up. The 2.7 TFLOP of matrix products
+run in about 0.27 s at 4,096 patches (a 64 x 64 grid). The rest is attention within the image, which grows with
+the square of the patch count:
+
+| Patches (tokens) | Scalar attention | Matrix-unit attention |
+| --- | ---: | ---: |
+| 1,024 (256) | 153 ms | 79 ms |
+| 4,096 (1,024) | 2,048 ms | 431 ms |
+| 9,216 (2,304) | 9,386 ms | 1,436 ms |
+
+The matrix-unit kernel (`v_attention_72`) sends the scores through threadgroup memory instead of reading the 8 x 8
+matrices' elements from registers (`thread_elements`), which was several times slower in a first version of it.
+Its output matches the NumPy reference, and so Hugging Face, to the tolerance of the FP16 activations
+(`make test_qwen3_5_vision`). The default limit of 1,310,720 pixels is 5,120 patches.
+
+### Qwen3.8 prefill over a long prompt (flash attention)
+
+`q35_attention` gave each (token, query head) one threadgroup that walked the cache with scalar code, which made
+the 16 full-attention layers cost O(n^2) at under 1 TFLOP/s: a 27K-token prompt spent about 184 s of its 279 s there.
+`q35_attention_flash_<head size>` computes causal attention for a batch of tokens on the matrix units (see its
+comment in `engines/qwen3.5/kernels/qwen3_5.metal`): 32 queries of a head to a threadgroup, keys and values in tiles of
+16 through threadgroup memory, an online softmax whose scores go through a small threadgroup buffer. Standalone
+(`q35_attention_flash_256`, 24 heads on 4 key-value heads, 4,096 tokens, 2.1 TFLOP causal) it took:
+
+| Variant | Time | TFLOP/s |
+| --- | ---: | ---: |
+| All 256 output dimensions in one threadgroup | 118 ms | 1.7 |
+| Rows of the tiles padded by 8 halves | 118 ms | 1.7 |
+| Two halves of the output dimensions to two threadgroups (kept) | 32 ms | 6.4 |
+| Four quarters | 54 ms | 3.8 |
+
+With all 256 dimensions the 32 accumulator matrices are 64 registers a lane and the kernel runs at a seventh of the
+speed of the 64-wide head (12 TFLOP/s). Splitting the output dimensions makes each threadgroup form all of S but
+accumulate half of P V. Qwen3.8-27B Q4_K_M, greedy, one prompt of the given length (Apple M5 Max):
+
+| Prompt | Before | After |
+| --- | ---: | ---: |
+| 3,402 tokens | 11.8 s (287 tok/s) | 9.3 s (367 tok/s) |
+| 10,202 tokens | about 61 s (estimated: 35.7 s without attention plus the measured scaling) | 30.3 s (337 tok/s) |
+| 27,182 tokens | 279 s (97 tok/s) | 97 s (280 tok/s) |
+
+What is left at 3.4K tokens (9.2 s), found by skipping one kernel kind at a time: the weight matrix products about 7.5 s
+(about 24 TFLOP/s through the Metal 4 path), the Gated DeltaNet recurrence `q35_delta_rule` 1.2 s (one threadgroup of 128
+threads for each of 48 value heads, three reductions a token, the state in device memory), the convolution 0.2 s,
+the attention itself about 0.4 s (computed from the kernel's throughput, not timed).
+
+The recurrence was then rewritten (the same inputs and outputs, three kernels instead of `q35_delta_rule`):
+`q35_delta_normalize` normalizes q and k for every token and head at once, `q35_delta_scan_<k_dim / 8>` runs the recurrence
+with two threads to each column of the state, which they keep in registers for all the tokens (a shuffle adds their
+partial sums, and the state is read and written once per call), and `q35_delta_output` applies the gated RMSNorm to every
+token and head at once. Nothing in the scan waits on a reduction or a barrier any more. Skipping one kernel kind at a time
+at 3,402 tokens again: the scan 0.6 s (it was 1.2 s with the normalizations in it), the other two and the convolution
+too little to measure. Prefill of 3,402 tokens: 9.3 s to 8.8 s (367 to 387 tok/s); 10,202 tokens: 30.3 s to 29.8 s. Decoding
+is unchanged within noise (19.7 tok/s after 3.4K tokens). What is left of the scan is latency, about 3.5 us a token for
+each of 48 layers: its loads of the token's q, k, v and gates are not issued before the previous token's arithmetic ends.
+
+
+`q35_attention` gives each (token, query head) one threadgroup that walks the whole cache, so a decoded token keeps
+24 threadgroups busy and the six query heads of a key-value head each read its keys and values. For up to 8 tokens
+over a cache of at least 32 positions the engine now runs `q35_attention_split_<G>_<PL>` instead: a threadgroup takes
+one range of the cache (16 positions at least, 64 ranges at most) of one key-value head, serves all six of its query
+heads from one read, and writes an unnormalized partial result; `q35_attention_merge` combines the ranges and applies
+the gate. Q4_K_M, greedy, 48 generated tokens after a prompt of the given length (Apple M5 Max):
+
+| Prompt | One threadgroup per head | Split-K, 4 key-value heads x 64 ranges |
+| --- | ---: | ---: |
+| 3,402 tokens | 13.6 tok/s | 20.1 tok/s |
+| 27,182 tokens | 7.5 tok/s | 14.3 tok/s |
+
+Decoding with almost no context runs at about 21 tok/s (47 ms a token), so attention still costs about 23 ms a token at
+27K tokens (it was 86 ms). The ranges sweep (32 to 128 ranges, 16 to 256 positions each) is flat at 27K tokens;
+grouping the query heads helped there and hurt at 3.4K until there were enough ranges to fill the GPU.
+
+### Q4_K_M prefill: dequantize once, multiply in FP16
+
+`qwen_gemm_q4_k_m_batched_metal4_weight_stationary` decodes every weight element again for each tile of 128 tokens
+(block address, scale and minimum, float conversions): about a third of the 7.5 s of matrix products at 3.4K tokens
+(the FP16 weights ran at about 36 TFLOP/s, Q4_K_M at about 24). For batches of at least 256 tokens
+`metal_dispatch_gemm_batched` now runs `qwen_dequant_q4_k_m_f16` (one thread per group of 32 values, scale and minimum
+fetched once, the values the per-element decoder gives bit for bit) into a private FP16 scratch buffer of the matrix's
+size (178 MB for the largest, grown on demand) and then the FP16 direct-read kernel `qwen_gemm_batched_metal4_f16_direct`.
+The extra traffic is a write and a read of the matrix per chunk, about 0.1 s a 2,048-token chunk against 4.5 s of products.
+`MOIRAE_QWEN_Q4_PREDECODE=<tokens>` sets the smallest batch (default 256) and `0` turns it off. Q4_K_M, greedy, one
+prompt of the given length (Apple M5 Max); greedy output after a 2K-token prompt is identical with and without it:
+
+| Prompt | Weight-stationary | Predecoded |
+| --- | ---: | ---: |
+| 3,402 tokens | 8.8 s (387 tok/s) | 5.7 s (595 tok/s) |
+| 10,202 tokens | 29.8 s (342 tok/s) | 21.8 s (469 tok/s) |
+| 27,182 tokens | 97 s (280 tok/s) | 75 s (363 tok/s) |
+
+That is faster than the FP16 weights (530 tok/s at 3.4K), which I have not explained: the scratch is hot in the cache
+after its write, where the FP16 weights are read from memory.
+The same kernels and dispatch are in the Qwen2.5 and DeepSeek-R1-Distill-Qwen-32B engines, whose bridges are separate
+copies. Their prefill of 3,602 tokens (Q4_K_M, greedy, 32 generated tokens identical with and without it, oracles unchanged):
+Qwen2.5-32B 16.9 s to 14.6 s (213 to 247 tok/s), DeepSeek-R1-Distill-Qwen-32B 18.6 s to 15.8 s (194 to 229 tok/s).
+The gain is smaller than on Qwen3.8; I did not profile where the rest of their prefill goes.
+
+### Qwen3.8 prefill: what is left (Q4_K_M, predecoded)
+
+Skipping one kind of kernel at a time (a temporary hook in `metal_dispatch_custom`, not kept):
+
+| Prompt | Total | Delta scan | Flash attention | Convolution | All `q35_*` kernels |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3,402 tokens | 5.9 s | 0.4 s | 0.1 s | below noise | 1.2 s |
+| 27,182 tokens | 72.6 s | not resolved (noise of several seconds) | 19.2 s | | |
+
+The rest of the 3.4K prefill, 4.7 s, is the weight matrix products and the norms: 27 B parameters x 2 x 3,402 tokens
+is 184 TFLOP, so about 39 TFLOP/s. At 27K tokens attention is the one large item left (26% of the time, about 7.6 TFLOP/s
+of useful work), and four attempts to speed up `q35_attention_flash_256` did not help, measured standalone at 4,096 tokens
+(24 heads, 2.1 TFLOP causal; the kernel as it is takes 34 ms, 6.0 TFLOP/s):
+
+| Change | Time |
+| --- | ---: |
+| Tiles of 8 keys / 32 keys | 33 ms / 38 ms |
+| 2 or 1 SIMD groups to a threadgroup (grid adjusted) | 43 ms / 86 ms; 8 does not compile |
+| Next tile read into registers during the products, two tile buffers, one barrier a tile | 39 ms |
+| S = Q K^T split into 2 / 4 / 8 independent chains of products (added by the identity) | 35 ms / 119 ms / 190 ms (registers spill) |
+
+Taking the products out of the kernel one at a time changes nothing (S alone, P V alone: 34 ms), and taking both out
+leaves 8.8 ms, with the global loads alone 7 ms, so the products are not simply throughput- or latency-bound; what
+limits them is probably the 64 + 32 registers of query fragments and accumulators. A different structure (the Metal 4
+tensor operations for S and P V, or sharing S between the two halves of the output dimensions) is the next thing to try;
+the most it can save is about 10 s of 73 at 27K tokens and nothing at 3.4K. The delta scan, at 0.4 s of 5.9 s, is not
+worth the work.
+
+### Qwen3.8 decode: where a token's time goes (Q4_K_M, 512K YaRN profile)
+
+A decoded token reads 15.5 GB of quantized weights (12.1 GB Q4_K and 3.4 GB Q6_K; the embedding table is not read)
+and 0.2 GB of FP16 weights and recurrent state, 15.7 GB in all, so on this Mac (40-core GPU, 614 GB/s rated) 75% of
+the memory bandwidth is 29.3 tok/s, 34.1 ms a token. `qwen3.8-27b-512k`, default sampling (temperature 1, top-k 20,
+top-p 0.95), 64 tokens after a 65-token prompt, three runs each in turn with the Mac idle between them, and one run
+each after a 26,455-token prompt:
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 16.4 tok/s (61.1 ms), 257 GB/s, 42% | 26.4 tok/s (37.9 ms), 414 GB/s, 67% |
+| 26,455 tokens | 14.7 tok/s (68.3 ms) | 20.3 tok/s (49.3 ms) |
+
+Three changes, measured one after another with a fixed seed (60.4, 47.0, 40.2 and 37.9 ms a token):
+
+- **The sampler** sorted every token within 30 nats of the best one (most of the 248,320) to keep 20: 13 ms a token on
+  the CPU. It now keeps the `top_k` best in order as it reads the logits; the tokens drawn are the same.
+- **`qwen_gemv_q4_k_m`** picked each lane's two 6-bit scales and minimums out of the block's 12 packed bytes with a
+  variable index. A lane's groups never change, so it now reads them with three 16-bit loads at fixed offsets. The 417
+  products of a token, run alone over the real weights: 38.6 ms to 30.8 ms; Q4_K matrices 375 to 500 GB/s (Q6_K ones
+  are at 527 GB/s, and a kernel that only does the Q4_K loads reaches 504). The results are bit for bit the same.
+  (Those two figures are a prototype's. The kernel as it was committed measured 32.1 ms and 472 GB/s: see the next
+  section.)
+  Taking the scale and minimum out of the per-weight arithmetic, or sharing a load of the activations between two or
+  four rows, changed nothing (3% at most), so they were not kept.
+- **`q35_dense_f16`** (the decay and update-strength projections, 96 small FP16 products a token) took 3.0 ms a token
+  with one value to a load, 160 steps a lane; four values to a load take 0.8 ms. This one adds the products in another
+  order, so a sampled reply is not that of an earlier build with the same seed; the seven Hugging Face oracles still
+  match token for token.
+
+What is left of the 37.9 ms, found by skipping one kind of kernel at a time: the weight products 32.3 ms, the RMSNorms
+2.1 ms (129 dispatches of one 256-thread threadgroup), the other `q35_*` kernels about 3.3 ms. Nothing is spent outside
+the kernels: a token with every dispatch skipped takes 0.01 ms, and 1,251 memory barriers and 834 small dispatches added
+between the products cost under 1 ms. Reaching 75% therefore needs most of those 5.4 ms removed, or faster products.
+
+With a long context the cache is most of what a token reads (64 KiB a position: 34.4 GB at 512K positions), and
+`q35_attention_split_6_8` reads it at well under half the rated bandwidth. One token over 16 layers of a random cache,
+the kernel alone:
+
+| Positions | Attention (ms a token) | Cache read |
+| ---: | ---: | ---: |
+| 27,182 | 7.5 | 238 GB/s |
+| 131,072 | 33.7 | 255 GB/s |
+| 262,144 | 66.7 | 258 GB/s |
+| 524,288 | 132.7 | 259 GB/s |
+
+From 16 to 512 ranges it stays between 241 and 281 GB/s, so it is not short of threads; each position costs every
+query head a reduction over the SIMD group, two exponentials and a rescaling of its accumulator. In the engine it took
+8.4 ms a token at 26,455 positions. A full 512K context would then decode at about 5.9 tok/s (not measured), and 75%
+there, 9.2 tok/s, needs the kernel to read about 470 GB/s.
+
+These figures move with the Mac's temperature: straight after 80 s of prefill a short prompt decoded at 48.9 ms a token
+where it takes 37.9 ms cold, and at 41.4 ms after a minute idle (on AC power, the automatic energy mode).
+
+### Qwen3.8 decode: the rest of the way to 75% (Q4_K_M, 512K YaRN profile)
+
+The same profile and method as above, from the 26.4 tok/s it ended at. Default sampling, three runs each in turn at
+the first two lengths (64 and 32 tokens generated), one run each at the third:
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 26.4 tok/s (37.9 ms), 414 GB/s, 67% | 29.9 tok/s (33.4 ms), 470 GB/s, 77% |
+| 1,485 tokens | 25.1 tok/s (39.9 ms) | 28.2 tok/s (35.5 ms), 445 GB/s, 72% |
+| 26,455 tokens | 20.0 tok/s (50.1 ms) | 22.9 tok/s (43.7 ms), 398 GB/s, 65% |
+
+So the short-context figure is past 75% of the rated 614 GB/s, and the others are not: what they lack is the
+attention over the cache (the table of `q35_attention_split_6_8` above), which these changes do not touch.
+
+A greedy build spent its 37.5 ms a token like this (skipping one kind of kernel at a time, 96 tokens, three runs in
+turn): the weight products 32.9 ms, the RMSNorms 2.2 ms, the two FP16 projections 1.1 ms, the attention over 65 to 160
+positions 0.4 ms, `q35_delta_normalize` 0.3 ms, the convolution, scan and output about 0.3 ms together, `q35_attn_prep`
+and the argmax 0.14 ms each, SwiGLU 0.07 ms. The GPU was busy for 37.07 ms of the 37.25 ms between commit and
+completion, and encoding a token's 950 dispatches took the CPU 0.26 ms, so encoding the next token ahead of time is
+not worth building.
+
+Two things did not help and say how the GPU runs these: issuing the two small projections before the two large
+products of their stage changed nothing (0.02 ms), and giving the existing norm kernel 1,024 threads in place of 256
+saved 1.0 ms. Dispatches run one after another, and a small kernel costs what its longest thread does, about 10 ns an
+operation; the cure is fewer steps a thread, on more threads.
+
+| Change (greedy build, alone and together) | ms a token |
+| --- | ---: |
+| As it was | 37.48 |
+| `qwen_gemv_q4_k_m`: a lane on 16 weights, a SIMD group on two blocks a step | 35.83 |
+| `q35_add_norm`: one threadgroup of 1,024 threads, 5 values each, kept in registers | 36.01 |
+| `q35_dense_pair_f16`: both projections in one dispatch, ten SIMD groups to a product | 36.44 |
+| All three | 33.33 |
+
+- **The product.** Timed alone over the real weights, the kernel of the last section read Q4_K at 472 GB/s (32.1 ms for
+  a token's 417 products), not the 500 GB/s of its prototype; the same arithmetic in another shape of code. With eight
+  packed bytes to a lane it reads 515 GB/s (30.0 ms), as much as the Q6_K path (513 to 527 GB/s). Kernels that only
+  load, with the same dispatch, reach 504 GB/s at 4 bytes a lane and 511 GB/s at 8, so about 85% of the rating is what
+  this pattern of loads gets. A lane's sum now runs over other weights than before, so results differ in the last
+  bit of a half.
+- **The norm** adds the residual and normalizes one token: 16 us a call to 6 us, 129 calls a token. The dense engine's
+  kernel is unchanged; only this engine's decode uses the new one.
+- **The projections** take 1 us a layer instead of 22 us. A batch gains nothing from the kernel (a 5,555-token prefill
+  ran at 537 to 558 tok/s with it, a disturbed third run aside, and 549 to 571 without), so prefill keeps
+  `q35_dense_f16`.
+- **The argmax.** A sampling build draws from the logits on the CPU and never read the GPU's argmax; leaving it out
+  takes 33.7 ms to 33.4 ms. One pass over the logits in the sampler in place of two changed nothing and was not kept.
+
+Greedy output is the same token for token as before on four prompts (128 tokens each, one of them after 1,485 tokens),
+the seven Hugging Face oracles match, and the kernels are checked against NumPy. A sampled reply is again not always
+that of the previous build with the same seed (one of two prompts tried was, one was not).
+
+Of the 33.4 ms a token now, the products are about 31 ms, which is near what their loads allow, so little is left
+at short context. Other work on the Mac shows in these figures: with OneDrive and Spotlight indexing (a load average
+of 8) the same runs took 37 to 52 ms a token.
+
+### Qwen3.8 decode attention over a long cache (Q4_K_M, 512K YaRN profile)
+
+With a long context the cache is most of what a token reads, and `q35_attention_split_6_8` read it at 258 GB/s
+however many ranges it was given (the table two sections up): it kept an online softmax in every lane for every
+position, which for each of the six query heads of a key-value head is a reduction over the SIMD group, two
+exponentials and the rescaling of eight accumulators. The kernel now walks its range in tiles of 256 positions, in
+three phases a tile: the scores, with a SIMD group to a position, a lane to 8 dimensions and the six queries in
+registers; then each head's running maximum and the weights exp(s - m), with a thread to a position, so that a weight
+costs one exponential and not one in each of 32 lanes; then the values, with a thread to a dimension, four positions
+to a step against the six rows of weights in threadgroup memory. `q35_attention_merge` gives a head a threadgroup of
+256 threads (a thread to a range for the weights, then a thread to a dimension) where one SIMD group walked the ranges
+with an exponential in every lane. `q35_attention`, which gave a (token, head) one threadgroup over the whole cache,
+is gone: every decoded token goes by ranges.
+
+The 16 attention layers of one token over a random cache, the kernel and the merge alone:
+
+| Positions | Before | After |
+| ---: | ---: | ---: |
+| 27,182 | 8.6 ms, 207 GB/s | 4.4 ms, 407 GB/s |
+| 131,072 | 35.6 ms, 242 GB/s | 18.0 ms, 476 GB/s |
+| 524,288 | 133.1 ms, 258 GB/s | 70.4 ms, 488 GB/s |
+
+Over a long cache both passes are bound by memory, as the weight products are: with the arithmetic of one head in
+place of six a token took 70.4 ms where it took 72.4 ms, a quarter of the threadgroups still read 411 GB/s, and the
+pass over the keys alone reads 477 GB/s and the one over the values 464 GB/s (measured on the first form of the
+kernel, which reads as fast as this one).
+
+Decoding, default sampling, three runs each in turn. The first two rows are fresh prompts (64 and 32 tokens
+generated); the others resume a session that was prefilled once (96 tokens generated). The percentages count the
+cache with the weights and the state: 15.7 GB and 64 KiB a position.
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 tokens | 29.9 tok/s (33.5 ms), 76% | 30.0 tok/s (33.4 ms), 77% |
+| 1,485 tokens | 28.2 tok/s (35.4 ms), 73% | 29.5 tok/s (33.9 ms), 76% |
+| 1.6K tokens | 28.4 tok/s (35.2 ms), 73% | 29.6 tok/s (33.8 ms), 76% |
+| 6.1K tokens | 27.3 tok/s (36.6 ms), 72% | 29.0 tok/s (34.5 ms), 76% |
+| 26.6K tokens | 23.9 tok/s (41.9 ms), 68% | 26.4 tok/s (37.8 ms), 75% |
+| 121K tokens | 15.1 tok/s (66.4 ms), 58% | 19.8 tok/s (50.5 ms), 76% |
+
+At 512K positions the attention would be 70 ms of a token of about 103 ms: 9.7 tok/s and 79%, which is not measured
+in the engine (prefilling 512K tokens takes hours).
+
+What the attention costs a token in the engine, as the time of a token against the same run with the attention kernels
+skipped (greedy build, 96 tokens, the two run in turn four or five times, the median of the differences; the kernel as
+it was then, the same but for how its lane values are written):
+
+| Context | Before | After |
+| --- | ---: | ---: |
+| 65 to 160 tokens | 0.23 to 0.30 ms | 0.05 to 0.26 ms |
+| 1.6K tokens | 1.59 ms | 0.31 to 0.46 ms |
+| 6.1K tokens | 3.10 ms | 0.99 ms |
+| 26.5K tokens | 8.38 ms | 4.33 ms |
+
+**Ranges.** Short of a tile, more ranges are more threadgroups to start than their shorter walks repay: at 1.6K tokens
+16, 32, 64 and 128 ranges cost 0.46, 0.55, 0.80 and 0.80 ms a token (8, 12, 16 and 24 ranges, another time: 0.55,
+0.33, 0.31 and 0.25 ms), and at 6.1K tokens 25 ranges of a tile cost 0.99 ms where 32, 64 and 128 shorter ones cost
+1.29, 1.35 and 1.44 ms. So a token gets 16 ranges until a range fills a tile, then ranges of one tile up to 128 of
+them, then of more tiles. Past 128 ranges nothing changes, and under the old merge more ranges cost more.
+
+Against the policy before it (a range to 16 positions up to 64 ranges, then 64 longer ones), each commit built from a
+clean export (the rows in [BENCHMARK.md](BENCHMARK.md)), this one saves 0.2 ms a token at 1.5K tokens (16 ranges of
+96 positions for 62 of 24) and 0.2 ms at 121K tokens (119 ranges of four tiles for 64 of 1,896 positions), and it
+costs 0.1 to 0.2 ms (0.3 to 0.5%) at 26.5K tokens: 104 ranges of one tile for 64 of 416 positions, which were the
+faster in five of six paired runs.
+
+**What was not kept.**
+
+- Scores with a thread to a position (the queries staged as float in threadgroup memory, no reduction at all) read
+  as fast at 131K positions and more and cost 0.15 to 0.25 ms a token less at 6K to 26K, but a thread then walks all
+  256 dimensions however few positions its tile has: 0.41 ms a token at 65 to 160 tokens, more than the old kernel.
+- Tiles of 512 or 1,024 positions (two or four positions to a thread): 71.5 and 74.9 ms at 524,288 positions against
+  71.2 ms, and slower below.
+- The lane's values as arrays of floats, loaded and multiplied one at a time: 404 GB/s against 487 GB/s. Four heads to
+  a reduction, written as a loop over a vector's components: 369 GB/s (written out by hand: 1% better than a
+  reduction a head, not worth a form for every number of heads). As with the weight product, how a kernel is written
+  decides as much as what it computes, and every form was timed.
+
+**How it was measured.** The standalone timing is right where memory binds, but it shows a short dispatch as faster
+than the engine does (the first form of the kernel: 0.34 ms a token at 65 positions, where the engine spent 0.4 to
+0.9 ms), so the short contexts were decided in the engine, by paired runs with gaps for the Mac to cool. A decode run at a long context no longer
+needs its prefill: a session is prefilled once and its checkpoint written, and each run resumes an APFS clone of the
+session directory (`cp -Rc`), which takes a second where the 121K-token prefill took 14 minutes. The first clone makes
+APFS allocate the sparse cache file in full (32 GiB for this profile, with nothing written), and the session that was
+cloned keeps that until it is removed; a session that is never cloned stays sparse (94 MB at 1.5K tokens).
+
+Greedy output is the same token for token as before at 65 to 6.1K tokens (six prompts, 128 tokens each) and at 121K
+tokens. At 26.6K tokens it parts at the 11th token, where the two candidates were one unit of a half apart (24.2344
+and 24.2188) and are now equal, so that the lower token wins; the largest logit of each step before agrees within
+one such unit. The seven Hugging Face oracles match, and the kernels are checked against NumPy at whole and part
+tiles, ranges of several tiles, empty ranges and the tiny model's sizes.
+
+### Qwen3.8 decode over a long reply: heat, and who else is on the GPU (Q4_K_M, 512K YaRN profile)
+
+The decode figures above are of 32 to 96 tokens on a rested machine, a few seconds each. A reply of thousands of
+tokens is slower, and slower the longer the machine has been generating.
+
+One generation of 3,072 tokens from rest (the backend alone, its output discarded; the context goes from 7.6K to
+10.7K tokens, between the 29.0 tok/s of 6.1K tokens and the 26.4 of 26.6K above), in windows of 10 s:
+
+| Seconds | 10 | 20 | 30 | 40 | 50 | 60 | 70 | 80 | 90 | 100 | 110 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tok/s | 27.4 | 26.8 | 26.0 | 25.6 | 25.5 | 25.1 | 25.1 | 25.0 | 24.9 | 24.2 | 23.5 |
+
+That is 25.2 tok/s over the whole of it. The state is the machine's and not the process's: a new backend started 4 s
+after such a generation decodes a 65-token prompt at 26.4 tok/s, after 60 s of rest at 30.0 and after two minutes more
+at 29.9. Through the gateway to a terminal, replies of 8,192 tokens ran at 23.6, 21.6 and 22.6 tok/s (contexts of 7.8K
+to 33.5K tokens) and one of 17,548 tokens at 21.8 tok/s (13 minutes). The next, begun a minute after that one, was
+22,844 tokens at 18.6 tok/s (20 minutes, 25.4K to 48.2K tokens): it started at 26.2 tok/s, ran at 18.4 from its fifth
+minute to its fourteenth (19.8 while the screen was quiet, the second table below) and at 15.5 in its last, where a
+short run gives about 24.6 (between the rows of 26.5K and 121K tokens). By the accounting of the tables above the
+long replies read 55 to 65% of 614 GB/s, and the standalone generation 67%, where the short runs read 75%.
+
+It is heat. macOS's thermal pressure level (`notifyutil -g com.apple.system.thermalpressurelevel`) was 0 when that last
+reply began and 2 ("heavy") five minutes into it, and 2 to its end, through which the engine went on slowing.
+`pmset -g therm` does not tell: it showed no warning after a generation that had slowed by 14% in two minutes. The Mac
+was on AC power in the Automatic energy mode (`powermode 0` in `pmset -g`); High Power mode was not tried.
+
+**Who else is on the GPU.** The IORegistry keeps the GPU time of every process (`ioreg -r -c IOGPUDeviceUserClient
+-w0`: `accumulatedGPUTime`, in ns, under each `IOUserClientCreator`), and the differences of two readings add up to
+the device's utilization, 98% while a reply is generated. During ten minutes of that reply (31.6K to 41.6K tokens of
+context), as an agent session in a VS Code window stopped and started again, in windows of 10 s:
+
+| On screen | Engine | WindowServer | VS Code | Terminal | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| the reply streaming in Terminal, the VS Code session at work (42 windows) | 75 to 81% | 9 to 11% | 8 to 14% | 0.3% | 17.8 to 18.7 tok/s |
+| the reply streaming in Terminal, VS Code idle (8 windows) | 97 to 98% | 0.3 to 0.5% | 0.0% | 0.3% | 19.8 to 19.9 tok/s |
+
+A terminal that shows the reply costs under 1% of the GPU's time, WindowServer's part included. An editor window that
+animates takes a fifth of the accounted time and 7% of the speed (18.4 against 19.8 tok/s): the engine does a token in
+42 ms of its own accounted time while it shares and in 49 ms when it does not, so what is accounted to the others is
+not all lost to it. The decode figures of the three sections above and their rows in [BENCHMARK.md](BENCHMARK.md)
+were measured from such a session, so a quiet screen should read a few percent higher: the gateway's first short
+replies, with VS Code idle, ran at 30.8 tok/s at 2.5K to 3K tokens of context, where the 1,485-token row has 29.4.
+The two were not measured side by side.
+
+**How it was measured.** With no load of its own: every 10 s the token count of the session that is generating
+(`end_offset` in its `context.meta`), the two readings above and the thermal level. No model was run for the second
+table.
+
+### Qwen3.8 video input
+
+A video is read by the input frontend (AVFoundation decode, Pillow-exact resize, one pair of frames to a group of
+patches) and by the backend as a series of pictures, one for each group, which the vision tower takes as frames of one
+call (each attends only to itself, so a video of any length goes through in batches that fit the tower's 16,384
+patches). A 30-second clip of 640 x 360 at 24 fps (720 frames, 1.7 MB; Q4_K_M, Apple M5 Max): the frontend takes 0.4 s
+to decode it, sample 60 frames at 2 a second, resize and patch them; the prompt is 6,867 tokens (30 groups of 220 pad
+tokens and the times), and the backend prefills it in 14.7 s (468 tok/s, tower included), about what 6.9K tokens of
+text cost (Q4_K_M predecoded prefill is 470 to 600 tok/s), so the tower is a small part of it. The frames' size is
+what the video processor gives: a clip of this length is read at its own size, a longer or larger one is scaled down
+so that all its frames together stay within 24 Mi pixels and none has more than 768 merged patches (at most about
+12,300 pad tokens a video, and about ten tokens of time for each group).

@@ -1,15 +1,19 @@
 # Bare-Metal Multi-Tenant LLM Engine for Apple Silicon UMA
 
-A high-performance, multi-process LLM inference engine written in C and Metal. Engineered specifically for **low-latency sequential execution and frontend-multiplexed orchestration** on Apple Silicon using file-backed shared token histories and Unix Domain Socket (UDS) notifications.
+A high-performance, multi-process LLM inference engine written in C and Metal. Engineered for low-latency sequential
+execution on Apple Silicon using coordinator-managed, one-backend-per-session file-backed token histories and Unix
+Domain Socket (UDS) notifications.
+
+See [RWKV.md](RWKV.md) for the implemented RWKV-7 recurrent-state engine.
 
 ## Architectural Philosophy: Simplicity and Raw Throughput
 
-To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture** with a linear KV cache. The backend keeps one active KV context at a time; each session's token history and context offsets persist for coordinator-managed restart and replay.
+To pursue high memory bandwidth utilization and low latency, this project adopts a **specialized, per-model engine architecture**. Transformer and hybrid engines use a bounded attention cache when their architecture needs one; RWKV uses fixed recurrent state, and pure Mamba has no attention cache. Each session's token history and context offsets persist for coordinator-managed restart and replay.
 
 1. **Shared IPC & Memory Primitives**: UDS carries control notifications; session-specific, memory-mapped token histories carry prompt and generated tokens.
 
 
-2. **Dedicated Backend Engines**: Each model family gets its own bespoke C backend and Metal MSL kernels. There are seven engines; closely related models are builds of one engine with different compile-time dimensions.
+2. **Dedicated Backend Engines**: Each model family gets its own bespoke C backend and Metal MSL kernels. Moirae has nine generation-engine source trees; closely related models are builds of one engine with different compile-time dimensions. MiniLM and TinyRoBERTa are separate auxiliary native processes rather than generation engines.
 
 
 3. **Acceptable Duplication**: We aggressively duplicate C code and Metal shaders between model engines if abstracting them would cost a single microsecond of dispatch overhead or cause suboptimal memory alignment.
@@ -21,15 +25,17 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 * **Zero-Copy Memory Pipeline**: Binds shared mappings directly to Metal GPU buffers (`newBufferWithBytesNoCopy`) on Apple Silicon Unified Memory Architecture (UMA) for zero host-to-device memory transfers.
 
 
-* **Session-Aware Linear Execution (MRU Size 1)**: Tracks one active KV context while persisting token history and absolute position metadata per session.
-* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; the frontend runs each model's own BPE rules (NFC normalization, pre-tokenizer splits and ranked merges, or SentencePiece-style whole-text merging, compiled into the AOT vocabulary) and appends tokens to the session history.
+* **One Backend Per Session**: A backend is bound to one session ID. The coordinator starts or resumes the matching
+  backend; it does not multiplex several sessions through one engine process.
+* **Frontend Tokenization**: Keeps prompt tokenization outside the inference backend; transformer/hybrid generation
+  frontends use Ananke's shared BPE runtime, while RWKV-7 uses the dedicated `ananke_rwkv` sparse-trie tokenizer.
 * **Zero-Allocation AOT Binaries**: Pre-compiled, 16 KB page-aligned (`0x4000`) weight and vocabulary files loaded via `mmap` to avoid runtime parsing and tensor copies.
-* **Precision-Specialized Backends**: Build separate FP16, Q8_0, and Q4_K_M executables, each linked to its matching AOT weight format.
+* **Precision-Specialized Backends**: Transformer engines generally build separate FP16, Q8_0, and Q4_K_M executables; some families instead reuse one backend across weight formats, and the ternary and RWKV engines have their own supported precision sets.
 * **Metal 4 Prefill GEMM**: Use MPP tensor operations for batches of at least 64 tokens when supported; FP16 defaults to direct device-memory weight reads, with staged and legacy fallbacks.
 
 
 * **Multi-Process Isolation**: Input tokenizer, backend engine, and output detokenizer communicate with session metadata and UDS POD notifications.
-* **Framed Transport**: Prompts and replies are framed with ASCII control characters (STX/ETX, ACK/NAK/CAN), so a program can drive a session through pipes; see [PROTOCOL.md](PROTOCOL.md).
+* **Framed Transport**: Prompts and replies are framed with ASCII control characters (STX/ETX, ACK/NAK/CAN), so a program can drive a session through pipes; see [PROTOCOL.md](../ananke/docs/PROTOCOL.md).
 
 
 
@@ -37,15 +43,93 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
-
-* **Current Targets**: the 14 models listed under [Supported models](#supported-models)
-
+* **Current Targets**: the 20 generation profiles listed under [Supported models](#supported-models)
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
+
+### Build prerequisite: Xcode Metal toolchain
+
+Building Moirae requires the full Xcode application and its downloadable
+`MetalToolchain` component; the command-line tools alone do not supply the
+shader compiler and `metallib` linker. Recent Xcode versions can expose a
+`metal` shim while the component payload is absent. If a build reports that the
+Metal compiler is missing:
+
+```bash
+xcodebuild -downloadComponent MetalToolchain
+xcrun --sdk macosx metal --version
+xcrun --sdk macosx --find metallib
+```
+
+Run the same download command again after upgrading Xcode when the tools stop
+launching. The root repository's `make check` includes this prerequisite check.
 
 
 
 ## Supported models
+
+Moirae also provides a separate `all-MiniLM-L6-v2` FP32 Metal embedding
+backend. It is not a text-generation engine and does not use the framed
+generation protocol. Build it with `make minilm`; convert its weights with
+`../ananke/tools/minilm_export/convert_safetensors_aot.py`. The command
+`build/minilm/minilm --weights WEIGHTS --library build/minilm/minilm.metallib`
+reads repeated little-endian frames of a `uint32` token count followed by that
+many `uint32` token IDs (1–256 IDs, each below 30522). Each response is 384
+little-endian FP32 L2-normalized values. EOF ends the process; invalid frames,
+weights, or Metal failures are reported on stderr with a nonzero exit status.
+The AOT header binds the source Safetensors hash and includes a truncated
+SHA-256 checksum of the converted payload.
+Tokenization remains the caller's responsibility. See Moirai's semantic
+search instructions for an integrated example. The backend copies FP32
+weights into a Metal buffer and is not covered by the generation-engine
+zero-copy or quantization claims below.
+
+To run the native parity and protocol tests, set `MOIRAE_MINILM_MODEL` to the
+local model directory and `MOIRAE_MINILM_WEIGHTS` to its converted AOT file,
+then run `tests/test_minilm.py` with the optional Sentence Transformers
+dependencies installed.
+
+Moirai additionally uses `deepset/tinyroberta-squad2` as an optional local
+extractive question-answering model to verify semantic history answers. Moirae
+owns the local asset layout for both auxiliary models. Moirae and Moirai do
+not bundle or commit third-party model weights; review the model cards and
+licenses before using them. Runtime inference loads local tokenizer metadata
+and AOT weights without network access. Build both native inference processes
+and install the converted assets with:
+
+```bash
+make auxiliary_native PYTHON=../.venv/bin/python \
+  AOT_ACCEPT_FLAGS='--accept-license apache-2.0 --accept-license cc-by-4.0'
+make install
+```
+
+MiniLM accepts legacy single-sequence frames and batched frames: a zero count,
+then the batch size (1–16), then that many `(count, token IDs)` records. Batch
+requests use padded Metal dispatch while attention and pooling mask padded
+tokens per sequence. Moirai's native embedder submits indexing batches in one
+request instead of one process round trip per chunk. On the M5 Max development
+machine, one recorded 16-item short-sequence run improved from about 136 to
+177 embeddings/second; that is not a universal speed claim, and long-sequence
+throughput is compute-bound and improves more modestly.
+
+`~/.moirae/bin/tinyroberta/tinyroberta` accepts framed token IDs and writes
+start/end QA logits. It uses the same isolated Metal process pattern as MiniLM. Moirai
+uses these processes for managed-memory embedding and extractive verification;
+it performs tokenizer and span-offset handling but no model forward pass.
+
+For the small auxiliary checkpoints, `aot_install.py` resumes interrupted downloads with HTTP range requests,
+shows byte and tensor progress, verifies every pinned file SHA-256, converts in
+a private `.aot-downloads` cache, atomically installs the AOT and runtime
+tokenizer metadata, and then deletes the downloaded model sources. A failed
+run retains only the cache needed to resume. Review and accept the
+Apache-2.0 and CC-BY-4.0 licenses explicitly as shown above. Without
+`AOT_ACCEPT_FLAGS`, an interactive terminal prompts for each required license;
+non-interactive automation fails without acceptance. Peak temporary disk usage
+still includes the source Safetensors plus the AOT output.
+For the supported sharded Granite-H models, source shards are read tensor by
+tensor over verified ranges and never stored locally. A full Codestral FP16
+stream produced 579 tensors byte-identical to the local conversion and passed
+all five native greedy oracle cases.
 
 | Model | Architecture | Engine (`engines/`) | Build target | Precisions | Context |
 | --- | --- | --- | --- | --- | ---: |
@@ -53,8 +137,11 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 | DeepSeek-R1-Distill-Qwen-32B | dense GQA | `deepseek-r1-distill-qwen-32b` | `deepseek_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 8B | dense GQA | `granite-4.2` | `granite_8b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
+| Granite 4.2 30B Extended | dense GQA, split file-backed K/V | `granite-4.2` | `granite_30b_512k_q4_k_m` | Q4_K_M | 512K managed; 278,528 active |
+| Granite 4.2 30B Extended KIVI-8 G128 | dense GQA, asymmetric 8-bit K/V | `granite-4.2` | `granite_30b_512k_kivi8_g128_q4_k_m` | Q4_K_M | 512K active; 256K managed compaction |
 | DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
 | Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
+| Devstral 2 123B | dense GQA, YaRN | `granite-4.2` | `devstral_123b_all` | Q4_K_M | 64K (build option) |
 | DeepSeek-V2-Lite-Chat | latent attention (MLA), experts | `deepseek-v2-lite-chat` | `deepseek_v2_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Kanana-2 30B | MLA, experts | `kanana-2-30b-a3b` | `kanana_all` | FP16, Q8_0, Q4_K_M | 32K |
 | Granite 4.0 H Small | Mamba 2 + attention, experts | `granite-4.0-h-small` | `granite_h_all` | FP16, Q8_0, Q4_K_M | 131K |
@@ -63,28 +150,112 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 | Jamba v0.1 | Mamba 1 + attention, experts | `granite-4.0-h-small` | `jamba_all` | Q8_0, Q4_K_M | 256K |
 | BitNet b1.58 2B | dense GQA, ternary weights | `bitnet` | `bitnet_all` | ternary | 4K |
 | Falcon3 10B 1.58bit | dense GQA, ternary weights | `bitnet` | `falcon3_all` | ternary | 32K |
+| RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
+| Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
+| Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
+| Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
 [PERFORMANCE.md](PERFORMANCE.md) has the measurements. `make models_all`
-builds every model's binaries.
+builds the default model identities; build Qwen3.5-27B separately with
+`make qwen3_5_v35_all`.
 
-Every model is checked against a reference implementation by comparing
-greedy token IDs. `make test_all_oracles` runs all of them, with every
-precision, and prints one line for each; it needs each model's weights and
-captured references and reports what is missing as skipped. The result is
-decided by each model's most precise build; quantized builds are reported
-for information, since a quantized model is expected to leave an FP16
-reference. The target rebuilds the backends for greedy decoding, so run
-`make models_all` afterwards to get the sampling builds back.
+`make muse_all` builds the text/vision backend, Metal libraries, and session
+frontends under `build/muse-glimmer-1.5-30b/q4_k/`. `make muse_frontends`
+builds just `muse_session_create`, `muse_session_status`,
+`muse_input_frontend`, `muse_output_frontend`, and `muse_shutdown`. The input side emits the official Spark Open
+controls and o200k tokens from `muse_vocab_aot.bin`; the output side consumes
+`assistant to=self` as the normal `<think>` reasoning channel and emits
+`user`/`commentary` text without leaking channel headers. Muse tool recipients
+are exposed to Moirai as bounded `<tool_call>` message boundaries around the
+model's ATEM body, while ordinary text that happens to contain ATEM markup stays
+user-visible. A truncated or failed call is not closed as if it had succeeded.
+Run
+`make test_muse_frontends` for framing, picture, and video sidecar contracts,
+`make test_muse_image_prep` for Muse image/video preprocessing, and
+`make test_muse_forward` for split-K/flash attention and prompt-scoped visual
+feature lifetime.
+
+The backend retains FP16 K/V for both cache classes: the 13 global layers
+grow to 1M positions and the 39 local layers remain 2,048-position rings.
+The GGUF interleaves Q/K projection rows within a head. Local text attention
+rotates adjacent pairs; global attention does not rotate. The vision tower
+restores split halves before the shared vision RoPE and packs each 2x2 merge
+in channel-major order. Update the backend, both Metal libraries and the
+[Ananke projector](../ananke/README.md) together.
+
+Muse restarts from a persistent checkpoint by default. The 13 global K/V
+blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
+names the covered history and holds an immutable snapshot of the 39
+2,048-position sliding rings. The latter is important because a later turn
+overwrites ring slots: the previous marker must remain able to restore its
+own checkpoint after a crash. The backend flushes global rows with explicit
+writes and `fsync`, verifies the model, precision, weights, context, history
+epoch, start offset and token-prefix SHA-256, then renames the marker. A
+mismatch is not fatal; the session history is replayed as before.
+
+A checkpoint is written after a completed reply when at least 8,192 tokens
+have passed since the last one and on a clean stop after 256 new tokens.
+`MOIRAE_MUSE_CHECKPOINT=0` disables it, and
+`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During a resume that
+needs replay, the output transport reports bounded `current/total` token
+progress; Moirai displays it without putting progress into the assistant's
+answer and resets its inactivity deadline on each frame. The persistent
+files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
+policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
+with clean and killed restarts, and exercises an invalid-marker full replay.
+
+With neither `MOIRAE_MUSE_MAX_GEN_TOKENS` nor its `MOIRAE_QWEN_MAX_GEN_TOKENS`
+fallback set, a reply's ceiling defaults to a quarter of the system-imposed
+context limit (1,048,576 positions, so 262,144 tokens); the effective limit
+still keeps any reply inside three quarters of the context and history
+headroom that remains.
+
+`make test_muse_oracle` builds greedy and runs **offline** with NumPy and the
+installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
+`~/.moirae`). It uses temporary sessions and the [captured HF
+references](tests/fixtures/muse/), not a second copy of the model. Run
+`make muse_all` afterwards to restore normal sampling.
+
+- The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
+  EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
+  prefill boundary. Set `MOIRAE_MUSE_PREFILL_CHUNK=64` to stress buffer reuse.
+  Hello and arithmetic use the native template; the other cases submit the
+  captured controls and text through the tokenizer, not a gateway.
+- Every prompt ID must match. A first generation difference is a **near-tie**,
+  not an exact match, only if the native token is in the HF top five and less
+  than 0.25 logits below the winner. The media cases compare 16 generated
+  tokens each and require finite projected features with cosine at least
+  0.995 against the full FP32 CPU vectors. The tool case also requires one
+  ordered pair of tool boundaries, even on a near-tie.
+- Capture: Transformers 5.24.1 `MuseGlimmerForConditionalGeneration`, PyTorch
+  2.15.0, [Meta's trained INT4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4/tree/a40eef960bfbb0afd41ced4ba1fc168f46d968bf)
+  with the [base configuration, tokenizer and processor](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa).
+  The weights were unpacked through BF16, not taken from a separately trained
+  BF16 model. Generation used eager attention, FP16 text and KV, FP32 vision,
+  cached argmax and no dynamic date. The video uses source frames 0, 15, 31
+  and 47 at 24 fps.
+
+Reference coverage differs by model and is documented in each section.
+`make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
+aggregate suite at their configured precisions and reports missing backends,
+weights, or captures as skipped. It does not cover RWKV-7; use
+`make test_rwkv7_oracle` for its native reference checks. The aggregate target
+rebuilds its dependencies for greedy decoding, but Qwen3.5/Qwen3.8's individual
+oracle targets require `SAMPLING=-DMOIRAE_TEMPERATURE=0` explicitly. Rebuild
+the desired sampling configuration afterwards.
 
 ## Directory Structure
 
 The repository is structured to isolate model-specific execution logic while sharing core system primitives.
+The commands below assume the current directory is the Moirae repository and
+Ananke is checked out beside it as `../ananke`.
 
 ```text
  ARCHITECTURE.md          # Architectural specification & session layout
- PROTOCOL.md              # Prompt and reply framing; frames between the processes
+ (PROTOCOL.md and the AOT converters now live in ../ananke)
  PERFORMANCE.md           # Measurements and lessons
  PHASE.md                 # Development roadmap & milestone checklists
  README.md                # Project landing page & per-model instructions
@@ -98,26 +269,29 @@ The repository is structured to isolate model-specific execution logic while sha
      shm_utils.c          # mmap and VM alignment helpers
      uds_client.c, uds_server.c  # Datagram control frames
      qwen_session.c       # Session files
-     moirae_bpe.c         # Tokenizer driven by the AOT vocabulary
+     # Tokenizer runtime is linked from ../ananke/src/ananke_bpe.c
      moirae_sampler.c     # Temperature, top-k, top-p, repetition penalty
      kernels/             # Metal code shared by engines (K-quant decoding)
  engines/                 # Dedicated per-model implementations
-     qwen2.5/             # Qwen 2.5 32B, and the frontends every model uses
+     qwen2.5/             # Qwen 2.5 and shared transformer-family frontends
          frontend/
              input_qwen.c     # Chat templates, tokenization, prompt transport
              output_qwen.c    # Detokenizer and reply framing
          backend/             # Engine and Objective-C Metal bridge
          kernels/             # common/, fp16/, q8_0/, q4_k_m/
      deepseek-r1-distill-qwen-32b/   # DeepSeek-R1-Distill-Qwen-32B
-     granite-4.2/             # Dense GQA: Granite 4.2, R1-Distill-Llama-70B, Qwen 2.5 72B
+     granite-4.2/             # Dense GQA: Granite 4.2, R1-Distill-Llama-70B, Qwen 2.5 72B, Devstral 2 123B
      deepseek-v2-lite-chat/   # MLA + experts
      kanana-2-30b-a3b/        # MLA + experts
      granite-4.0-h-small/     # Mamba: Granite 4.0 H, Codestral, Zamba2, Jamba
      bitnet/                  # Ternary weights: BitNet b1.58, Falcon3 1.58bit
+     qwen3.5/              # Qwen3.5/Qwen3.8 hybrids, vision and checkpoint state
+     rwkv7/                # RWKV-7 recurrent engine and session state
+     minilm/               # MiniLM embedding process
+     tinyroberta/          # TinyRoBERTa evidence process
  tools/                   # Converters to AOT files, quantizer, session tools
      moirae_quantize.c    # FP16 AOT -> Q4_K_M
-     qwen_export/         # Vocabulary converter, reference capture, 32B converters
-     *_export/            # Per-engine weight converters
+     (converters: ../ananke/tools/*_export)
  tests/                   # Verification
      test_greedy_oracle.py    # Every engine against reference token IDs
      test_bpe_tokenizer.py    # Tokenizer against the reference library
@@ -126,15 +300,65 @@ The repository is structured to isolate model-specific execution logic while sha
 
 ```
 
+## Installing under `~/.moirae`
+
+`make install` copies what is already built (it never builds) from
+`build/<model>/...` to `~/.moirae/bin/<model>/...`, next to the AOT weights:
+backends, frontends, session tools and `.metallib` kernels. Backends load their
+kernels from the directory of their own executable, so installed programs run
+from any directory.
+
+```sh
+make qwen_session_create qwen_shutdown qwen_backend_q4_k_m qwen_input_frontend qwen_output_frontend
+make install                # PREFIX defaults to $(HOME)/.moirae
+make uninstall              # removes only those files; weights stay
+```
+
+Use `PREFIX=/some/dir` to install elsewhere (files go under `$(PREFIX)/bin`).
+
+### Moving the tree: `MOIRAE_PATH`
+
+Everything above lives under `~/.moirae`: `bin/` (backends, frontends, AOT weights and vocabularies),
+`models/`, `weights/` and `session/`. Set `MOIRAE_PATH` to an absolute path to use another tree for debugging,
+a sandbox or a test that must not touch the real one. The backends, frontends and session tools, the session
+sockets and state files, the Python and C gateways (`--discover`, `--list-models` and the default
+`session_root`), `make install` (its `PREFIX`) and ananke's `aot_install.py` all read it. A missing parent
+directory is created. An empty value means the default; a value that is not absolute is an error, and is
+never replaced by `~/.moirae`. The gateways start the engines with their own environment, so one setting
+covers them. Unix socket paths are short (104 bytes on macOS), so keep the tree's path short too.
+
+```sh
+MOIRAE_PATH=/tmp/sandbox/moirae make install
+MOIRAE_PATH=/tmp/sandbox/moirae MOIRAI_PATH=/tmp/sandbox/moirai python3 -m moirai --config sandbox.json
+```
+
+`MYTH_OF_ER_HOME` (an absolute path) moves all of the suite's trees at once, as a stand-in for `$HOME`: without
+`MOIRAE_PATH`, the tree is `$MYTH_OF_ER_HOME/.moirae` (`MOIRAE_PATH` wins). It lets the quick start be rehearsed in one
+directory; see [the umbrella quickstart](../QUICKSTART.md). The absolute-path rule in this section is enforced by the
+runtime tools and the umbrella Makefile; this component's standalone Makefile does not validate it.
+
+`MOIRAI_PATH` does the same for Moirai's own records (default `~/.moirai`, with `session/` below it); see
+the Moirai README. A `session_root` or `ownership_root` in a gateway configuration still wins over both.
+
+`MOIRAE_TMP` (default `/tmp`) is where the backends put their one large scratch file, the memory-mapped KV
+cache (`moirae-kv-<session-id>-<random>`, gigabytes), which would otherwise be the one thing a sandbox
+writes outside its tree. It must be absolute too, and is created when missing. Moirai needs no such
+variable: its atomic-write temporary files sit next to their targets, under `MOIRAI_PATH`, and its few
+scratch files follow the standard `TMPDIR`.
+
 ## Quick Start (Qwen Inference)
+
+This section is the standalone developer path for Qwen 2.5. For the current
+end-user suite build (Qwen3.8/3.5, gateway, client and dashboard), start with
+the [umbrella quickstart](../QUICKSTART.md).
 
 The quick start runs the Qwen tokenizer, IPC pipeline, Metal inference backend, and output detokenizer. The backend requires the AOT vocabulary and matching FP16, Q8_0, or Q4_K_M weights.
 
 ### 1. Build Qwen Backends
 
 ```bash
-git clone https://github.com/skypepolus/moirae.git
-cd moirae
+git clone --recurse-submodules https://github.com/skypepolus/myth-of-er.git
+cd myth-of-er/moirae
 make qwen_all
 # Or build either backend independently:
 make qwen_backend_fp16
@@ -164,7 +388,7 @@ Convert the five Q4_K_M GGUF shards (with the `gguf` Python package installed)
 using the existing AOT converter:
 
 ```bash
-python3 tools/qwen_export/convert_weights_aot.py \
+python3 ../ananke/tools/qwen_export/convert_weights_aot.py \
     --inputs "$HOME/Models/downloads/huggingface/Qwen2.5-32B-Instruct/qwen2.5-32b-instruct-q4_k_m-000??-of-00005.gguf" \
     --output ~/.moirae/bin/qwen2.5/32b/q4_k_m/qwen_weights_aot.bin
 ```
@@ -182,13 +406,22 @@ testing. Q8_0 stages dequantized weights by default; set
 `MOIRAE_QWEN_Q8_WEIGHT_STATIONARY=1` to use the experimental 128-token ×
 32-output-column prefill tile.
 `MOIRAE_QWEN_DISABLE_METAL4=1` forces the legacy GEMM path.
-Tiled MPP attention is experimental and opt-in with
-`MOIRAE_QWEN_MPP_ATTENTION=1`; it is used only for prefill batches of at least
+Granite 4.2 uses tiled MPP attention by default for prefill batches of at least
 64 tokens when Metal 4 and its threadgroup-memory requirements are available.
+Set `MOIRAE_QWEN_MPP_ATTENTION=0` to force the legacy SIMD attention path;
+other dense models may opt in with `MOIRAE_QWEN_MPP_ATTENTION=1`.
 Q4_K_M uses the 128-token × 32-output-column MPP tile by default. Set
 `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` to use the 64×64 fallback.
-`MOIRAE_QWEN_MAX_GEN_TOKENS` can cap generated tokens to 1-512 (default 512),
-useful for paired throughput measurements.
+`MOIRAE_QWEN_MAX_GEN_TOKENS` sets a positive 32-bit generation ceiling
+(default 8192). Every backend applying it uses the smaller of that ceiling and
+75% of the remaining model context/history capacity, leaving headroom for tool
+results and the next turn. Set a lower ceiling for paired throughput
+measurements. A model's reasoning counts toward the ceiling, and a reply that
+reaches it ends with `ETB` in place of the model's own end (Moirai's
+`finish: length`), so a long deliberation can use all of it before the answer
+begins. Only the backend reads the variable, from the environment it inherits
+from the process that starts it (a gateway, and whatever started that); RWKV-7
+reads `MOIRAE_RWKV7_MAX_GEN_TOKENS` instead.
 
 ### Session history and context offsets
 
@@ -230,12 +463,12 @@ directory, and removes it on clean exit. A crash can leave a stale link; check
 the target session with `qwen_session_status` before removing it. Existing PID
 links are never overwritten, including when a PID is reused.
 
-Metadata versions 2 and 3 are upgraded automatically when a stopped session is opened.
-Stop all older backend and frontend binaries before upgrading; existing session
-socket files must be removed after their processes stop. Session history and
-offsets are preserved, as are version 3 backend PID and KV-cache recovery data.
-Upgraded sessions are labeled `qwen2.5-32b`; their previous precision is unknown
-until a backend starts successfully.
+Metadata versions 2 and 3 are upgraded to version 4 when a stopped session is
+opened. Stop all older backend and frontend binaries before upgrading; existing
+session socket files must be removed after their processes stop. Session
+history, offsets and recovery data are preserved. Upgraded sessions are
+labeled `qwen2.5-32b`; their previous precision is unknown until a backend
+starts successfully.
 
 Create an empty, unique session before sending prompts. The helper creates the
 session directory and initializes both files, then prints the 16-digit
@@ -265,9 +498,10 @@ For a clean shutdown, stop submitting new prompts and run:
 The backend finishes any in-flight prompt, synchronously flushes its active
 `history.tokens` and `context.meta` mappings with `msync(MS_SYNC)`, then signals
 the output frontend through the session's `output.sock` to flush and exit.
-The command waits for both socket files to be removed. Each backend uses a
-uniquely named `/tmp/moirae-kv-<session-id>-*` file for its 8 GiB KV mapping;
-the file is discarded on clean exit and rebuilt from history on restart.
+The command waits for both socket files to be removed. Most backends use a uniquely named `/tmp/moirae-kv-<session-id>-*` file (under
+`$MOIRAE_TMP` instead, when it is set); the file is discarded on clean exit
+and rebuilt from history on restart. Qwen3.5/3.8 and Muse keep their cache in
+the session directory with a checkpoint instead.
 An abrupt crash or forced termination may leave the temporary file and socket
 files behind: after confirming the corresponding processes have stopped, remove
 those stale files before restarting. Unix socket paths have a platform length
@@ -300,7 +534,7 @@ unchanged.
 Convert the Qwen 2.5 tokenizer into the zero-allocation 16 KB page-aligned AOT binary format:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
     --input models/qwen2.5-32b/tokenizer.json \
     --output ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin \
     --control-tokens-output engines/qwen2.5/frontend/qwen_tokens.c
@@ -343,7 +577,7 @@ of three terminal instances:
 
 The frontends of every model frame prompts and replies with ASCII control
 characters, so a program can drive a session through pipes;
-[PROTOCOL.md](PROTOCOL.md) is the specification. In short:
+[PROTOCOL.md](../ananke/docs/PROTOCOL.md) is the specification. In short:
 
 - **Prompts.** `--prompt "<text>"`, or without it `STX text ETX` on standard
   input: one message, or several after a leading SOH until EOT. Each prompt
@@ -352,9 +586,10 @@ characters, so a program can drive a session through pipes;
 - **Replies.** The output frontend writes STX, the text, then ETX (the model
   ended the reply), ETB (it was cut off) or CAN (the backend failed). The
   end-of-sequence token is not printed. Other control tokens the model
-  generates, such as `<think>`, are written as GS name SUB, or as coloured
-  text when standard output is a terminal (`--color` and `--no-color`
-  override that).
+  generates, such as `<think>`, are written as GS name SUB. For a developer
+  reading a reply in a terminal they are coloured text instead (`--color`
+  forces it, `--no-color` prevents it); programs, the gateways included, always
+  use `--no-color` and the GS form.
 - **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
   `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
   the chat template and allows `GS name SUB` and `US digits SUB`. The output
@@ -377,17 +612,17 @@ Install the export dependencies, build the DeepSeek targets, then convert the
 downloaded checkpoint:
 
 ```bash
-python3 -m pip install -r tools/qwen_export/requirements.txt
+python3 -m pip install -r ../ananke/tools/qwen_export/requirements.txt
 make deepseek_all
 make deepseek_backend_q8_0
 make deepseek_backend_q4_k_m
 
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
     --input ~/.moirae/models/deepseek-r1-distill-qwen-32b/tokenizer.json \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/qwen_vocab_aot.bin \
     --control-tokens-output engines/deepseek-r1-distill-qwen-32b/frontend/deepseek_tokens.c
 
-python3 tools/qwen_export/convert_deepseek_safetensors_aot.py \
+python3 ../ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py \
     --input-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/fp16/qwen_weights_aot.bin
 ```
@@ -408,7 +643,7 @@ For trusted GGUF Q8_0 or Q4_K_M weights, convert the selected file into its
 matching AOT directory and launch the matching backend:
 
 ```bash
-python3 tools/qwen_export/convert_weights_aot.py \
+python3 ../ananke/tools/qwen_export/convert_weights_aot.py \
     --inputs ~/.moirae/models/deepseek-r1-distill-qwen-32b/gguf-q8_0/DeepSeek-R1-Distill-Qwen-32B-Q8_0.gguf \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/q8_0/qwen_weights_aot.bin
 
@@ -421,7 +656,7 @@ Capture Hugging Face greedy oracles, then run the real frontends and backend
 against all of them:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine deepseek-r1 \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine deepseek-r1 \
     --model-dir ~/.moirae/models/deepseek-r1-distill-qwen-32b \
     --output ~/.moirae/bin/deepseek-r1-distill-qwen-32b/oracles/hello.npz \
     --prompt 'Hello' --max-new-tokens 24
@@ -433,7 +668,7 @@ oracles under `~/.moirae/bin/qwen2.5/32b/oracles`). The Qwen FP16 weights
 should be converted from the original Safetensors checkpoint, not from GGUF:
 
 ```bash
-python3 tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
+python3 ../ananke/tools/qwen_export/convert_deepseek_safetensors_aot.py --rms-norm-eps 1e-6 \
     --input-dir ~/.moirae/models/qwen2.5-32b-instruct \
     --output ~/.moirae/bin/qwen2.5/32b/fp16/qwen_weights_aot.bin
 ```
@@ -473,11 +708,18 @@ plain `make` uses them:
 | DeepSeek-V2-Lite-Chat | 0.3 | off | off |
 | Kanana-2 30B | 0.6 | 0.95 | 20 |
 | Granite 4.2 8B and 30B | 1.0 | 0.95 | off |
+| Qwen3.8-27B | 1.0 | 0.95 | 20 |
+| Qwen3.5-27B | 0.6 | 0.95 | 20 |
+| Devstral 2 123B | 0.15 | 1 (off) | 0 (off) |
 | Granite 4.0 H Small | 0 (greedy; its model card recommends no settings) | off | off |
+| Mamba-Codestral | 0 (greedy) | off | off |
+| Zamba2 / Jamba | 0 (greedy through the Granite-H engine) | off | off |
 | BitNet b1.58 2B | 0.6 | 0.9 | off |
 | Falcon3 10B 1.58bit | 0 (greedy; it publishes no settings) | off | off |
+| RWKV-7 | 0 (hard-coded greedy) | N/A | N/A |
 
-Override any of them through `make`; the rest keep their defaults:
+Override any sampler-based value through `make`; the rest keep their defaults.
+RWKV-7 remains hard-coded greedy:
 
 ```sh
 make kanana_all SAMPLING="-DMOIRAE_TEMPERATURE=0.8 -DMOIRAE_SEED=7"
@@ -492,8 +734,11 @@ the same prompt reproduces the same tokens. Changing `SAMPLING` rebuilds the
 backends. Sampling runs on the CPU over the logits and costs under 1% of decode
 speed.
 
-The oracle test targets rebuild the backends greedy, so run `make` again
-afterwards to get the sampling build back. Benchmarks in
+The aggregate `test_all_oracles` target and the older per-model oracle targets
+rebuild their dependencies greedy. The Qwen3.5/Qwen3.8 targets are exceptions:
+run `make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0` or
+`make test_qwen3_5_v35_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`. Rebuild without
+that override afterwards to restore a sampling build. Benchmarks in
 [PERFORMANCE.md](PERFORMANCE.md) were measured with greedy decoding.
 
 `MOIRAE_REPETITION_PENALTY` (1 is off) is applied before temperature, as in
@@ -515,12 +760,12 @@ template (`<BOS>User: …\n\nAssistant:`), and compiles MLA/MoE-specific Metal
 kernels. Convert the selected BF16 checkpoint to FP16 AOT:
 
 ```bash
-python3 -m pip install -r tools/deepseek_v2_export/requirements.txt
-python3 tools/deepseek_v2_export/convert_safetensors_aot.py \
+python3 -m pip install -r ../ananke/tools/deepseek_v2_export/requirements.txt
+python3 ../ananke/tools/deepseek_v2_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/deepseek-v2-lite-chat \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/deepseek_v2_weights_aot.bin
 # Keep V2 controls in its dedicated source instead of overwriting Qwen controls.
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/deepseek-v2-lite-chat/tokenizer.json \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/fp16/qwen_vocab_aot.bin \
   --control-tokens-output engines/deepseek-v2-lite-chat/frontend/deepseek_v2_tokens.c
@@ -534,7 +779,7 @@ one oracle per prompt, then run the real frontends and backend against all of
 them:
 
 ```bash
-python3 tools/deepseek_v2_export/capture_hf_oracle.py \
+python3 ../ananke/tools/deepseek_v2_export/capture_hf_oracle.py \
   --model-dir ~/.moirae/models/deepseek-v2-lite-chat \
   --output ~/.moirae/bin/deepseek-v2-lite-chat/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 16
@@ -574,11 +819,11 @@ message. The weights are under Kakao's Kanana License, not an open-source
 licence; read it before redistributing or deploying.
 
 ```bash
-python3 -m pip install -r tools/kanana_export/requirements.txt
-python3 tools/kanana_export/convert_safetensors_aot.py \
+python3 -m pip install -r ../ananke/tools/kanana_export/requirements.txt
+python3 ../ananke/tools/kanana_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/kanana_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/kanana-2-30b-a3b-instruct/tokenizer.json \
   --output ~/.moirae/bin/kanana-2-30b-a3b/fp16/qwen_vocab_aot.bin \
   --control-tokens-output engines/kanana-2-30b-a3b/frontend/kanana_tokens.c
@@ -600,7 +845,7 @@ DeepSeek-V2 counterparts do.
 Correctness is checked against Hugging Face greedy decoding:
 
 ```bash
-python3 tools/kanana_export/capture_hf_oracle.py \
+python3 ../ananke/tools/kanana_export/capture_hf_oracle.py \
   --model-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -634,10 +879,10 @@ with the reference on all five oracle prompts, and with the card's value it
 does not.
 
 ```bash
-python3 tools/granite_export/convert_safetensors_aot.py --size 8b \
+python3 ../ananke/tools/granite_export/convert_safetensors_aot.py --size 8b \
   --input-dir ~/.moirae/models/granite-4.2-8b \
   --output ~/.moirae/bin/granite-4.2/8b/fp16/qwen_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/granite-4.2-8b/tokenizer.json \
   --output ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.2/frontend/granite_tokens.c
@@ -651,7 +896,8 @@ SESSION_ID=$(./build/granite-4.2/8b/granite_session_create)
 
 For the 30B, replace `8b` with `30b` throughout; both sizes ship the same
 tokenizer, so the vocabulary file and control-token source are identical.
-`make granite_all` builds both sizes. The converter checks the configuration
+`make granite_all` builds both ordinary sizes and both 30B Extended Q4 profiles.
+The converter checks the configuration
 and every tensor before writing. Set `MOIRAE_GRANITE_WEIGHTS` to use a weight
 file elsewhere.
 
@@ -667,7 +913,7 @@ not implemented.
 Correctness is checked against Hugging Face greedy decoding in thinking mode:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine granite \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine granite \
   --model-dir ~/.moirae/models/granite-4.2-8b \
   --output ~/.moirae/bin/granite-4.2/8b/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -677,6 +923,158 @@ make test_granite_8b_oracle    # or test_granite_30b_oracle
 IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. The steps above make FP16;
 see [Q8_0 weights](#q8_0-weights) and [Q4_K_M weights](#q4_k_m-weights) for the others.
+
+### Granite 4.2 8B TransMLA (experimental, 50% K/V cache)
+
+All three improved CARE-E builds keep the **model weights in FP16**. The cache
+format determines how many key and value coordinates fit beside the 128
+FP16 RoPE coordinates. Each row takes 2,048 bytes instead of 4,096: 10 GiB
+at 131,072 tokens across 40 layers instead of 20 GiB. This is the cache
+mapping, not total memory or a claim of 131K retrieval quality.
+
+| Build | Latents per layer/token | RoPE | Cache bytes |
+| --- | ---: | ---: | ---: |
+| `granite_8b_transmla_fp16` | 896 FP16 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int8_fp16` | 1,792 INT8 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int4_fp16` | 1,792 INT4 + 448 FP16 scales | 128 FP16 | 896 + 896 + 256 |
+
+`--improved-care-e` selects K/V ranks by marginal spectral energy and projects
+the original weights onto the calibrated bases without fine-tuning. For INT8,
+each latent channel's calibration peak sets its scale. The converter folds
+the scale into the two projections; the cache stores signed bytes rounded
+and clipped to [-127, 127], with no per-token scales. The INT8 build requires
+its own export, not an FP16-cache AOT or Q8_0 model weights.
+
+The INT4 build **reuses the INT8 profile's normalized FP16 AOT and
+vocabulary**. It quantizes the projection output directly, not already
+rounded INT8 codes. Each group of four consecutive latent coordinates
+stores four signed nibbles and one FP16 scale. Grouping the combined K/V
+row avoids padding when a group straddles an odd K rank. This spends the
+saved bytes on finer scale granularity, not a smaller cache than INT8.
+
+From `moirae`, use a local Granite 8B checkpoint, the ordinary vocabulary,
+the [export dependencies](../ananke/tools/granite_export/requirements-transmla.txt)
+and a representative UTF-8 corpus with at least 16 chunks of 256 tokens:
+
+```bash
+python3 ../ananke/tools/granite_export/convert_transmla_safetensors_aot.py \
+  --input-dir ~/.moirae/models/granite-4.2-8b \
+  --calibration-file calibration.txt \
+  --improved-care-e int8 --stats granite-8b-care-e-int8.json \
+  --output ~/.moirae/bin/granite-4.2/8b-transmla-int8/fp16/qwen_weights_aot.bin
+cp ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
+  ~/.moirae/bin/granite-4.2/8b-transmla-int8/
+make granite_8b_transmla_int8_fp16 granite_8b_transmla_int4_fp16
+make test_granite_8b_transmla_int8_contract test_granite_8b_transmla_int8_kernels
+make test_granite_8b_transmla_int4_contract test_granite_8b_transmla_int4_kernels
+```
+
+For the FP16-cache control use `--improved-care-e fp16` with the
+`8b-transmla` directory and `granite_8b_transmla_fp16`. The original
+ridge-fit CARE-U and CARE-E exports remain available by omitting
+`--improved-care-e` and optionally adding `--care-adaptive-ranks`.
+
+All three use 64-token Metal 4 prefill and a temporary cache. The INT8 and
+INT4 variants are standalone experiments, not gateway defaults. All three
+retrieved the code at 8K and 32K, but none reproduced a full greedy
+continuation. See [measurements and commands](PERFORMANCE.md#granite-42-8b-transmla-experimental-50-kv-cache).
+
+### Granite 4.2 30B Extended (512K managed context)
+
+`granite-4.2-30b-512k-q4_k_m` uses the same 30B checkpoint, tokenizer,
+vocabulary and AOT weights as the ordinary 30B profile. It has a 512K session
+history and compaction budget, but a managed conversation is compacted at
+262,144 tokens. This FP16-cache backend enforces a 278,528-token active ceiling so a live
+summary and one last reply have room before the model session is replaced.
+Its split K and V mappings are 34 GiB each; direct sessions that do not use the
+managed compaction configuration cannot claim a full 512K active prompt.
+
+Build the Q4 profile and install the streamed 30B assets with:
+
+```bash
+make -C moirae moirae_quantize
+~/.moirai/bin/ananke-aot-install granite-4.2-30b-512k-q4_k_m \
+  --precision q4_k_m --accept-license apache-2.0 --prefix ~/.moirae
+make -C moirae granite_30b_512k_q4_k_m
+make -C moirae install
+```
+
+`moirai --discover` gives the installed profile this compaction configuration
+automatically when the shared 30B tokenizer and vocabulary are present. The
+engine's K/V cache is split into separate 34 GiB Metal buffers, so neither
+buffer reaches the device's single-buffer limit. `make
+test_granite_30b_512k_oracle` compares the extended Q4 output token for token
+with the ordinary 30B Q4 build on every installed Granite oracle.
+
+#### KIVI-8 G128 (optional compressed cache)
+
+Select `granite-4.2-30b-512k-kivi8-g128-q4_k_m` for **524,288 active tokens**
+(prompt and generation together). The K/V mapping is **66.03125 GiB**,
+versus 128 GiB for FP16 at the same length. No conversion, calibration or fine-tuning
+is needed if the 30B Q4_K_M assets are already installed. The backend and
+frontends live under `granite-4.2/30b-512k-kivi8-g128`, not the shared
+`granite-4.2/30b` asset directory.
+
+Moirai discovery keeps the managed compaction threshold at **262,144 tokens**
+(50%). At a safe turn or tool boundary, Moirai asks the live session to
+summarize from its in-memory K/V and preserves the canonical history. The
+threshold is not a second engine limit: standalone sessions can use the
+full window, and the backend does not truncate an in-progress reply at 50%.
+
+After RoPE, each key channel is quantized across 128 consecutive positions.
+Each value is quantized across the 128 channels of one head at one position.
+Both store unsigned bytes with an FP16 step and minimum. Unfinished key
+groups and the most recent 128 values stay in FP16. Decode reads compressed
+history directly and includes the current token before evicting any value.
+Quantization is lossy and can change replies.
+
+Prefill expands prior history one layer at a time. New tokens in the same
+prompt attend to each other in FP16, including across chunk boundaries.
+The backend reserves 2 GiB for one layer of K/V and 8 GiB for multi-chunk
+activations in addition to the cache and ordinary engine buffers. The
+dashboard estimates 95.5 GiB including weights. This is more total memory
+than the smaller active window of the FP16-cache profile.
+
+```bash
+make -C moirae granite_30b_512k_kivi8_g128_q4_k_m
+make -C moirae test_granite_kivi          # Metal vs CPU; no model assets needed
+make -C moirae test_granite_kivi_oracle   # greedy vs Extended using installed 30B oracles
+```
+
+The oracle target builds both backends greedy. Rebuild the sampled targets
+before installing or [measuring decode bandwidth](PERFORMANCE.md#granite-42-30b-extended-kivi-8-g128).
+
+#### Suspending at the prefill boundary
+
+Both 30B Extended backends support an opt-in, one-shot checkpoint. This
+is for separating prefill from decode, not an automatic delay between
+prompts. The ordinary launch and the gateway's turn/idle policies are unchanged.
+
+1. Start `granite_output_frontend` and `q4_k_m/granite_backend` for the
+   same `--session-id` as usual, adding `--suspend-after-prefill` to the
+   backend. Submit the prompt **once**. After prefill the backend saves the
+   pending first token, sampler position, generation cap and live K/V
+   prefixes, then both processes exit without emitting a reply.
+2. After the desired idle period, start the output frontend again. Run
+   the same backend with `--session-id ID --resume-prefill` instead. It
+   restores the saved state and starts decoding without another submission.
+   Add `--shutdown-on-complete` to exit after this reply.
+
+The backend writes a compact `<session>/attention.kv` atomically, not the
+entire sparse mapping. It includes the FP16 residual rings for KIVI.
+Restore checks the session, history, model, precision, local weights file
+identity, sampler configuration and snapshot digest. A missing, stale or
+damaged checkpoint fails explicitly rather than replaying a prompt or
+silently changing the continuation. Successful replay-free generation
+consumes the checkpoint. While stopped, the file counts against the
+normal `MOIRAE_KV_CACHE_LIMIT_BYTES` eviction policy.
+The active capacity is part of the checkpoint identity. Resume any pending
+278,528-slot KIVI checkpoint with the old build before upgrading to 512K.
+
+`make -C moirae test_granite_checkpoint` compares uninterrupted and restarted
+sampled replies in isolated sessions using the installed Q4_K_M assets,
+then checks for stale, corrupted and already-consumed checkpoints. The
+target builds with seed 21; rebuild with the default sampler before installing.
 
 ## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
 
@@ -693,11 +1091,11 @@ Its FP16 weights are 141 GB, more than this machine's memory, so FP16 is only
 an intermediate file for the quantizer:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/deepseek-r1-distill-llama-70b/tokenizer.json \
   --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.2/frontend/r1_llama_tokens.c
-python3 tools/granite_export/convert_large_aot.py --model r1-llama-70b \
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model r1-llama-70b \
   --input-dir ~/.moirae/models/deepseek-r1-distill-llama-70b \
   --output ~/.moirae/bin/deepseek-r1-distill-llama-70b/fp16/qwen_weights_aot.bin
 make moirae_quantize r1_llama_70b_all
@@ -755,7 +1153,7 @@ output unchanged, and the engine is built for that width.
 ```bash
 mkdir -p ~/.moirae/bin/qwen2.5/72b
 cp ~/.moirae/bin/qwen2.5/32b/qwen_vocab_aot.bin ~/.moirae/bin/qwen2.5/72b/
-python3 tools/granite_export/convert_large_aot.py --model qwen-72b \
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model qwen-72b \
   --input-dir ~/.moirae/models/qwen2.5-72b-instruct \
   --output ~/.moirae/bin/qwen2.5/72b/fp16/qwen_weights_aot.bin
 make moirae_quantize qwen_72b_all
@@ -780,6 +1178,201 @@ full (9 tokens through EOS, 24 and 24); Q4_K_M matches two in full and 23 of
 24 tokens on the third, where the reference's margin is 0.25. As for the
 70B, there is no long-prompt reference and no FP16 run of the engine.
 
+## Devstral 2 123B (Q4_K_M, 64K)
+
+`mistralai/Devstral-2-123B-Instruct-2512` (Mistral's "Modified MIT" licence, which withholds the
+rights from companies with over $20 million in monthly revenue) runs on the same dense engine: 88 layers, hidden size 12,288, 96 query heads sharing 8
+key/value heads, MLP width 28,672 and a 131,072-token Tekken vocabulary. It needs two things the
+engine did not have:
+
+- **YaRN RoPE** (factor 64, original context 4,096, beta 4 and 1): pairs 23 and below keep their
+  frequency, pairs 31 and above are divided by 64, those between are blended, and cos and sin are
+  multiplied by 0.1 ln 64 + 1 = 1.4159. The frequencies agree with Transformers'
+  `Ministral3RotaryEmbedding` to 1e-7.
+- **FP8 weights.** The checkpoint stores `F8_E4M3` matrices with one BF16 `weight_scale_inv` each
+  (despite the name it multiplies: weight = FP8 value × scale). The converter dequantizes with it.
+
+```bash
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/devstral-2-123b-instruct-2512/tokenizer.json \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/qwen_vocab_aot.bin \
+  --control-tokens-output engines/granite-4.2/frontend/devstral_tokens.c
+python3 ../ananke/tools/granite_export/convert_large_aot.py --model devstral-123b \
+  --input-dir ~/.moirae/models/devstral-2-123b-instruct-2512 \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/fp16/qwen_weights_aot.bin
+make moirae_quantize devstral_123b_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/devstral-2-123b-instruct-2512/fp16/qwen_weights_aot.bin \
+  --output ~/.moirae/bin/devstral-2-123b-instruct-2512/q4_k_m/qwen_weights_aot.bin
+```
+
+Download the Hugging Face `model-*.safetensors` files (about 125 GB; the `consolidated-*` copy is not
+needed). Conversion takes about four minutes and needs 250 GB of disk for the FP16 intermediate, which
+can be deleted after quantizing (about six minutes). The Q4_K_M file is 74.9 GB (71.4 GiB mapped).
+
+The KV cache is reserved up front and costs 0.34 MiB per token, so the context is a build option:
+the default `DEVSTRAL_123B_CONTEXT=65536` reserves 22 GB, for 94.6 GiB in all on a 128 GB Mac. The
+full 262,144 tokens would need 88 GB of KV cache and does not fit; use
+`make -B devstral_123b_all DEVSTRAL_123B_CONTEXT=...` to change it.
+
+The prompt is `<s>[SYSTEM_PROMPT]…[/SYSTEM_PROMPT][INST]user[/INST]` with the chat template's long
+default system prompt (a coding-agent prompt) unless a system message replaces it. Generation stops
+at `</s>` (2), and the sampling default is the model's temperature 0.15.
+
+Checked against Hugging Face with the FP8 weights dequantized (`--engine devstral`, 20 of 88 layers on
+the GPU and the rest read from disk, about two minutes per token): the 408 prompt tokens and the
+first three generated tokens match. That is all the reference evidence there is: three tokens, one
+prompt, and no long-context reference. The tokenizer (`make test_bpe_tokenizer`, 8,622 texts) and the
+chat template (against the model's own Jinja template) are checked separately.
+
+## Qwen3.8-27B (FP16, Q4_K_M; 16K to 256K, or 512K with YaRN; pictures and videos)
+
+`Qwen/Qwen3.8-27B` has the Qwen3.5 architecture, which the `qwen3.5` engine implements: 64 layers, hidden size 5,120,
+three Gated DeltaNet layers (16 query/key heads and 48 value heads of 128, a 4-tap convolution) to every gated
+full-attention layer (24 query and 4 key/value heads of 256, rotary on 64 of them with the three sections of the
+multimodal rotary embedding 11, 11 and 10, theta 10^7, an output gate), MLP width 17,408 and a 248,320-token vocabulary.
+Only 16 layers keep a KV cache, 64 KiB a token; the DeltaNet state is fixed, while the sparse attention cache grows
+linearly with context length. The sizes are compile-time constants (`include/qwen3_5_config.h`) and the converter checks
+a checkpoint against them.
+
+```bash
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
+  --input ~/.moirae/models/qwen3.8-27b/tokenizer.json \
+  --output ~/.moirae/bin/qwen3.8-27b/qwen_vocab_aot.bin \
+  --control-tokens-output engines/qwen3.5/frontend/qwen3_5_tokens.c
+python3 ../ananke/tools/qwen35_export/convert_safetensors_aot.py \
+  --input-dir ~/.moirae/models/qwen3.8-27b \
+  --output ~/.moirae/bin/qwen3.8-27b/fp16/qwen3_5_weights_aot.bin
+python3 ../ananke/tools/qwen35_export/convert_vision_aot.py \
+  --input-dir ~/.moirae/models/qwen3.8-27b \
+  --output ~/.moirae/bin/qwen3.8-27b/qwen3_5_vision_aot.bin
+make moirae_quantize qwen3_5_all
+./build/moirae_quantize \
+  --input ~/.moirae/bin/qwen3.8-27b/fp16/qwen3_5_weights_aot.bin \
+  --output ~/.moirae/bin/qwen3.8-27b/q4_k_m/qwen3_5_weights_aot.bin
+```
+
+The separately named 512K profile is `qwen3_5_512k_q4_k_m`. It uses the same
+checkpoint, Q4_K_M weights, vocabulary and vision tower, but compiles
+`qwen3.8-27b-512k` with the official static YaRN factor 2, correction range
+14–22, and attention multiplier 1.069314718:
+
+```bash
+make qwen3_5_512k_q4_k_m
+```
+
+Its full-attention KV cache is 32 GiB (64 KiB per token), with about 48 GiB
+worst-case mapped weight/cache/buffer use in Q4_K_M. Qwen3.8's published note
+warns that static YaRN remains active for short requests too, so the ordinary
+256K non-YaRN profile remains the default.
+
+The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
+tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
+Without downloading the 54 GB checkpoint first, `../ananke/build/ananke-aot-install qwen3.8-27b
+--prefix ~/.moirae --precision fp16 --precision q4_k_m --accept-license apache-2.0
+--quantizer build/moirae_quantize` streams and converts the same files with no Python process
+(`~/.moirai/bin/ananke-aot-install` is the installed command)
+(also from the dashboard's Models tab, which shows the license first).
+**The context limit** is fixed when the engine is built, and each precision has its own. The Makefile's shell-native
+calculation (kept in parity with the reference `tools/qwen_context.py`) picks
+the largest of 16K, 32K, 64K, 128K and 256K tokens whose KV cache (64 KiB a token) fits 75% of this Mac's memory beside
+that precision's weights and the engine's other buffers (about 0.75 GiB): on a 128 GB Mac both FP16 and Q4_K_M get 256K,
+on a 64 GB Mac Q4_K_M gets 256K and FP16 16K (it does not fit at all), on a 32 GB Mac Q4_K_M gets 128K. The KV cache is
+a sparse file, so a limit that a conversation does not reach costs nothing. Because the limit is compiled into the
+backend, the session tools and the frontends alike, a precision's tools are built beside its backend
+(`build/qwen3.8-27b/<precision>/qwen3_5_session_create`, `..._input_frontend` and the rest) and installed there; the
+gateways use them in place of the shared set an older install has in `bin/qwen3.8-27b/`, which they still use for a
+precision that has none of its own. The build log prints each limit. `make QWEN35_27B_CONTEXT=65536` sets one for every
+precision and `QWEN35_27B_CONTEXT_fp16`, `_q8_0` or `_q4_k_m` one precision's (the tools are not rebuilt when only the
+limit changes: remove them, or `make -B`). The model's own limit is 262,144: a 204,605-token prompt with a passphrase
+placed early in it was answered correctly, after a prefill of 35 minutes at 99 tok/s (8.8 tok/s decoding), and an
+91,335-token prompt through the gateway took 451 s at 203 tok/s. Sampling defaults are the model's
+`generation_config.json` (temperature 1, top-p 0.95, top-k 20); generation stops at `<|im_end|>` (248046) or
+`<|endoftext|>` (248044).
+
+The 512K profile's binaries and per-precision session tools are under
+`build/qwen3.8-27b-512k/q4_k_m/`; Moirai discovery points them at
+`bin/qwen3.8-27b/q4_k_m/` for weights and at the same model directory for the
+tokenizer and vision assets. Its managed conversation configuration has a
+524,288-token canonical budget and a 262,144-token reserve, so completed
+turns/tool continuations checkpoint at the next safe boundary once usage reaches
+262,144 tokens.
+
+**Checkpoints of a Qwen3.8 session.** A restarted backend used to read the whole history again: 65 s for 22,000
+tokens, about 8 minutes near 64K. Now it keeps what it would rebuild. The KV cache of the attention layers is
+`<session>/attention.kv` (64 KiB a token, the file is sparse), and the state of the Gated DeltaNet layers (151 MB, however
+long the conversation) is written to `<session>/mamba.state`, the file and header (`include/mamba_checkpoint.h`) that the
+hybrid Mamba engines use. The backend writes a checkpoint after a reply once 8,192 tokens have passed since the last
+one (`MOIRAE_HISTORY_CHECKPOINT_TOKENS` sets the number) and when it stops with at least 256 tokens beyond the last. It
+writes the KV rows since the last checkpoint with write calls and `fsync` (the GPU wrote them: msync writes nothing for
+pages that only the GPU touched, and the file stayed empty on disk), then the state, to a temporary file that it renames,
+so a reader sees a whole checkpoint or the old one. A restarted backend that finds both resumes at the tokens they cover
+and prefills only what followed: it checks that the state names this cache (the file's size is that of the build's
+context limit), that the model, precision, weights and context limit are the same, and that the history it covers is
+unchanged (a SHA-256 over it), and otherwise reads the history again as before. Measured on Qwen3.8-27B Q4_K_M: a
+22,068-token conversation resumed in 2.2 s (60 tokens prefilled in 1.3 s) against 65.5 s for a restart without the
+checkpoint, and a checkpoint of 22,068 tokens took 0.18 s to write; the history after a restart that was killed
+before every turn equals that of one backend that served the whole conversation (`make test_qwen3_5_checkpoint`).
+
+For a prompt a coordinator may reject after generation (currently client-owned
+tool output), the input frontend also accepts `--rollback-checkpoint`. The
+backend copies its recurrent state, cursor, image count and sampler state
+immediately before that prompt. `qwen3_5_shutdown --session-id ID --rollback-to
+OFFSET` sends a rollback datagram: the backend restores the in-process
+checkpoint, truncates generated history to `OFFSET`, and stays active. The
+coordinator then resends only that turn with its correction. A rollback that
+crossed a persisted checkpoint invalidates the later `mamba.state`, so the next
+restart falls back to safe history replay rather than trusting it. Prompts that
+add pictures or videos cannot use this shortcut; they take the canonical replay
+fallback. The in-process recurrent-state copy is about 150 MB for Qwen3.8 and is
+allocated only after the coordinator requests a rollback checkpoint.
+
+- **Limits.** A conversation with a picture or a video is not checkpointed (the walk that finds the rotary position of the
+  next token needs the pictures); it is read again as before. Nothing is kept for a session whose context is full.
+- **Disk.** The caches are a backup of what the session's token history can rebuild, so when they take more than
+  `MOIRAE_KV_CACHE_LIMIT_BYTES` (32 GiB by default; 0 for no limit) of disk, at the start of a backend and after each
+  checkpoint, the least recently used ones go first (the cache and the checkpoint, never the session; one that a running
+  backend holds, or that is the session in use, stays), and that session is read again when it next runs
+  (`include/kv_cache_limit.h`, `make test_kv_cache_limit`). The cache file is sparse: about 64 KiB a position on disk
+  (1.3 GiB for 22,000 tokens) in a file that is 16 GiB long. The limit counts the blocks on disk, so a file that a file
+  system allocated ahead of its writes would count as 16 GiB; the backend therefore gives back what lies beyond the
+  positions of its checkpoint (`moirae_kv_release_tail`: a hole is punched in the unused tail of each of the 32 blocks) at
+  each checkpoint and when it resumes, and says so (`Gave back N MiB of the cache file ...`).
+- **Switch.** `MOIRAE_QWEN_CHECKPOINT=0` turns it off: the cache is then a temporary file that goes with the backend.
+
+**Pictures and videos.** The input frontend reads a picture with ImageIO and a video with AVFoundation, resizes like the
+Hugging Face processors do (Pillow's bicubic byte for byte), and the backend runs the vision tower on the patches; see
+`FS name SUB` in [PROTOCOL.md](../ananke/docs/PROTOCOL.md). Prefill and decode speeds are in
+[PERFORMANCE.md](PERFORMANCE.md) (Q4_K_M prefill is 470 to 600 tok/s, decoding 30 tok/s with a short context and 20 at
+121K tokens for the first seconds; as the machine heats, a long reply is 15% slower after two minutes and more than
+a third slower after half an hour).
+
+**Checked against Hugging Face** (`make test_qwen3_5_oracle SAMPLING=-DMOIRAE_TEMPERATURE=0`, FP16, 32 generated tokens each): text prompts in
+English, Korean and code, a picture, and a video all match token for token; the Q4_K_M build follows within the
+quantization's usual drift. Tokenization matches the reference over 8,642 texts (`tests/test_bpe_tokenizer.py`).
+
+**Compatibility notes.**
+
+- The checkpoint's `config.json` says `output_gate_type: "swish"`, but Transformers computes the attention output
+  gate as `sigmoid`, and so does the engine. The weights agree with that: the mean next-token loss on 1,274 tokens of
+  text is 2.39 nats with the sigmoid gate and 13.7 with a swish gate.
+- **Qwen3.5-27B runs on the same engine** (`make qwen3_5_v35_all` builds it into `build/qwen3.5-27b`, so that its
+  vocabulary, vision weights and AOT weights are looked for under `~/.moirae/bin/qwen3.5-27b`). Its published
+  `config.json` has the same dimensions as Qwen3.8's, and its checkpoint converts with the same converters to files of
+  the same size. Against Hugging Face (`make test_qwen3_5_v35_oracle`, oracles in `~/.moirae/bin/qwen3.5-27b/oracles`),
+  all seven cases (text in English, Korean and code, a picture and a video) match token for token in FP16, and in
+  Q4_K_M (one near-tie); use `SAMPLING=-DMOIRAE_TEMPERATURE=0` with the
+  oracle target to force greedy decoding. Its chat template differs from Qwen3.8's: no reasoning-effort line, and an earlier reply keeps
+  its reasoning only after the last user message. The Qwen3.5 build's input frontend renders `--prompt` with its
+  template (`QWEN35_27B_TEMPLATE=2`, the layout in `moirae_chat_templates.h`), which matches the oracles' prompts; the
+  oracles are submitted as raw prompts all the same, and the gateways render the right template for each model
+  (`qwen3.5-27b` in `../ananke/chat_templates.json`). Sampling defaults are its `generation_config.json` (temperature
+  0.6, top-p 0.95, top-k 20).
+- The other Qwen3.5 models are not built in. The smaller dense sizes (0.8B, 2B, 4B, 9B) need their own dimensions and
+  vision towers, and the three mixture-of-experts models (35B-A3B, 122B-A10B, 397B-A17B) need an expert layer, which
+  the engine does not have.
+- A Q8_0 backend builds, but no Q8_0 weights or oracle exist for this model.
+
 ## Granite 4.0 H Small (Mamba2 hybrid; FP16, Q8_0, Q4_K_M; 131K)
 
 `engines/granite-4.0-h-small` is a dedicated engine for
@@ -797,10 +1390,10 @@ layers that is 151 MB per session however long the context is. Only the four
 attention layers keep keys and values, 16 KB per token.
 
 ```bash
-python3 tools/granite_h_export/convert_safetensors_aot.py \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py \
   --input-dir ~/.moirae/models/granite-4.0-h-small \
   --output ~/.moirae/bin/granite-4.0-h-small/fp16/granite_h_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/granite-4.0-h-small/tokenizer.json \
   --output ~/.moirae/bin/granite-4.0-h-small/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/granite_h_tokens.c
@@ -830,7 +1423,7 @@ for comparison with a reference.
 Correctness is checked against Hugging Face greedy decoding:
 
 ```bash
-python3 tools/qwen_export/capture_hf_oracle.py --engine granite-h \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine granite-h \
   --model-dir ~/.moirae/models/granite-4.0-h-small \
   --output ~/.moirae/bin/granite-4.0-h-small/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -855,11 +1448,11 @@ projection. Its Mamba2 layers have Granite's shape except that the B and C
 projections, and the gated norm, are split into 8 groups.
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/mamba-codestral-7b/tokenizer.json \
   --output ~/.moirae/bin/mamba-codestral-7b/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/codestral_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model codestral-mamba \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model codestral-mamba \
   --input-dir ~/.moirae/models/mamba-codestral-7b \
   --output ~/.moirae/bin/mamba-codestral-7b/fp16/granite_h_weights_aot.bin
 make codestral_all
@@ -890,7 +1483,7 @@ itself.
 
 **The tokenizer** is SentencePiece-style rather than byte-level: spaces become
 `▁`, the whole text is merged as one piece, and a character without a token
-becomes the byte tokens of its UTF-8 encoding. `shared/moirae_bpe.c` supports
+becomes the byte tokens of its UTF-8 encoding. `../ananke/src/ananke_bpe.c` supports
 this, including the variants that never or always prepend `▁` (Jamba, Zamba2).
 
 Against that reference (`make test_codestral_oracle`), FP16 and Q8_0 match all
@@ -914,11 +1507,11 @@ Mamba2 layers differ from the others only in size (hidden 3584, 112 heads,
 state 64, 2 groups) and in clamping the step size from below.
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/zamba2-7b-instruct/tokenizer.json \
   --output ~/.moirae/bin/zamba2-7b-instruct/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/zamba2_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model zamba2-7b \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model zamba2-7b \
   --input-dir ~/.moirae/models/zamba2-7b-instruct \
   --output ~/.moirae/bin/zamba2-7b-instruct/fp16/granite_h_weights_aot.bin
 make zamba2_all
@@ -972,11 +1565,11 @@ Its FP16 weights are 103 GB, which this machine cannot run, so FP16 is an
 intermediate for the quantized files:
 
 ```bash
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/jamba-v0.1/tokenizer.json \
   --output ~/.moirae/bin/jamba-v0.1/qwen_vocab_aot.bin \
   --control-tokens-output engines/granite-4.0-h-small/frontend/jamba_tokens.c
-python3 tools/granite_h_export/convert_safetensors_aot.py --model jamba-v0.1 \
+python3 ../ananke/tools/granite_h_export/convert_safetensors_aot.py --model jamba-v0.1 \
   --input-dir ~/.moirae/models/jamba-v0.1 \
   --output ~/.moirae/bin/jamba-v0.1/fp16/granite_h_weights_aot.bin
 make moirae_quantize jamba_all
@@ -1033,10 +1626,10 @@ exact integer arithmetic. A matrix is stored as two bit masks per 32 columns
 product is a sum of popcounts.
 
 ```bash
-python3 tools/bitnet_export/convert_safetensors_aot.py --model bitnet-2b \
+python3 ../ananke/tools/bitnet_export/convert_safetensors_aot.py --model bitnet-2b \
   --input-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/fp16/bitnet_weights_aot.bin
-python3 tools/qwen_export/convert_vocab_aot.py \
+python3 ../ananke/tools/qwen_export/convert_vocab_aot.py \
   --input ~/.moirae/models/bitnet-b1.58-2b-4t/tokenizer.json \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/qwen_vocab_aot.bin \
   --control-tokens-output engines/bitnet/frontend/bitnet_tokens.c
@@ -1068,7 +1661,7 @@ Prompts follow each model's chat template without a system message:
 
 Falcon3's tokenizer splits punctuation runs and then isolates digits *after*
 the byte-level step, so a digit-like byte is split off even inside a
-multi-byte character; `shared/moirae_bpe.c` reproduces this.
+multi-byte character; `../ananke/src/ananke_bpe.c` reproduces this.
 
 Prompts are processed in chunks of up to 128 tokens
 (`MOIRAE_BITNET_PREFILL_CHUNK` lowers it; 1 is token by token) by the same
@@ -1082,7 +1675,7 @@ disabled:
 
 ```bash
 python3 -m pip install accelerate
-python3 tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
+python3 ../ananke/tools/qwen_export/capture_hf_oracle.py --engine bitnet --device cpu \
   --model-dir ~/.moirae/models/bitnet-b1.58-2b-4t \
   --output ~/.moirae/bin/bitnet-b1.58-2b-4t/oracles/hello.npz \
   --prompt 'Hello' --max-new-tokens 24
@@ -1097,16 +1690,16 @@ checkpoint (blocks of 32 values: an FP16 scale and 32 signed bytes):
 
 | Engine | Convert with | Backend | Kept in FP16 |
 | --- | --- | --- | --- |
-| Granite 4.2 8B, 30B | `tools/granite_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.2/<size>/q8_0/granite_backend` | nothing (norm gains are FP32) |
-| Granite 4.0 H Small | `tools/granite_h_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.0-h-small/q8_0/granite_h_backend` | norm gains, expert router (Mamba vectors stay FP32) |
-| Kanana-2 30B | `tools/kanana_export/convert_safetensors_aot.py --precision q8_0` | `build/kanana-2-30b-a3b/q8_0/kanana_backend` | norm gains, KV-B, expert router |
-| DeepSeek-V2-Lite | `tools/deepseek_v2_export/convert_safetensors_aot.py --precision q8_0` | `build/deepseek-v2-lite-chat/q8_0/deepseek_v2_backend` | norm gains, KV-B, expert router |
+| Granite 4.2 8B, 30B | `../ananke/tools/granite_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.2/<size>/q8_0/granite_backend` | nothing (norm gains are FP32) |
+| Granite 4.0 H Small | `../ananke/tools/granite_h_export/convert_safetensors_aot.py --precision q8_0` | `build/granite-4.0-h-small/q8_0/granite_h_backend` | norm gains, expert router (Mamba vectors stay FP32) |
+| Kanana-2 30B | `../ananke/tools/kanana_export/convert_safetensors_aot.py --precision q8_0` | `build/kanana-2-30b-a3b/q8_0/kanana_backend` | norm gains, KV-B, expert router |
+| DeepSeek-V2-Lite | `../ananke/tools/deepseek_v2_export/convert_safetensors_aot.py --precision q8_0` | `build/deepseek-v2-lite-chat/q8_0/deepseek_v2_backend` | norm gains, KV-B, expert router |
 
 Write the output to the model's `q8_0` directory, next to `fp16`, with the same
 file name, for example:
 
 ```bash
-python3 tools/kanana_export/convert_safetensors_aot.py --precision q8_0 \
+python3 ../ananke/tools/kanana_export/convert_safetensors_aot.py --precision q8_0 \
   --input-dir ~/.moirae/models/kanana-2-30b-a3b-instruct \
   --output ~/.moirae/bin/kanana-2-30b-a3b/q8_0/kanana_weights_aot.bin
 make kanana_all
@@ -1141,6 +1734,18 @@ make moirae_quantize kanana_all
 ./build/kanana-2-30b-a3b/q4_k_m/kanana_backend --session-id "$SESSION_ID" &
 ```
 
+Streaming converters can send one or more complete 256-value FP16 blocks on
+standard input and write the corresponding packed blocks without an
+intermediate tensor:
+
+```bash
+./build/moirae_quantize --stream q4_k --values 65536 \
+  < matrix.fp16 > matrix.q4_k
+```
+
+Ananke uses the same shared encoder directly in its native Qwen and Granite
+installers, while its Python converters use this stream mode as a worker.
+
 The output goes in the model's `q4_k_m` directory with the same file name as
 the FP16 file, and each engine has a `q4_k_m` backend next to `fp16` and
 `q8_0` (for Granite 4.2, `build/granite-4.2/<size>/q4_k_m/granite_backend`).
@@ -1166,7 +1771,7 @@ prefill writes each quantized matrix out as FP16 first, as for Q8_0.
 `--as-fp16` makes the quantizer write the quantized values back as FP16, so
 the FP16 backend can serve as a reference for the K-quant kernels.
 
-## Measured Performance
+## Selected historical measurements
 
 On an M5 Max, a 418-token FP16 prefill measured a median of **306.36 tok/s**
 with direct MPP weight reads versus **205.88 tok/s** with staged weights
@@ -1174,7 +1779,9 @@ with direct MPP weight reads versus **205.88 tok/s** with staged weights
 prefill gains of 24% for FP16 and 134% for Q8_0. Recent FP16 decode runs were
 about 7.1–7.3 tok/s; direct MPP reads improve prefill, not decode.
 
-These are exploratory measurements, not hardware-independent guarantees. See
+These are exploratory measurements from the runs described here, not current
+hardware-independent guarantees or a promise that later code has the same
+figures. See
 [PERFORMANCE.md](PERFORMANCE.md) for run details, caveats, and optimization
 priorities.
 
@@ -1183,7 +1790,7 @@ priorities.
 * [ARCHITECTURE.md](ARCHITECTURE.md) — System design, precision variants, and Metal execution paths.
 * [PHASE.md](PHASE.md) — Development roadmap and current performance follow-up.
 * [PERFORMANCE.md](PERFORMANCE.md) — Benchmark results, lessons, and optimization priorities.
-* [PROTOCOL.md](PROTOCOL.md) — Prompt and reply framing, ACK/NAK/CAN, and the frames between the processes.
+* [PROTOCOL.md](../ananke/docs/PROTOCOL.md) — Prompt and reply framing, ACK/NAK/CAN, and the frames between the processes.
 
 
 

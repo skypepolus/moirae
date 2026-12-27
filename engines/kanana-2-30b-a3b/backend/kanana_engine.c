@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdatomic.h>
+#include "moirae_memory.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include "kanana_config.h"
 #include "kanana_metal.h"
 #include "kanana_weights.h"
+#include "moirae_generation_limit.h"
 /* Sampling defaults recommended for Kanana-2. Override with -D; temperature 0 is greedy. */
 #ifndef MOIRAE_TEMPERATURE
 #define MOIRAE_TEMPERATURE 0.6
@@ -190,21 +192,7 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
     void *W = s->weights;
     uint32_t count = (uint32_t)(position + m);
     uint64_t needed = (uint64_t)m * count;
-    if (needed > b->score_capacity || count > b->latent_capacity) {
-        kanana_metal_wait();
-        if (needed > b->score_capacity) {
-            kanana_metal_release(b->scores); kanana_metal_release(b->probabilities);
-            b->scores = kanana_metal_allocate(needed * KANANA_Q_HEADS * sizeof(float));
-            b->probabilities = kanana_metal_allocate(needed * KANANA_Q_HEADS * sizeof(uint16_t));
-            b->score_capacity = b->scores && b->probabilities ? needed : 0;
-        }
-        if (count > b->latent_capacity) {
-            kanana_metal_release(b->latent_t);
-            b->latent_t = kanana_metal_allocate((uint64_t)count * KANANA_KV_LORA_RANK * sizeof(uint16_t));
-            b->latent_capacity = b->latent_t ? count : 0;
-        }
-        if (!b->score_capacity || !b->latent_capacity) return -1;
-    }
+    if (needed > b->score_capacity || count > b->latent_capacity) return -1;
     memcpy(kanana_metal_contents(b->tokens), tokens, (size_t)m * sizeof(uint32_t));
     KananaBatch p = {.position = position, .tokens = m, .count = count};
     if (w->token_embedding.kq) {
@@ -328,6 +316,13 @@ static int allocate_batch(Batch *b) {
         if (!(*all[i] = kanana_metal_allocate(bytes[i]))) return -1;
     /* Room for the largest matrix. */
     if (!(b->stage = kanana_metal_allocate((size_t)KANANA_DENSE_INTERMEDIATE * KANANA_HIDDEN * h))) return -1;
+    /* A chunk never exceeds BATCH_SCORE_BUDGET score rows or KANANA_CONTEXT cached tokens. */
+    b->scores = kanana_metal_allocate((size_t)BATCH_SCORE_BUDGET * KANANA_Q_HEADS * sizeof(float));
+    b->probabilities = kanana_metal_allocate((size_t)BATCH_SCORE_BUDGET * KANANA_Q_HEADS * sizeof(uint16_t));
+    b->latent_t = kanana_metal_allocate((size_t)KANANA_CONTEXT * KANANA_KV_LORA_RANK * sizeof(uint16_t));
+    if (!b->scores || !b->probabilities || !b->latent_t) return -1;
+    b->score_capacity = BATCH_SCORE_BUDGET;
+    b->latent_capacity = KANANA_CONTEXT;
     return 0;
 }
 
@@ -383,9 +378,9 @@ int main(int argc, char **argv) {
     char backend_path[4096], output_path[4096], cache_path[QWEN_SESSION_KV_PATH_SIZE];
     if (qwen_session_backend_socket_path(id, backend_path, sizeof(backend_path)) ||
         qwen_session_output_socket_path(id, output_path, sizeof(output_path))) return 1;
-    const char *home = getenv("HOME"), *override = getenv("MOIRAE_KANANA_WEIGHTS");
-    char default_path[4096];
-    if (!home || snprintf(default_path, sizeof(default_path), "%s/.moirae/bin/kanana-2-30b-a3b/" KANANA_PRECISION "/kanana_weights_aot.bin", home) >= (int)sizeof(default_path)) return 1;
+    const char *override = getenv("MOIRAE_KANANA_WEIGHTS");
+    char default_path[4096], moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0 || snprintf(default_path, sizeof(default_path), "%s/bin/kanana-2-30b-a3b/" KANANA_PRECISION "/kanana_weights_aot.bin", moirae_root) >= (int)sizeof(default_path)) return 1;
     const char *path = override && *override ? override : default_path;
     size_t weight_size; void *weight_map = map_readonly_aot_file(path, &weight_size);
     if (!weight_map) { fprintf(stderr, "[Kanana-2] Cannot mmap FP16 AOT weights: %s\n", path); return 1; }
@@ -439,6 +434,7 @@ int main(int argc, char **argv) {
     /* Batched prefill needs the Metal 4 kernels; tensor dumps follow the per-token path. */
     s.batched = kanana_batched_available() && !s.dump &&
                 !getenv("MOIRAE_KANANA_DISABLE_BATCHED_PREFILL") && allocate_batch(&s.b) == 0;
+    if (moirae_budget_check("Kanana-2", weight_size, cache_bytes + kanana_metal_reserved_bytes()) != 0) return 1;
     /* MOIRAE_KANANA_PREFILL_CHUNK (2..512) shrinks chunks, mainly to test chunk boundaries. */
     uint32_t chunk_limit = BATCH_MAX;
     const char *chunk_env = getenv("MOIRAE_KANANA_PREFILL_CHUNK");
@@ -515,10 +511,17 @@ int main(int argc, char **argv) {
             dump_tensor(&s, "embedding", UINT32_MAX, s.hidden, 2048, sizeof(uint16_t));
             forward(&s, sequence);
         }
-        uint32_t generated = 0, limit = 512, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (limit_env && *limit_env) { char *tail; unsigned long parsed=strtoul(limit_env,&tail,10); if (!*tail && parsed && parsed<=512) limit=(uint32_t)parsed; }
+        if (moirae_parse_generation_limit(limit_env, &limit) != 0) {
+            fprintf(stderr, "[Kanana-2] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; using default %u.\n",
+                    MOIRAE_DEFAULT_GENERATION_LIMIT);
+        }
+        uint64_t capacity = atomic_load(&session.metadata->history_capacity);
+        uint64_t context_remaining = KANANA_CONTEXT > sequence ? KANANA_CONTEXT - sequence : 0;
+        uint64_t history_remaining = capacity > end ? capacity - end : 0;
+        limit = moirae_effective_generation_limit(limit, context_remaining, history_remaining);
         int out = connect_uds(output_path), eos = 0, failed = 0;
         if (out >= 0) {
             UDSControlFrame begin = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = id};

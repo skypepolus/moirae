@@ -42,6 +42,8 @@ typedef struct {
 int gh_metal_init(const char *metallib_path);
 void *gh_metal_bind(void *pointer, size_t length);
 void *gh_metal_allocate(size_t length);
+/* Bytes of Metal buffers created so far; the engine reports it in its budget. */
+uint64_t gh_metal_reserved_bytes(void);
 void *gh_metal_contents(void *buffer);
 void gh_metal_wait(void);
 void gh_metal_release(void *buffer);

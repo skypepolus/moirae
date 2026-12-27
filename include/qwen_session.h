@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <sys/types.h>
+#include "moirae_paths.h"
 #include "qwen_model_config.h"
 
 #define QWEN_SESSION_CONTEXT_LIMIT MOIRAE_CONTEXT_LIMIT
@@ -12,6 +13,8 @@
 #define QWEN_SESSION_DEFAULT_ID UINT64_C(1001)
 #define QWEN_SESSION_METADATA_VERSION 4u
 #define QWEN_SESSION_KV_PATH_SIZE 128
+/* A key/value cache with this file name is kept after a backend exits; see mamba_checkpoint.h. */
+#define QWEN_SESSION_PERSISTENT_KV_NAME "attention.kv"
 #define QWEN_SESSION_MODEL_SIZE 64
 #define QWEN_SESSION_PRECISION_SIZE 32
 #define QWEN_SESSION_MODEL MOIRAE_MODEL_ID
@@ -60,8 +63,13 @@ typedef struct {
     /* Access these fields through session helpers, under metadata flock. */
     uint32_t backend_pid;
     char backend_kv_path[QWEN_SESSION_KV_PATH_SIZE];
-    /* Preserve the trailing padding in the version 3 layout. */
-    uint32_t reserved;
+    /*
+     * Counts history resets of a recurrent session. A reset rewinds the history
+     * to the new prompt once the engine's saved state already covers everything
+     * before it. It occupies the padding of the version 3 layout, which older
+     * writers leave zero, so the metadata version is unchanged.
+     */
+    _Atomic uint32_t history_epoch;
     char model[QWEN_SESSION_MODEL_SIZE];
     char precision[QWEN_SESSION_PRECISION_SIZE];
 } QwenSessionMetadata;

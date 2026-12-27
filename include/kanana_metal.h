@@ -7,6 +7,8 @@
 int kanana_metal_init(const char *metallib_path);
 void *kanana_metal_bind(void *pointer, size_t length);
 void *kanana_metal_allocate(size_t length);
+/* Bytes of Metal buffers created so far; the engine reports it in its budget. */
+uint64_t kanana_metal_reserved_bytes(void);
 void *kanana_metal_contents(void *buffer);
 void kanana_metal_wait(void);
 void kanana_embed(void *, void *, uint64_t, uint32_t);

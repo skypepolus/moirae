@@ -27,11 +27,99 @@ static int remove_session_files(const char* home, uint64_t session_id) {
            rmdir(session_dir) == 0 ? 0 : -1;
 }
 
+/* MOIRAE_PATH moves the whole tree, parents that do not exist yet included, and wins over HOME. */
+static int check_moirae_path(const char* home) {
+    char root[4096], padded[4096], expected[4096], other[4096];
+    snprintf(root, sizeof root, "%s/sandbox/nested/moirae", home);
+    snprintf(padded, sizeof padded, "%s//", root);
+    if (setenv("MOIRAE_PATH", padded, 1) != 0) return fail("could not set MOIRAE_PATH");
+
+    char found[4096];
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, root) != 0)
+        return fail("MOIRAE_PATH was not used as given, without its trailing slashes");
+
+    QwenSession session;
+    uint64_t id = 0;
+    if (qwen_session_create_unique(&id, &session) != 0) return fail("no session under MOIRAE_PATH");
+    qwen_session_close(&session);
+    snprintf(expected, sizeof expected, "%s/session/%016llX/context.meta", root, (unsigned long long)id);
+    snprintf(other, sizeof other, "%s/.moirae", home);
+    struct stat info;
+    if (stat(expected, &info) != 0) return fail("the session is not under MOIRAE_PATH");
+    if (stat(other, &info) == 0) return fail("a session was also made under HOME");
+
+    char socket_path[4096];
+    snprintf(expected, sizeof expected, "%s/session/%016llX/backend.sock", root, (unsigned long long)id);
+    if (qwen_session_backend_socket_path(id, socket_path, sizeof socket_path) != 0 ||
+        strcmp(socket_path, expected) != 0)
+        return fail("the socket path is not under MOIRAE_PATH");
+
+    char command[4200];
+    snprintf(command, sizeof command, "rm -rf '%s/sandbox'", home);
+    if (system(command) != 0) return fail("could not remove the MOIRAE_PATH tree");
+
+    /* A path that is not absolute is refused, and never replaced by the default under HOME. */
+    setenv("MOIRAE_PATH", "relative/moirae", 1);
+    if (moirae_path(found, sizeof found) == 0) return fail("a relative MOIRAE_PATH was accepted");
+    if (qwen_session_create_unique(&id, &session) == 0) return fail("a session was made for a relative MOIRAE_PATH");
+    if (stat(other, &info) == 0) return fail("a relative MOIRAE_PATH fell back to HOME");
+
+    /* Empty is the same as unset. */
+    setenv("MOIRAE_PATH", "", 1);
+    snprintf(expected, sizeof expected, "%s/.moirae", home);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("an empty MOIRAE_PATH did not give $HOME/.moirae");
+    unsetenv("MOIRAE_PATH");
+    return 0;
+}
+
+/* MYTH_OF_ER_HOME stands in for HOME for the suite's tree, loses to MOIRAE_PATH, and is refused when not absolute. */
+static int check_suite_home(const char* home) {
+    char suite[4096], expected[4096], found[4096], real[4096];
+    snprintf(suite, sizeof suite, "%s/suite//", home);
+    setenv("MYTH_OF_ER_HOME", suite, 1);
+    snprintf(expected, sizeof expected, "%s/suite/.moirae", home);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("MYTH_OF_ER_HOME did not give $MYTH_OF_ER_HOME/.moirae");
+
+    QwenSession session;
+    uint64_t id = 0;
+    if (qwen_session_create_unique(&id, &session) != 0) return fail("no session under MYTH_OF_ER_HOME");
+    qwen_session_close(&session);
+    snprintf(expected, sizeof expected, "%s/suite/.moirae/session/%016llX/context.meta", home, (unsigned long long)id);
+    struct stat info;
+    if (stat(expected, &info) != 0) return fail("the session is not under MYTH_OF_ER_HOME");
+    snprintf(real, sizeof real, "%s/.moirae", home);
+    if (stat(real, &info) == 0) return fail("a session was also made under HOME");
+
+    snprintf(expected, sizeof expected, "%s/elsewhere", home);
+    setenv("MOIRAE_PATH", expected, 1);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("MOIRAE_PATH did not win over MYTH_OF_ER_HOME");
+    unsetenv("MOIRAE_PATH");
+
+    setenv("MYTH_OF_ER_HOME", "relative/suite", 1);
+    if (moirae_path(found, sizeof found) == 0) return fail("a relative MYTH_OF_ER_HOME was accepted");
+    if (stat(real, &info) == 0) return fail("a relative MYTH_OF_ER_HOME fell back to HOME");
+
+    setenv("MYTH_OF_ER_HOME", "", 1);
+    snprintf(expected, sizeof expected, "%s/.moirae", home);
+    if (moirae_path(found, sizeof found) != 0 || strcmp(found, expected) != 0)
+        return fail("an empty MYTH_OF_ER_HOME did not give $HOME/.moirae");
+    unsetenv("MYTH_OF_ER_HOME");
+    snprintf(real, sizeof real, "rm -rf '%s/suite'", home);
+    return system(real) == 0 ? 0 : fail("could not remove the MYTH_OF_ER_HOME tree");
+}
+
 int main(void) {
     char home[] = "/tmp/moirae-session-test.XXXXXX";
     if (!mkdtemp(home) || setenv("HOME", home, 1) != 0) {
         return fail("could not create isolated HOME");
     }
+    unsetenv("MOIRAE_PATH");
+    unsetenv("MYTH_OF_ER_HOME");
+    if (check_moirae_path(home) != 0) return 1;
+    if (check_suite_home(home) != 0) return 1;
 
     const uint64_t session_id = UINT64_C(0x0123456789ABCDEF);
     QwenSession writer;

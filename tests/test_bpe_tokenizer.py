@@ -13,6 +13,7 @@ frontend deliberately treats those as plain text in user input.
 import argparse
 import glob
 import json
+import os
 import random
 import subprocess
 import sys
@@ -20,11 +21,12 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, models, normalizers
 
 ROOT = Path(__file__).resolve().parent.parent
+MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 CLI = ROOT / "build" / "bpe_tokenize_cli"
-MAX_BYTES = 12000
+MAX_BYTES = 300000
 
 EDGE_CASES = [
     "Hello", " Hello", "Hello ", "  leading and trailing  ", "a\n\nb", "a\r\nb\r\n", "\n", " \n \n",
@@ -81,10 +83,10 @@ def random_strings(count, seed):
 def file_chunks(seed):
     rng = random.Random(seed)
     paths = [ROOT / name for name in ("README.md", "PERFORMANCE.md", "Makefile")]
-    for pattern in ("shared/*.c", "tools/qwen_export/*.py", "engines/qwen2.5/frontend/*.c",
+    for pattern in ("shared/*.c", "../ananke/tools/qwen_export/*.py", "engines/qwen2.5/frontend/*.c",
                     "engines/deepseek-v2-lite-chat/kernels/*.metal"):
         paths += sorted(ROOT.glob(pattern))
-    paths += [Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/README.md")))]
+    paths += [Path(p) for p in sorted(glob.glob(str(MOIRAE / "models/*/README.md")))]
     chunks = []
     for path in paths:
         try:
@@ -99,6 +101,11 @@ def file_chunks(seed):
     return chunks
 
 
+LONG_SOURCE = "".join(
+    path.read_text(encoding="utf-8", errors="ignore")
+    for pattern in ("src/*.c", "moirai/*.py") for path in sorted(ROOT.parent.joinpath("moirai").glob(pattern)))
+
+
 def corpus():
     texts = EDGE_CASES + [nfd(t) for t in EDGE_CASES] + file_chunks(1) + random_strings(6000, 2)
     return [t for t in texts if t and "\0" not in t and len(t.encode("utf-8")) <= MAX_BYTES]
@@ -108,12 +115,17 @@ def check(tokenizer_path, texts, workdir):
     name = tokenizer_path.parent.name
     vocab = workdir / f"{name}.bin"
     subprocess.run(
-        [sys.executable, ROOT / "tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
+        [sys.executable, ROOT / "../ananke/tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
          "--output", vocab, "--control-tokens-output", workdir / f"{name}_tokens.c"],
         check=True, stdout=subprocess.DEVNULL)
     reference = Tokenizer.from_file(str(tokenizer_path))
     added = [item["content"] for item in json.loads(tokenizer_path.read_text())["added_tokens"]]
     texts = [t for t in texts if not any(token in t for token in added)]
+    # A large file, as a coding client sends: a whole SentencePiece text is one piece, so a tokenizer
+    # that is quadratic in the text takes minutes here.
+    source = "".join(line for line in LONG_SOURCE.splitlines(keepends=True)
+                      if not any(token in line for token in added))
+    texts += [source[:250000]]
     output = subprocess.run([CLI, vocab], input="\0".join(texts).encode("utf-8"),
                             check=True, capture_output=True).stdout.decode().split("\n")
     mismatches = []
@@ -132,20 +144,69 @@ def check(tokenizer_path, texts, workdir):
     return not mismatches
 
 
+def synthetic_sentencepiece(directory):
+    """A small SentencePiece-style tokenizer (byte fallback, U+2581 for spaces) that needs no model files.
+
+    Its alphabet is larger than any lookup that skips entries could survive, so a character whose token
+    the C code fails to find falls back to bytes and the IDs differ from the reference.
+    """
+    alphabet = "\u2581abcdefghijklmnopqrstuvwxyz"
+    merges = [("\u2581", "t"), ("h", "e"), ("\u2581t", "he"), ("o", "n"), ("i", "n"), ("\u2581", "a"), ("q", "u"),
+              ("z", "y"), ("\u2581a", "n"), ("e", "r")]
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2}
+    for byte in range(256):
+        vocab[f"<0x{byte:02X}>"] = len(vocab)
+    for token in list(alphabet) + [left + right for left, right in merges]:
+        vocab.setdefault(token, len(vocab))
+    tokenizer = Tokenizer(models.BPE(vocab, merges, byte_fallback=True, unk_token="<unk>"))
+    tokenizer.normalizer = normalizers.Sequence([normalizers.Prepend("\u2581"), normalizers.Replace(" ", "\u2581")])
+    path = Path(directory) / "synthetic-sentencepiece" / "tokenizer.json"
+    path.parent.mkdir()
+    tokenizer.save(str(path))
+    return path
+
+
+def check_small_buffer(tokenizer_path, workdir):
+    """With a working buffer for about 400 bytes, longer text must fail cleanly and the rest must match."""
+    name = tokenizer_path.parent.name
+    vocab = workdir / f"{name}-small.bin"
+    subprocess.run(
+        [sys.executable, ROOT / "../ananke/tools/qwen_export/convert_vocab_aot.py", "--input", tokenizer_path,
+         "--output", vocab, "--control-tokens-output", workdir / f"{name}_small_tokens.c"],
+        check=True, stdout=subprocess.DEVNULL)
+    reference = Tokenizer.from_file(str(tokenizer_path))
+    texts = ["word " * count for count in (1, 10, 40, 70, 100, 300, 2000)]
+    work = 400 * 130 + 4096
+    output = subprocess.run([CLI, vocab, str(work)], input="\0".join(texts).encode("utf-8"),
+                            capture_output=True)
+    good = output.returncode == 0
+    lines = output.stdout.decode().split("\n")
+    for text, line in zip(texts, lines):
+        expected = reference.encode(text, add_special_tokens=False).ids
+        if len(text) <= 400:
+            good &= line != "ERROR" and [int(v) for v in line.split()] == expected
+        elif len(text) > 450:
+            good &= line == "ERROR"
+    print(f"{'PASS' if good else 'FAIL'} {name}: small working buffer")
+    return good
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokenizer", type=Path, action="append",
-                        help="tokenizer.json to test; default: ~/.moirae/models/*/tokenizer.json")
+                        help="tokenizer.json to test; default: $MOIRAE_PATH/models/*/tokenizer.json "
+                             "(~/.moirae/models/*/tokenizer.json)")
     args = parser.parse_args()
     paths = args.tokenizer or [
-        Path(p) for p in sorted(glob.glob(str(Path.home() / ".moirae/models/*/tokenizer.json")))]
-    if not paths:
-        sys.exit("no tokenizer.json found; pass --tokenizer")
+        Path(p) for p in sorted(glob.glob(str(MOIRAE / "models/*/tokenizer.json")))]
     if not CLI.exists():
         sys.exit(f"missing {CLI}; run `make test_bpe_tokenizer`")
     texts = corpus()
     with tempfile.TemporaryDirectory() as workdir:
-        results = [check(path, texts, Path(workdir)) for path in paths]
+        # Always tested, so the SentencePiece path is covered on a machine without the models.
+        synthetic = synthetic_sentencepiece(workdir)
+        results = [check(path, texts, Path(workdir)) for path in [synthetic] + paths]
+        results.append(check_small_buffer(synthetic, Path(workdir)))
     sys.exit(0 if all(results) else 1)
 
 

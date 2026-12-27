@@ -18,6 +18,8 @@ from pathlib import Path
 
 import numpy as np
 
+MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
+
 PROMPTS = [
     "Explain in three sentences why the sky is blue.",
     "Write a Python function that checks whether a string is a palindrome.",
@@ -26,11 +28,11 @@ PROMPTS = [
 ]
 ENGINES = {
     "qwen": ("build/qwen2.5", "qwen", "build/qwen2.5/32b/{p}/qwen_backend",
-             "MOIRAE_QWEN_WEIGHTS", ".moirae/bin/qwen2.5/32b/{p}/qwen_weights_aot.bin"),
+             "MOIRAE_QWEN_WEIGHTS", "bin/qwen2.5/32b/{p}/qwen_weights_aot.bin"),
     "deepseek-r1": ("build/deepseek-r1-distill-qwen-32b", "deepseek",
                     "build/deepseek-r1-distill-qwen-32b/{p}/deepseek_backend",
                     "MOIRAE_DEEPSEEK_WEIGHTS",
-                    ".moirae/bin/deepseek-r1-distill-qwen-32b/{p}/qwen_weights_aot.bin"),
+                    "bin/deepseek-r1-distill-qwen-32b/{p}/qwen_weights_aot.bin"),
 }
 
 
@@ -46,10 +48,10 @@ def run(engine, precision, prompt, max_tokens):
     tools, prefix, backend, weights_env, weights = ENGINES[engine]
     tools = Path(tools)
     env = dict(os.environ, MOIRAE_QWEN_MAX_GEN_TOKENS=str(max_tokens))
-    env[weights_env] = str(Path.home() / weights.format(p=precision))
+    env[weights_env] = str(MOIRAE / weights.format(p=precision))
     session_id = subprocess.run([tools / f"{prefix}_session_create"], check=True,
                                 capture_output=True, text=True).stdout.strip()
-    session = Path.home() / ".moirae" / "session" / session_id
+    session = MOIRAE / "session" / session_id
     output = subprocess.Popen([tools / f"{prefix}_output_frontend", "--session-id", session_id],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     process = None

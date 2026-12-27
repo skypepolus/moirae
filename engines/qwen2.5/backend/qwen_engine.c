@@ -6,6 +6,8 @@
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
 #include "metal_bridge.h"
+#include "moirae_generation_limit.h"
+#include "moirae_memory.h"
 #include "qwen_weights.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
@@ -370,16 +372,13 @@ int main(int argc, char** argv) {
     printf("[Backend] Loaded and compiled all Metal compute pipelines.\n");
 
     // 3. Map AOT Weights File
-    const char* home_dir = getenv("HOME");
-    if (!home_dir) {
-        fprintf(stderr, "[Backend] Fatal: HOME environment variable not set.\n");
-        return 1;
-    }
+    char moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
 
     char default_weights_path[4096];
     int weights_path_length = snprintf(default_weights_path, sizeof(default_weights_path),
-                                       "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
-                                       home_dir, qwen_weight_format);
+                                       "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/%s/qwen_weights_aot.bin",
+                                       moirae_root, qwen_weight_format);
     if (weights_path_length < 0 || (size_t)weights_path_length >= sizeof(default_weights_path)) {
         fprintf(stderr, "[Backend] Default AOT weights path is too long.\n");
         return 1;
@@ -439,6 +438,16 @@ int main(int argc, char** argv) {
     }
     printf("[Backend] Bound %.2f GB Monolithic KV cache to Metal.\n", (double)kv_pool_size / (1024 * 1024 * 1024));
 
+    /* A prompt's token IDs are read where they are, in the session's history file, when it can be bound
+     * as a Metal buffer (whole pages, which a context limit of any normal size gives). Otherwise each
+     * chunk is copied into prompt_ids_buf. */
+    void* history_buffer = NULL;
+    if (session.history_size % (size_t)getpagesize() == 0) {
+        history_buffer = metal_bind_buffer_no_copy(session.tokens, session.history_size);
+    }
+    printf("[Backend] Prompt token IDs are %s.\n",
+           history_buffer ? "read from the session history in place" : "copied for each pre-fill chunk");
+
 	// 5. Allocate Dynamic Activation Buffers in Metal Device Memory
 	fstate.hidden_state     = metal_allocate_buffer(5120 * sizeof(uint16_t));
 	fstate.norm_out         = metal_allocate_buffer(5120 * sizeof(uint16_t));
@@ -455,7 +464,7 @@ int main(int argc, char** argv) {
 	void* out_token_id      = metal_allocate_buffer(sizeof(uint32_t));
 
 	// Batched pre-fill buffers
-	fstate.prompt_ids_buf   = metal_allocate_buffer(MAX_PREFILL_TOKENS * sizeof(uint32_t));
+	fstate.prompt_ids_buf   = history_buffer ? NULL : metal_allocate_buffer(MAX_PREFILL_TOKENS * sizeof(uint32_t));
 	fstate.batched_hidden   = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
 	fstate.batched_norm     = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
 	fstate.batched_q        = metal_allocate_buffer(MAX_PREFILL_TOKENS * 5120 * sizeof(uint16_t));
@@ -471,12 +480,17 @@ int main(int argc, char** argv) {
     if (!fstate.hidden_state || !fstate.norm_out || !fstate.q_buf || !fstate.k_buf ||
         !fstate.v_buf || !fstate.attn_out || !fstate.proj_out || !fstate.gate_buf ||
         !fstate.up_buf || !fstate.mlp_inter || !fstate.down_buf || !logits ||
-        !out_token_id || !fstate.prompt_ids_buf || !fstate.batched_hidden ||
+        !out_token_id || (!history_buffer && !fstate.prompt_ids_buf) || !fstate.batched_hidden ||
         !fstate.batched_norm || !fstate.batched_q || !fstate.batched_k ||
         !fstate.batched_v || !fstate.batched_attn_out || !fstate.batched_proj_out ||
         !fstate.batched_gate || !fstate.batched_up || !fstate.batched_mlp_inter ||
         !fstate.batched_down) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
+        return 1;
+    }
+    if (metal_reserve(MOIRAE_CONTEXT_LIMIT) != 0 ||
+        moirae_budget_check("Backend", weights_size,
+                            kv_pool_size + metal_reserved_bytes()) != 0) {
         return 1;
     }
 
@@ -595,14 +609,20 @@ int main(int argc, char** argv) {
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
                 metal_enable_cpu_weight_pipeline(chunk_tokens);
 #endif
-                uint32_t* prompt_ids =
-                    (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
-                for (uint32_t i = 0; i < chunk_tokens; i++) {
-                    prompt_ids[i] = session.tokens[processed_history_end + i];
+                void* ids_buffer = history_buffer;
+                uint64_t ids_offset = processed_history_end * sizeof(uint32_t);
+                if (!history_buffer) {
+                    uint32_t* prompt_ids =
+                        (uint32_t*)metal_buffer_contents(fstate.prompt_ids_buf);
+                    for (uint32_t i = 0; i < chunk_tokens; i++) {
+                        prompt_ids[i] = session.tokens[processed_history_end + i];
+                    }
+                    ids_buffer = fstate.prompt_ids_buf;
+                    ids_offset = 0;
                 }
 
                 metal_dispatch_embed_batched(fstate.batched_hidden, fstate.mtl_weights_buffer,
-                                             model_weights.token_embd.offset, fstate.prompt_ids_buf,
+                                             model_weights.token_embd.offset, ids_buffer, ids_offset,
                                              chunk_tokens, 5120, model_weights.token_embd.ggml_type);
                 metal_barrier();
                 forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
@@ -647,28 +667,33 @@ int main(int argc, char** argv) {
         double prefill_tok_per_sec =
             prefill_elapsed > 0 ? prefill_token_count / prefill_elapsed : 0.0;
         printf("[Backend] Pre-fill complete: %llu tokens from offset %llu in %.3f s "
-               "(%.2f tok/s | TTFT: %.2f ms)\n",
+               "(%.2f tok/s | TTFT: %.2f ms | context: %u/%u tokens)\n",
                (unsigned long long)prefill_token_count,
                (unsigned long long)prefill_start, prefill_elapsed,
-               prefill_tok_per_sec, prefill_elapsed * 1000.0);
+               prefill_tok_per_sec, prefill_elapsed * 1000.0,
+               current_seq_len, session.metadata->context_limit);
         fflush(stdout);
 
         uint32_t generated_tokens = 0;
-        uint32_t max_gen_tokens = 512;
+        uint32_t max_gen_tokens = 0;
         const char* max_gen_tokens_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (max_gen_tokens_env && max_gen_tokens_env[0]) {
-            char* end = NULL;
-            unsigned long parsed = strtoul(max_gen_tokens_env, &end, 10);
-            if (!end || *end || parsed == 0 || parsed > 512) {
-                fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; expected 1-512.\n");
-                atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
-                                      memory_order_release);
-                release_session_owner(&session, backend_owner);
-                exit_status = 1;
-                goto backend_cleanup;
-            }
-            max_gen_tokens = (uint32_t)parsed;
+        if (moirae_parse_generation_limit(max_gen_tokens_env, &max_gen_tokens) != 0) {
+            fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; "
+                            "expected a positive 32-bit integer.\n");
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
+                                  memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
+        uint64_t history_capacity =
+            atomic_load_explicit(&session.metadata->history_capacity, memory_order_acquire);
+        uint64_t context_remaining = session.metadata->context_limit > current_seq_len
+            ? session.metadata->context_limit - current_seq_len : 0;
+        uint64_t history_remaining = history_capacity > history_end
+            ? history_capacity - history_end : 0;
+        max_gen_tokens = moirae_effective_generation_limit(
+            max_gen_tokens, context_remaining, history_remaining);
 
         int out_sock = connect_uds(output_path);
         if (out_sock < 0) {
@@ -762,8 +787,9 @@ int main(int argc, char** argv) {
         double tok_per_sec = elapsed > 0 ? generated_tokens / elapsed : 0.0;
         double model_size_gb = (double)weights_size / (1024.0 * 1024.0 * 1024.0);
         printf("[Backend] Generation complete: %u tokens in %.3f s (%.2f tok/s | "
-               "~%.1f GB/s DRAM BW)%s\n",
+               "~%.1f GB/s DRAM BW | context: %u/%u tokens)%s\n",
                generated_tokens, elapsed, tok_per_sec, tok_per_sec * model_size_gb,
+               current_seq_len, session.metadata->context_limit,
                final_status == QWEN_SESSION_CONTEXT_FULL ? " [context full]" :
                final_status == QWEN_SESSION_HISTORY_FULL ? " [history storage full]" : "");
         fflush(stdout);

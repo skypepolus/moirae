@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -8,7 +9,41 @@
 int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size);
 void* create_temp_kv_cache(const char* path, size_t size, int* created);
 
+/* MOIRAE_TMP moves the cache files, creating the directory; /tmp is the default; a relative path is refused. */
+static int check_moirae_tmp(void) {
+    char root[] = "/tmp/moirae-kv-test.XXXXXX", wanted[512], path[512], again[512];
+    if (!mkdtemp(root)) return 1;
+    unsetenv("MOIRAE_TMP");
+    if (prepare_temp_kv_cache_path(7, path, sizeof path) != 0 || strncmp(path, "/tmp/moirae-kv-", 15) != 0) {
+        fprintf(stderr, "test_qwen_kv_cache: the default is not /tmp\n");
+        return 1;
+    }
+    snprintf(wanted, sizeof wanted, "%s/nested/cache//", root);
+    setenv("MOIRAE_TMP", wanted, 1);
+    snprintf(wanted, sizeof wanted, "%s/nested/cache/moirae-kv-", root);
+    int created = 0;
+    void* map = NULL;
+    if (prepare_temp_kv_cache_path(7, path, sizeof path) != 0 || strncmp(path, wanted, strlen(wanted)) != 0 ||
+        !(map = create_temp_kv_cache(path, 4096, &created))) {
+        fprintf(stderr, "test_qwen_kv_cache: MOIRAE_TMP was not used\n");
+        return 1;
+    }
+    munmap(map, 4096);
+    unlink(path);
+    setenv("MOIRAE_TMP", "relative/cache", 1);
+    if (prepare_temp_kv_cache_path(7, again, sizeof again) == 0) {
+        fprintf(stderr, "test_qwen_kv_cache: a relative MOIRAE_TMP was accepted\n");
+        return 1;
+    }
+    unsetenv("MOIRAE_TMP");
+    char command[600];
+    snprintf(command, sizeof command, "rm -rf '%s'", root);
+    return system(command) != 0;
+}
+
 int main(void) {
+    if (check_moirae_tmp() != 0) return 1;
+    unsetenv("MOIRAE_TMP");
     char first_path[256], second_path[256];
     size_t size = 16384;
     if (prepare_temp_kv_cache_path(1, first_path, sizeof(first_path)) != 0 ||

@@ -2,15 +2,22 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdint.h>
+#include "moirae_paths.h"
 #include "shm_ipc_protocol.h"
 
 int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size) {
     uint64_t random_value;
     arc4random_buf(&random_value, sizeof(random_value));
-    int n = snprintf(path, path_size, "/tmp/moirae-kv-%016llX-%016llX",
+    char directory[4096];
+    if (moirae_tmp_path(directory, sizeof directory) != 0 || moirae_make_tree(directory) != 0) {
+        fprintf(stderr, "[KV] Cannot use the temporary directory %s.\n", directory);
+        return -1;
+    }
+    int n = snprintf(path, path_size, "%s/moirae-kv-%016llX-%016llX", directory,
                      (unsigned long long)session_id, (unsigned long long)random_value);
     if (n < 0 || (size_t)n >= path_size) {
         fprintf(stderr, "[KV] Temporary cache path is too long.\n");
@@ -32,6 +39,28 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
     }
     *created = 1;
     void* ptr = MAP_FAILED;
+    struct statfs filesystem;
+    if (fstatfs(fd, &filesystem) != 0) {
+        perror("[KV] Failed to inspect temporary cache filesystem");
+        close(fd);
+        unlink(path);
+        *created = 0;
+        return NULL;
+    }
+    const uint64_t free_bytes = filesystem.f_bavail > 0
+        ? (uint64_t)filesystem.f_bavail * (uint64_t)filesystem.f_bsize
+        : 0;
+    const uint64_t disk_margin = (uint64_t)1024 * 1024 * 1024;
+    if (size > UINT64_MAX - disk_margin || free_bytes < (uint64_t)size + disk_margin) {
+        fprintf(stderr,
+                "[KV] Temporary cache needs %.1f GiB plus 1 GiB margin, but its filesystem has %.1f GiB free.\n",
+                (double)size / (1024.0 * 1024.0 * 1024.0),
+                (double)free_bytes / (1024.0 * 1024.0 * 1024.0));
+        close(fd);
+        unlink(path);
+        *created = 0;
+        return NULL;
+    }
     if (ftruncate(fd, (off_t)size) != 0) {
         perror("[KV] Failed to size temporary cache");
     } else {
@@ -39,15 +68,62 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
         if (ptr == MAP_FAILED) perror("[KV] Failed to map temporary cache");
     }
     close(fd);
-    if (ptr == MAP_FAILED) return NULL;
+    if (ptr == MAP_FAILED) {
+        if (*created) {
+            unlink(path);
+            *created = 0;
+        }
+        return NULL;
+    }
+    return ptr;
+}
+
+/*
+ * Maps a key/value cache that outlives the backend. An existing file of exactly
+ * `size` bytes is kept and *reused is set; anything else is replaced by a fresh
+ * zero-filled one. Only the pages a session writes take disk space.
+ */
+void* map_persistent_kv_cache(const char* path, size_t size, int* reused) {
+    if (!path || !reused || size == 0) {
+        fprintf(stderr, "[KV] Invalid persistent cache path or size.\n");
+        return NULL;
+    }
+    *reused = 0;
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        perror("[KV] Failed to open persistent cache");
+        return NULL;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0) {
+        perror("[KV] Failed to inspect persistent cache");
+        close(fd);
+        return NULL;
+    }
+    if ((size_t)info.st_size == size) {
+        *reused = 1;
+    } else if (ftruncate(fd, 0) != 0 || ftruncate(fd, (off_t)size) != 0) {
+        perror("[KV] Failed to size persistent cache");
+        close(fd);
+        return NULL;
+    }
+    void* ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) {
+        perror("[KV] Failed to map persistent cache");
+        return NULL;
+    }
     return ptr;
 }
 
 void* create_shared_memory(const char* name, size_t size, int* fd_out) {
-    int fd = shm_open(name, O_CREAT | O_RDWR, 0666);
+    int fd = shm_open(name, O_CREAT | O_RDWR, 0600);
     if (fd < 0) {
         perror("shm_open failed");
         return NULL;
+    }
+    if (fchmod(fd, 0600) == -1) {
+        fprintf(stderr, "[KV] fchmod failed; shared memory may keep a wider mode\n");
     }
     
     size_t aligned_size = (size + PAGE_SIZE_BYTES - 1) & ~(PAGE_SIZE_BYTES - 1);

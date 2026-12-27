@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "moirae_paths.h"
 #include "kanana_metal.h"
 #include "kanana_config.h"
 
@@ -49,7 +50,8 @@ int kanana_metal_init(const char *path) {
     if (!device) return -1;
     queue = [device newCommandQueue];
     NSError *error = nil;
-    NSString *base = [NSString stringWithUTF8String:path];
+    char resolved[PATH_MAX];
+    NSString *base = [NSString stringWithUTF8String:moirae_resource_path(path, resolved, sizeof resolved)];
     id<MTLLibrary> lib = nil;
     /* The Metal 4 build of the same kernels adds the tensor GEMM used by batched prefill. */
     if ([device supportsFamily:(MTLGPUFamily)5002] && !getenv("MOIRAE_KANANA_DISABLE_METAL4")) {
@@ -80,7 +82,13 @@ int kanana_metal_init(const char *path) {
     return 0;
 }
 void *kanana_metal_bind(void *p, size_t n) { return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n options:MTLResourceStorageModeShared deallocator:nil]; }
-void *kanana_metal_allocate(size_t n) { return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared]; }
+static uint64_t reserved_total;
+uint64_t kanana_metal_reserved_bytes(void) { return reserved_total; }
+void *kanana_metal_allocate(size_t n) {
+    id<MTLBuffer> buffer = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
+    return (__bridge_retained void *)buffer;
+}
 void *kanana_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
 void kanana_metal_release(void *p) { if (p) CFRelease(p); }
 int kanana_batched_available(void) { return batched_available; }

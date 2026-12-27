@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "moirae_paths.h"
 #include "bitnet_metal.h"
 
 static id<MTLDevice> device;
@@ -24,7 +25,8 @@ int bn_metal_init(const char *path) {
     if (!device) return -1;
     queue = [device newCommandQueue];
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path]]
+    char resolved[PATH_MAX];
+    id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:moirae_resource_path(path, resolved, sizeof resolved)]]
                                              error:&error];
     if (!lib) { NSLog(@"[BitNet] Cannot load Metal library: %@", error); return -1; }
     for (int k = 0; k < BN_KERNELS; ++k) {
@@ -43,8 +45,12 @@ void *bn_metal_bind(void *p, size_t n) {
     return (__bridge_retained void *)[device newBufferWithBytesNoCopy:p length:n
                                                               options:MTLResourceStorageModeShared deallocator:nil];
 }
+static uint64_t reserved_total;
+uint64_t bn_metal_reserved_bytes(void) { return reserved_total; }
 void *bn_metal_allocate(size_t n) {
-    return (__bridge_retained void *)[device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
+    return (__bridge_retained void *)buffer;
 }
 void *bn_metal_contents(void *p) { return [(__bridge id<MTLBuffer>)p contents]; }
 

@@ -23,6 +23,8 @@ typedef struct {
     TensorRef wv;               // blk.{i}.attn_v.weight
 	TensorRef bv;          		// blk.{i}.attn_v.bias
     TensorRef wo;               // blk.{i}.attn_output.weight
+    TensorRef wkv_b_k;          // blk.{i}.attn_kv_b_k.weight
+    TensorRef wkv_b_v;          // blk.{i}.attn_kv_b_v.weight
     TensorRef mlp_norm;         // blk.{i}.ffn_norm.weight
     TensorRef w_gate;           // blk.{i}.ffn_gate.weight
     TensorRef w_up;             // blk.{i}.ffn_up.weight
@@ -30,11 +32,12 @@ typedef struct {
 } QwenLayerWeights;
 
 // Complete model weight registry
+#define QWEN_MAX_LAYERS 96
 typedef struct {
     TensorRef        token_embd;   // token_embd.weight
     TensorRef        output_norm;  // output_norm.weight
     TensorRef        lm_head;      // output.weight (or fallback to token_embd)
-    QwenLayerWeights layers[80];  /* the largest model on these engines; most use 64 or fewer */
+    QwenLayerWeights layers[QWEN_MAX_LAYERS];  /* the largest model on these engines (Devstral 2: 88) */
 } QwenModelWeights;
 
 // Metadata parser and offset resolver

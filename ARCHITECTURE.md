@@ -1,20 +1,28 @@
 # High-Performance Bare-Metal LLM Engine for Apple Silicon UMA
 
+This document covers Moirae's engine implementation. The
+[umbrella architecture](https://github.com/skypepolus/myth-of-er/blob/main/ARCHITECTURE.md)
+defines the cross-project boundaries.
 
 
-A multi-process, low-latency LLM inference engine written in C and Metal, designed specifically for rapid sequential execution and frontend-multiplexed orchestration on Apple Silicon (M5 Max, 128 GB UMA, 8 TB NVMe SSD).
+A multi-process, low-latency LLM inference engine written in C and Metal,
+designed for rapid sequential execution on Apple Silicon (M5 Max, 128 GB UMA,
+8 TB NVMe SSD). The coordinator starts one backend per engine session; a
+backend does not multiplex unrelated sessions.
 
 This document describes the design through its first engine, Qwen 2.5 32B.
-The same three-process layout, session files and AOT formats serve every
-later model; the [README](README.md#supported-models) lists them, and
-[PROTOCOL.md](PROTOCOL.md) specifies how prompts and replies are framed and
-what the processes send each other.
+The later generation engines reuse the same three-process layout and session
+IPC, with model-specific AOT formats and state strategies; the
+[README](README.md#supported-models) lists them, and
+[PROTOCOL.md](https://github.com/skypepolus/ananke/blob/main/docs/PROTOCOL.md)
+specifies how prompts and replies are framed and what the processes send each
+other.
 
 ## 1. System Overview
 
 
 
-The engine decouples tokenization, execution, and de-tokenization into distinct processes. UDS POD frames carry control notifications; each session's token history and context metadata are stored in file-backed shared mappings under `~/.moirae/session/<16-hex-session-id>/`. Each session backend uses a temporary file-backed KV mapping for its 32,768-token context.
+The engine decouples tokenization, execution, and de-tokenization into distinct processes. UDS POD frames carry control notifications; each session's token history and context metadata are stored in file-backed shared mappings under `~/.moirae/session/<16-hex-session-id>/`. The Qwen 2.5 engine uses a temporary file-backed KV mapping for its 32,768-token context; checkpoint-capable hybrid engines can instead keep `attention.kv` in the session.
 
 ```text
 +-----------------------------------------------------------------------------------+
@@ -25,12 +33,12 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 |  - Publishes the absolute history offset through a UDS control frame             |
 +-----------------------------------------------------------------------------------+
                                    |
-                                   | UDS Signal (POD Control Frame: < 3 us)
+                                   | UDS Signal (POD Control Frame)
                                    v
 +-----------------------------------------------------------------------------------+
 |                            INFERENCE KERNEL BACKEND                               |
 |  - C Engine + Native Metal Compute Pipelines                                      |
-|  - Binds 16 KB Page-Aligned AOT FP16 or Q8_0 Weights via mmap                     |
+|  - Binds page-aligned AOT weights via mmap                                      |
 |  - Binds temporary file-backed KV cache directly to MTLBuffer (Zero-Copy)          |
 |  - Replays history from metadata start offset into a local, bounded KV context    |
 |  - Stops and records status at the context or history-storage limit               |
@@ -74,7 +82,7 @@ The engine decouples tokenization, execution, and de-tokenization into distinct 
 ### Model Target: Qwen 2.5 32B
 
 * **Parameters**: 32.76 Billion (including untied embeddings)
-* **Precision Builds**: Separate FP16 and Q8_0 backend binaries, selected at link time
+* **Precision Builds**: Separate FP16, Q8_0 and Q4_K_M backend binaries, selected at link time
 * **FP16 Weights**: IEEE 754 FP16 (`half`, exactly 2 bytes per parameter)
 * **Q8_0 Weights**: Block-quantized weights dequantized by the Q8_0 kernels
 * **Layers ($L$)**: 64
@@ -102,27 +110,30 @@ backend configuration.*
 | **Q8_0 Model Weights** | AOT Binary (`mmap`, Read-Only) | **~31 GiB** |
 | **AOT Vocabulary & Trie** | AOT Binary (`mmap`, Read-Only) | **~0.008 GiB** (~8.1 MiB) |
 | **OS & Host Overhead** | System Reserved DRAM | **~11.18 GiB** (~12.0 GB) |
-| **32K KV Cache (FP16)** | POSIX SHM, bound to Metal | **8.00 GiB** (32,768 tokens) |
-| **Total FP16 Footprint** | **Weights + vocabulary + KV + OS allowance** | **~80.22 GiB / 119.20 GiB** |
+| **32K KV Cache (FP16)** | Temporary file-backed `mmap`, bound to Metal | **8.00 GiB** (32,768 tokens) |
+| **Total FP16 Footprint** | **Weights + vocabulary + KV + OS allowance** | **~80.22 GiB** |
 
 ## 3. Key Architectural Innovations
 
 
 ### A. Precision-Specialized Builds and AOT Weights
 
-The Qwen backend is compiled separately for FP16 and Q8_0, with precision-
-specific kernel names and AOT formats selected at link time. The binaries are
-`build/qwen2.5/32b/fp16/qwen_backend` and
-`build/qwen2.5/32b/q8_0/qwen_backend`. Both map their matching AOT weight file;
-the vocabulary AOT file is shared.
+The Qwen backend is compiled separately for FP16, Q8_0 and Q4_K_M, with
+precision-specific kernel providers and AOT formats selected at link time. The
+binaries are under `build/qwen2.5/32b/{fp16,q8_0,q4_k_m}/qwen_backend`. Each
+maps its matching AOT weight file; the vocabulary AOT file is shared.
 
-### B. Zero-Copy POSIX SHM to Metal Buffer Binding
+### B. Zero-copy file-backed mappings into Metal
 
-Rather than moving tensors between host RAM and GPU VRAM, physical memory mapped via `mmap` is bound directly into Metal buffers using `newBufferWithBytesNoCopy`. This bypasses the CPU-to-GPU data bus entirely, maximizing hardware and software synergy:
+Rather than moving tensors between host RAM and GPU VRAM, physical memory
+mapped via `mmap` is bound directly into Metal buffers using
+`newBufferWithBytesNoCopy`. For Qwen 2.5 the KV mapping is a uniquely named
+temporary file, not POSIX shared memory. Apple Silicon unified memory makes
+that host-to-Metal binding zero-copy:
 
 ```c
 // Zero-Copy Binding on Apple Silicon UMA
-id<MTLBuffer> kv_metal_buffer = [device newBufferWithBytesNoCopy:shm_kv_ptr
+id<MTLBuffer> kv_metal_buffer = [device newBufferWithBytesNoCopy:kv_ptr
                                                          length:kv_pool_size_bytes
                                                         options:MTLResourceStorageModeShared
                                                     deallocator:nil]; //
@@ -140,34 +151,47 @@ continues to stage dequantized weights. Set `MOIRAE_QWEN_DISABLE_METAL4=1` to
 force the legacy GEMM path.
 
 The direct-read FP16 path measured a median of 306.36 tokens/s versus 205.88
-tokens/s for staged MPP weights on one 418-token prompt. This is a preliminary
-result, not a universal throughput guarantee. Decode remains bandwidth-bound;
-recent full-run measurements were about 7.1–7.3 tokens/s. See
+tokens/s for staged MPP weights on one 418-token prompt. These are historical,
+run-specific figures, not universal throughput guarantees. Historical decode
+runs were about 7.1–7.3 tokens/s. See
 [PERFORMANCE.md](PERFORMANCE.md) for measurements and caveats.
 
-### D. Session-Aware Linear Execution (MRU Cache Size 1)
+### D. Coordinator-Managed Session Execution
 
-
-
-Each backend serves one session and retains its local KV context between prompts.
-On restart it replays the selected history into a new temporary KV cache.
-
-
-
-### E. Frontend-Orchestrated Multiplexing (Design Goal)
-
-
-
-The input frontend appends tokens to the selected session's history and submits
-a UDS control frame to that session's backend.
+Each backend is bound to one `--session-id`, takes that session's lock, and
+retains its local state between prompts. The coordinator starts or resumes the
+matching backend; session switching is a process-level operation. The input
+frontend appends tokens to that session's history and submits a UDS control
+frame. Qwen3.5/3.8 may resume validated attention/recurrent checkpoints; other
+engines replay the required history.
 
 ### F. Grouped-Query Attention
 
-The Qwen 2.5 32B configuration uses 40 query heads, 8 KV heads, and a head
-dimension of 128. Decode and batched attention use one 32-thread SIMD group per
-query head, with each lane handling four dimensions. This avoids shared-memory
-reductions and per-key threadgroup barriers. The batched kernel still traverses
-visible keys serially; tiled MPP attention is a future optimization.
+The dense Granite 4.2 configurations use 8 KV heads and a head dimension of
+128. Decode uses one 32-thread SIMD group per KV head and four output
+dimensions. Each group reads a V-cache entry once, then applies it to every
+query head in that GQA group before reducing. This avoids re-reading the same
+V head for every Granite query head; other dense engines retain their existing
+per-query-head value path. The legacy batched kernel still traverses visible
+keys serially; Granite 4.2 defaults to the tiled Metal 4 implementation
+`qwen_causal_gqa_batched_metal4` for batches of at least 64 tokens when the
+device supports it. `MOIRAE_QWEN_MPP_ATTENTION=0` forces the legacy path.
+
+### G. Qwen3.8 512K YaRN profile
+
+The Qwen3.5 hybrid engine can be built as a separate
+`qwen3.8-27b-512k` profile without changing the weights. Its static YaRN
+factor is 2, the original context is 262,144 tokens, and the Metal rotary
+kernel blends extrapolation into interpolation over pairs 14–22 with a
+1.069314718 attention multiplier. This is deliberately a separate profile:
+the published configuration warns that static YaRN also affects short prompts,
+so ordinary Qwen3.8 remains plain RoPE.
+
+Only 16 of Qwen3.8's 64 layers keep full-attention K/V state. At 64 KiB/token,
+524,288 tokens reserve 32 GiB in a sparse file-backed mapping; Q4_K_M weights
+and the other buffers bring the worst-case 128 GiB-machine budget to about
+48 GiB. Moirai caps the managed prompt/summary reserve at 262,144 tokens and
+checkpoints a completed turn or tool continuation at that safe boundary.
 
 ## 4. Session History and IPC Protocol
 
@@ -176,8 +200,23 @@ layout and status values are defined in `include/qwen_session.h`; token IDs are
 stored as `uint32_t` values in `history.tokens`. `start_offset` and `end_offset`
 are absolute token indexes, with the end exclusive. The input frontend appends
 at `end_offset`. On a request or restart, the backend replays the selected
-history range beginning at `start_offset`, limited to 32,768 tokens. KV slots
+history range beginning at `start_offset`, limited to the compiled model
+context. KV slots
 are packed from zero while RoPE uses the absolute history position.
+A recurrent engine does not need old tokens to continue: RWKV-7 saves its whole
+state after every reply, so when the history reaches half its capacity the input
+frontend starts it over at offset 0 with the next prompt and increments
+`history_epoch`; the backend keeps the state it has (`RWKV.md`, "History reset").
+A pure Mamba2 model (Mamba-Codestral) does the same once its backend has saved
+`mamba.state`, which the frontend checks before it rewinds (`include/mamba_checkpoint.h`).
+A Qwen3.5/3.8 backend resumes instead: it keeps the KV cache in `attention.kv` and writes its recurrent state to
+`mamba.state` every few thousand tokens and when it stops (README, "Checkpoints of a Qwen3.8 session").
+For coordinator-validated client turns, a Qwen input marked
+`--rollback-checkpoint` asks the backend to hold one in-process pre-prompt copy
+of the recurrent state, cursor and sampler. If validation rejects the reply,
+`UDS_CMD_ROLLBACK` restores that state, truncates `end_offset`, and continues on
+the same backend; a replay is then only the new turn plus the correction. The
+fallback remains a canonical full prompt when the checkpoint is unavailable.
 The atomic owner field packs the current writer role and PID. Input claims it
 while appending; the backend atomically takes it before inference. A coordinator
 recovering a crashed process must clear a stale owner while the backend is
@@ -191,10 +230,11 @@ are stopped. Qwen processes reject histories labeled for another model.
 The backend holds `backend.lock` for its lifetime; status checks use this lock
 for liveness rather than trusting a potentially stale or reused PID. A crash
 can leave the recorded PID and cache path behind. The backend refuses to
-overwrite a remaining stale cache. Versions 2 and 3 metadata are upgraded when
-opened after older session processes are stopped; history, offsets, and version
-3 backend recovery data are preserved. Upgraded histories are labeled
-`qwen2.5-32b` with unknown precision until the next successful backend startup.
+overwrite a remaining stale cache. Metadata versions 2 and 3 are upgraded to
+the current version 4 when opened after older session processes are stopped;
+history, offsets and recovery data are preserved. Upgraded histories are
+labeled `qwen2.5-32b` with unknown precision until the next successful backend
+startup.
 Each running backend also links
 `~/.moirae/session/qwen/32b/<precision>/<pid>` to its session directory. The
 link is removed on clean exit, but can remain after a crash; consult session
@@ -220,8 +260,10 @@ a prompt and notifying the backend.
 any active request finishes, the backend synchronously flushes its active token
 history and metadata mappings with `msync(MS_SYNC)`, then sends the shutdown
 command to the session's output socket. The output frontend flushes its session
-mapping before exiting. The backend deletes its uniquely named `/tmp` KV file
-on clean exit. Crashes can leave stale temporary files and socket paths.
+mapping before exiting. The backend deletes its uniquely named temporary KV
+file on clean exit. The path is under `MOIRAE_TMP` when set and otherwise under
+the system temporary directory. Crashes can leave stale temporary files and
+socket paths.
 
 
 

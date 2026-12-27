@@ -98,22 +98,8 @@ kernel void qwen_embed_q4_k_m_batched(
         qwen_q4_k_weight(row, type, 0, dim, d / 256, (d % 256) / 32, d % 32);
 }
 
-// Scale and minimum for one group, decoded from the 12 packed scale bytes held
-// in registers (three little-endian words) rather than re-read from memory.
-inline uint qwen_q4_k_scale_byte(uint3 packed, uint index) {
-    return (packed[index >> 2] >> ((index & 3) * 8)) & 255u;
-}
-
-inline uint2 qwen_q4_k_scale_min_packed(uint3 packed, uint group) {
-    if (group < 4) {
-        return uint2(qwen_q4_k_scale_byte(packed, group) & 63,
-                     qwen_q4_k_scale_byte(packed, group + 4) & 63);
-    }
-    uint high = qwen_q4_k_scale_byte(packed, group + 4);
-    return uint2((high & 15) | ((qwen_q4_k_scale_byte(packed, group - 4) >> 6) << 4),
-                 (high >> 4) | ((qwen_q4_k_scale_byte(packed, group) >> 6) << 4));
-}
-
+// One token's product. A SIMD group owns a row and takes two blocks a step, 16 lanes
+// to each; a threadgroup is four rows.
 kernel void qwen_gemv_q4_k_m(
     device half* y [[buffer(0)]],
     device const half* x [[buffer(1)]],
@@ -124,45 +110,96 @@ kernel void qwen_gemv_q4_k_m(
     constant uint& has_bias [[buffer(6)]],
     constant uint& type [[buffer(7)]],
     uint tg_row_base [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint simd_id = tid / 32;
-    uint lane = tid % 32;
     uint row = tg_row_base * 4 + simd_id;
     if (row >= N) return;
 
     float lane_accum = 0.0f;
     uint blocks_per_row = K / 256;
+    uint block_offset = lane / 16;
 
     if (type == 12) {
-        // Each lane owns four consecutive packed bytes of one group pair: eight
-        // weights per block from one 4-byte load, with the block's scales and
-        // d/dmin each read once. The per-weight arithmetic is unchanged.
-        uint pair = lane / 8;
-        uint element = (lane % 8) * 4;
+        // Each lane owns eight consecutive packed bytes of one group pair: 16
+        // weights per step from two 4-byte loads, with the block's d/dmin read
+        // once. The per-weight arithmetic is that of the prefill decoder. With
+        // four bytes to a lane and one block a step the kernel read 472 GB/s;
+        // this way it reads 515 GB/s, as much as the Q6_K path below.
+        uint lane16 = lane % 16;
+        uint pair = lane16 / 4;
+        uint element = (lane16 % 4) * 8;
         uint group = pair * 2;
+        bool low = group < 4;
+#if defined(GRANITE_30B_KIVI8_G128)
+        uint shift = (pair & 1u) * 16;
+#else
+        // The lane's two groups never change, so the bytes that hold their 6-bit
+        // scales and minimums sit at fixed offsets: three 16-bit loads and masks
+        // chosen once, instead of picking bytes out of the 12 by a variable index
+        // (which held this kernel to 375 GB/s).
+        uint low_offset = low ? group : group + 4;
+        uint mid_offset = low ? group + 4 : group - 4;
+        uint low_mask = low ? 63u : 15u;
+        uint high_mask = low ? 0u : 0x30u;
+        uint min_shift = low ? 0u : 4u;
+#endif
         device const block_q4_K* row_weights =
             (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
-        for (uint b = 0; b < blocks_per_row; ++b) {
-            device const block_q4_K& block = row_weights[b];
+#if defined(GRANITE_30B_KIVI8_G128)
+        #pragma unroll(4)
+        for (uint index = block_offset; index < blocks_per_row; index += 2) {
+#else
+        for (uint b = 0; b < blocks_per_row; b += 2) {
+            uint index = b + block_offset;
+            if (index >= blocks_per_row) continue;
+#endif
+            device const block_q4_K& block = row_weights[index];
+#if defined(GRANITE_30B_KIVI8_G128)
+            // A 144-byte block keeps its header 16-byte aligned. Unpack both
+            // scales and both minima as four packed bytes before widening.
+            uint4 header = *(device const uint4 *)&block;
+            float2 d_dmin = float2(as_type<half2>(header.x));
+            uint sm = ((header.y >> shift) & 0xffffu) | ((header.z >> shift) << 16);
+            uint h = header.w >> shift;
+            sm = low ? sm & 0x3f3f3f3fu :
+                ((sm >> 2) & 0x30303030u) | (h & 0x0f0fu) | ((h & 0xf0f0u) << 12);
+            float4 scales = d_dmin.xxyy * float4(as_type<uchar4>(sm));
+            uint2 packed = *(device const uint2 *)(block.qs + pair * 32 + element);
+            uint2 a = packed & 0x0f0f0f0fu;
+            // Keep the high nibbles in place and divide their shared scale once.
+            uint2 bq = packed & 0xf0f0f0f0u;
+            scales.y *= 0.0625f;
+            half4 w00 = half4(scales.x * float4(as_type<uchar4>(a.x)) - scales.z);
+            half4 w01 = half4(scales.x * float4(as_type<uchar4>(a.y)) - scales.z);
+            half4 w10 = half4(scales.y * float4(as_type<uchar4>(bq.x)) - scales.w);
+            half4 w11 = half4(scales.y * float4(as_type<uchar4>(bq.y)) - scales.w);
+#else
             float2 d_dmin = float2(*(device const packed_half2*)&block.d);
-            uint3 scales = uint3(*(device const packed_uint3*)block.scales);
-            uint2 scale_min0 = qwen_q4_k_scale_min_packed(scales, group);
-            uint2 scale_min1 = qwen_q4_k_scale_min_packed(scales, group + 1);
-            uint4 packed = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
-            half4 w0 = half4(d_dmin.x * float(scale_min0.x) * float4(packed & 15u) -
-                             d_dmin.y * float(scale_min0.y));
-            half4 w1 = half4(d_dmin.x * float(scale_min1.x) * float4(packed >> 4u) -
-                             d_dmin.y * float(scale_min1.y));
-            uint k = b * 256 + group * 32 + element;
-            float4 x0 = float4(*(device const packed_half4*)(x + k));
-            float4 x1 = float4(*(device const packed_half4*)(x + k + 32));
-            lane_accum += dot(float4(w0), x0) + dot(float4(w1), x1);
+            uint lo = *(device const ushort*)(block.scales + low_offset);
+            uint mid = *(device const ushort*)(block.scales + mid_offset);
+            uint hi = *(device const ushort*)(block.scales + group);
+            uint mins = (low ? mid : lo) >> min_shift;
+            float scale0 = d_dmin.x * float((lo & low_mask) | ((mid >> 2) & high_mask));
+            float min0 = d_dmin.y * float((mins & low_mask) | ((hi >> 2) & high_mask));
+            float scale1 = d_dmin.x * float(((lo >> 8) & low_mask) | ((mid >> 10) & high_mask));
+            float min1 = d_dmin.y * float(((mins >> 8) & low_mask) | ((hi >> 10) & high_mask));
+            uint4 packed0 = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element));
+            uint4 packed1 = uint4(*(device const packed_uchar4*)(block.qs + pair * 32 + element + 4));
+            half4 w00 = half4(scale0 * float4(packed0 & 15u) - min0);
+            half4 w01 = half4(scale0 * float4(packed1 & 15u) - min0);
+            half4 w10 = half4(scale1 * float4(packed0 >> 4u) - min1);
+            half4 w11 = half4(scale1 * float4(packed1 >> 4u) - min1);
+#endif
+            uint k = index * 256 + group * 32 + element;
+            lane_accum += dot(float4(w00), float4(*(device const packed_half4*)(x + k))) +
+                          dot(float4(w01), float4(*(device const packed_half4*)(x + k + 4))) +
+                          dot(float4(w10), float4(*(device const packed_half4*)(x + k + 32))) +
+                          dot(float4(w11), float4(*(device const packed_half4*)(x + k + 36)));
         }
     } else {
         // Q6_K: each lane owns four consecutive positions of one half block,
-        // which is 16 weights, so a SIMD group covers two blocks per step.
-        uint block_offset = lane / 16;
+        // which is 16 weights.
         uint half_block = (lane / 8) % 2;
         uint position = (lane % 8) * 4;
         uint scale_index = position / 16;
@@ -173,15 +210,29 @@ kernel void qwen_gemv_q4_k_m(
             if (index >= blocks_per_row) continue;
             device const block_q6_K& block = row_weights[index];
             float d = float(block.d);
+#if defined(GRANITE_30B_KIVI8_G128)
+            // Q6_K blocks have a 210-byte stride, so loads must remain unaligned.
+            uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position)));
+            uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position)));
+            uint qh = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.qh + half_block * 32 + position)));
+#else
             uint4 ql0 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position));
             uint4 ql1 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position));
             uint4 qh = uint4(*(device const packed_uchar4*)(block.qh + half_block * 32 + position));
+#endif
             char4 scales_low = *(device const packed_char4*)(block.scales + half_block * 8);
             char4 scales_high = *(device const packed_char4*)(block.scales + half_block * 8 + 4);
+#if defined(GRANITE_30B_KIVI8_G128)
+            float4 q0 = float4(as_type<uchar4>((ql0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u))) - 32;
+            float4 q1 = float4(as_type<uchar4>((ql1 & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u))) - 32;
+            float4 q2 = float4(as_type<uchar4>(((ql0 >> 4) & 0x0f0f0f0fu) | (qh & 0x30303030u))) - 32;
+            float4 q3 = float4(as_type<uchar4>(((ql1 >> 4) & 0x0f0f0f0fu) | ((qh >> 2) & 0x30303030u))) - 32;
+#else
             float4 q0 = float4(int4((ql0 & 15u) | ((qh & 3u) << 4u)) - 32);
             float4 q1 = float4(int4((ql1 & 15u) | (((qh >> 2u) & 3u) << 4u)) - 32);
             float4 q2 = float4(int4((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
             float4 q3 = float4(int4((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+#endif
             half4 w0 = half4(d * float(scales_low[scale_index]) * q0);
             half4 w1 = half4(d * float(scales_low[scale_index + 2]) * q1);
             half4 w2 = half4(d * float(scales_high[scale_index]) * q2);
@@ -315,7 +366,131 @@ kernel void qwen_gemm_q4_k_m_batched(
     }
 }
 
+/*
+ * Dequantizes a Q4_K or Q6_K weight matrix [N][K] to FP16, once, so that a batch of tokens can multiply by it
+ * with the FP16 kernel: the weight-stationary Q4_K_M kernel below dequantizes every tile again for each 128
+ * tokens, which costs a third of its time. One thread decodes one group of 32 values of a row, with the scale
+ * (and minimum) fetched once for the group; the values are those qwen_q4_k_weight gives, bit for bit.
+ */
+kernel void qwen_dequant_q4_k_m_f16(
+    device half*                 out          [[buffer(0)]],
+    device const uchar*          W            [[buffer(1)]],
+    constant uint&               N            [[buffer(2)]],
+    constant uint&               K            [[buffer(3)]],
+    constant uint&               type         [[buffer(4)]],
+    uint                         gid          [[thread_position_in_grid]]
+) {
+    const uint groups_per_row = K / 32;
+    if (gid >= N * groups_per_row) return;
+    const uint row = gid / groups_per_row, g = gid % groups_per_row;
+    const uint block_index = g / 8, group = g % 8, blocks_per_row = K / 256;
+    device half* dst = out + (ulong)row * K + g * 32;
+    if (type == 12) {
+        device const block_q4_K& block =
+            *(device const block_q4_K*)(W + (((ulong)row * blocks_per_row + block_index) * 144));
+        const uint2 scale_min = qwen_q4_k_scale_min(block.scales, group);
+        const float scale = float(block.d) * float(scale_min.x);
+        const float minimum = float(block.dmin) * float(scale_min.y);
+        device const uchar* qs = block.qs + (group / 2) * 32;
+        const bool high = (group & 1) != 0;
+        for (uint lane = 0; lane < 32; lane += 4) {
+            half4 values;
+            for (uint i = 0; i < 4; i++) {
+                const uint packed = qs[lane + i];
+                values[i] = half(scale * float(high ? packed >> 4 : packed & 15) - minimum);
+            }
+            *(device half4*)(dst + lane) = values;
+        }
+    } else {
+        device const block_q6_K& block =
+            *(device const block_q6_K*)(W + (((ulong)row * blocks_per_row + block_index) * 210));
+        const uint half_block = group / 4, group_in_half = group % 4;
+        const uint scale_index = half_block * 8 + group_in_half * 2;
+        const float scales[2] = {float(block.d) * float(block.scales[scale_index]),
+                                 float(block.d) * float(block.scales[scale_index + 1])};
+        for (uint lane = 0; lane < 32; lane += 4) {
+            half4 values;
+            for (uint i = 0; i < 4; i++) {
+                const uint l = lane + i;
+                const uint ql = block.ql[half_block * 64 + l + ((group_in_half & 1) ? 32 : 0)];
+                const uint qh = block.qh[half_block * 32 + l];
+                uint quant = (group_in_half < 2) ? (ql & 15) : (ql >> 4);
+                quant |= ((qh >> (2 * group_in_half)) & 3) << 4;
+                values[i] = half(scales[l / 16] * float(int(quant) - 32));
+            }
+            *(device half4*)(dst + lane) = values;
+        }
+    }
+}
+
 #if defined(QWEN_METAL_USE_TENSOR)
+
+kernel void qwen_gemm_batched_metal4_f16_direct(
+    device half*                 C            [[buffer(0)]],
+    device half*                 A            [[buffer(1)]],
+    device half*                 W            [[buffer(2)]],
+    constant uint&               M            [[buffer(3)]],
+    constant uint&               N            [[buffer(4)]],
+    constant uint&               K            [[buffer(5)]],
+    device const float*          bias         [[buffer(6)]],
+    constant uint&               has_bias     [[buffer(7)]],
+    threadgroup char*            shared       [[threadgroup(0)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    ushort                       tid          [[thread_index_in_threadgroup]]
+) {
+    constexpr uint TOKEN_TILE = 64;
+    constexpr uint OUTPUT_TILE = 64;
+    constexpr uint K_TILE = 32;
+    constexpr uint THREADS = 128;
+
+    uint token_base = tg_pos.x * TOKEN_TILE;
+    uint output_base = tg_pos.y * OUTPUT_TILE;
+    uint token_count = min(TOKEN_TILE, M - token_base);
+    uint output_count = min(OUTPUT_TILE, N - output_base);
+    threadgroup float* shared_output = (threadgroup float*)shared;
+
+    auto weights_shape = tensor(W + (ulong)output_base * K,
+                                dextents<int32_t, 2>(K, output_count),
+                                array<int, 2>({1, int(K)}));
+    auto activations_shape = tensor(A + (ulong)token_base * K,
+                                    dextents<int32_t, 2>(K, token_count),
+                                    array<int, 2>({1, int(K)}));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(
+            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> multiply;
+    auto result = multiply.get_destination_cooperative_tensor<
+        decltype(activations_shape), decltype(weights_shape), float>();
+
+    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
+        uint k_count = min(K_TILE, K - k_base);
+        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
+                                   dextents<int32_t, 2>(k_count, output_count),
+                                   array<int, 2>({1, int(K)}));
+        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
+                                       dextents<int32_t, 2>(k_count, token_count),
+                                       array<int, 2>({1, int(K)}));
+        multiply.run(activations_tile, weights_tile, result);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        shared_output, dextents<int32_t, 2>(output_count, token_count),
+        array<int, 2>({1, int(OUTPUT_TILE)}));
+    result.store(output_tile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < token_count * output_count; i += THREADS) {
+        uint token = i / output_count;
+        uint row = i % output_count;
+        uint out_col = output_base + row;
+        float value = shared_output[token * OUTPUT_TILE + row];
+        if (has_bias) value += bias[out_col];
+        C[(ulong)(token_base + token) * N + out_col] = half(value);
+    }
+}
 
 kernel void qwen_gemm_q4_k_m_batched_metal4(
     device half*                 C            [[buffer(0)]],

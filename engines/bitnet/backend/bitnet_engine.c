@@ -1,4 +1,5 @@
 #include <stdatomic.h>
+#include "moirae_memory.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #include "bitnet_config.h"
 #include "bitnet_metal.h"
 #include "bitnet_weights.h"
+#include "moirae_generation_limit.h"
 /* Sampling defaults: BitNet's come from its generation_config.json; Falcon3
  * publishes none, so it decodes greedily. Override with -D; temperature 0 is greedy. */
 #if defined(BN_MODEL_BITNET_2B)
@@ -178,10 +180,10 @@ int main(int argc, char **argv) {
     char backend_path[4096], output_path[4096], cache_path[QWEN_SESSION_KV_PATH_SIZE];
     if (qwen_session_backend_socket_path(id, backend_path, sizeof(backend_path)) ||
         qwen_session_output_socket_path(id, output_path, sizeof(output_path))) return 1;
-    const char *home = getenv("HOME"), *override = getenv("MOIRAE_BITNET_WEIGHTS");
-    char default_path[4096];
-    if (!home || snprintf(default_path, sizeof(default_path),
-                          "%s/.moirae/bin/" MOIRAE_MODEL_AOT_ROOT "/fp16/bitnet_weights_aot.bin", home) >=
+    const char *override = getenv("MOIRAE_BITNET_WEIGHTS");
+    char default_path[4096], moirae_root[4096];
+    if (moirae_path(moirae_root, sizeof(moirae_root)) != 0 || snprintf(default_path, sizeof(default_path),
+                          "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/fp16/bitnet_weights_aot.bin", moirae_root) >=
                      (int)sizeof(default_path)) return 1;
     const char *path = override && *override ? override : default_path;
     size_t weight_size; void *weight_map = map_readonly_aot_file(path, &weight_size);
@@ -220,6 +222,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i)
         if (!(*buffers[i].buffer = bn_metal_allocate(buffers[i].bytes))) return 1;
     if (!s.weights || !s.cache) return 1;
+    if (moirae_budget_check(MOIRAE_MODEL_ID, weight_size, cache_bytes + bn_metal_reserved_bytes()) != 0) return 1;
     int server = setup_uds_server(backend_path);
     if (server < 0) return 1;
     qwen_session_record_precision(&session, MOIRAE_MODEL_ID, "ternary");
@@ -270,13 +273,17 @@ int main(int argc, char **argv) {
             /* The last chunk's command buffer is completed by next_token. */
             if (processed < end) bn_metal_wait();
         }
-        uint32_t generated = 0, limit = 512, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
-        if (limit_env && *limit_env) {
-            char *tail; unsigned long parsed = strtoul(limit_env, &tail, 10);
-            if (!*tail && parsed && parsed <= 512) limit = (uint32_t)parsed;
+        if (moirae_parse_generation_limit(limit_env, &limit) != 0) {
+            fprintf(stderr, TAG " Invalid MOIRAE_QWEN_MAX_GEN_TOKENS; using default %u.\n",
+                    MOIRAE_DEFAULT_GENERATION_LIMIT);
         }
+        uint64_t capacity = atomic_load(&session.metadata->history_capacity);
+        uint64_t context_remaining = BN_CONTEXT > sequence ? BN_CONTEXT - sequence : 0;
+        uint64_t history_remaining = capacity > end ? capacity - end : 0;
+        limit = moirae_effective_generation_limit(limit, context_remaining, history_remaining);
         int out = connect_uds(output_path), eos = 0, failed = 0;
         if (out >= 0) {
             UDSControlFrame begin = {.cmd = UDS_CMD_ECHO_BEGIN, .session_id = id};

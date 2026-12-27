@@ -6,11 +6,19 @@
 #include "granite_config.h"
 #include "qwen_precision.h"
 
+_Static_assert(GRANITE_LAYERS <= QWEN_MAX_LAYERS, "QwenModelWeights has no room for every layer");
+
 static int is_matrix_weight(const char* name) {
     static const char* const layer_weights[] = {
         "attn_q.weight",
+#if GRANITE_TRANSMLA
+        "attn_kv_a.weight",
+        "attn_kv_b_k.weight",
+        "attn_kv_b_v.weight",
+#else
         "attn_k.weight",
         "attn_v.weight",
+#endif
         "attn_output.weight",
         "ffn_gate.weight",
         "ffn_up.weight",
@@ -122,8 +130,14 @@ int map_qwen_weights(void* weights_map, size_t total_size, QwenModelWeights* mod
 
                 if (strcmp(sub_name, "attn_norm.weight") == 0)        { lw->attn_norm = ref; mapped_count++; }
                 else if (strcmp(sub_name, "attn_q.weight") == 0)       { lw->wq = ref;        mapped_count++; }
+#if GRANITE_TRANSMLA
+                else if (strcmp(sub_name, "attn_kv_a.weight") == 0)    { lw->wk = ref;        mapped_count++; }
+                else if (strcmp(sub_name, "attn_kv_b_k.weight") == 0)  { lw->wkv_b_k = ref;   mapped_count++; }
+                else if (strcmp(sub_name, "attn_kv_b_v.weight") == 0)  { lw->wkv_b_v = ref;   mapped_count++; }
+#else
                 else if (strcmp(sub_name, "attn_k.weight") == 0)       { lw->wk = ref;        mapped_count++; }
                 else if (strcmp(sub_name, "attn_v.weight") == 0)       { lw->wv = ref;        mapped_count++; }
+#endif
                 else if (strcmp(sub_name, "attn_output.weight") == 0)  { lw->wo = ref;        mapped_count++; }
 				else if (strcmp(sub_name, "attn_q.bias") == 0)       { lw->bq = ref; mapped_count++; }
 				else if (strcmp(sub_name, "attn_k.bias") == 0)       { lw->bk = ref; mapped_count++; }
@@ -145,7 +159,12 @@ int map_qwen_weights(void* weights_map, size_t total_size, QwenModelWeights* mod
     // Completeness validation across all 64 layers
     for (int l = 0; l < GRANITE_LAYERS; l++) {
         QwenLayerWeights* lw = &model->layers[l];
+#if GRANITE_TRANSMLA
+        if (!lw->attn_norm.offset || !lw->wq.offset || !lw->wk.offset ||
+            !lw->wkv_b_k.offset || !lw->wkv_b_v.offset ||
+#else
         if (!lw->attn_norm.offset || !lw->wq.offset || !lw->wk.offset || !lw->wv.offset ||
+#endif
             !lw->wo.offset || !lw->mlp_norm.offset || !lw->w_gate.offset || !lw->w_up.offset || 
             !lw->w_down.offset) {
             fprintf(stderr, "[Weights] Fatal: Layer %d is missing required tensor weights!\n", l);

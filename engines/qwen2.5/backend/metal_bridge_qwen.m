@@ -4,6 +4,7 @@
 #import <dispatch/dispatch.h>
 #include "qwen_cpu_q4_dequant.h"
 #endif
+#include "moirae_paths.h"
 #include <stdlib.h>
 #include <string.h>
 #include "metal_bridge.h"
@@ -26,6 +27,8 @@ static id<MTLComputePipelineState> pso_gqa_scores = nil;
 static id<MTLComputePipelineState> pso_gqa_softmax = nil;
 static id<MTLComputePipelineState> pso_gqa_values = nil;
 static id<MTLBuffer> gqa_scores = nil;
+/* Bytes of Metal buffers this bridge created; the engine reports it in its budget. */
+static uint64_t reserved_total = 0;
 static id<MTLComputePipelineState> pso_gemv = nil;
 static id<MTLComputePipelineState> pso_swiglu = nil;
 static id<MTLComputePipelineState> pso_residual_add = nil;
@@ -41,6 +44,10 @@ static id<MTLComputePipelineState> pso_gemm_batched_metal4 = nil;
 static id<MTLComputePipelineState> pso_gemm_batched_metal4_direct = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_weight_stationary = nil;
 static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
+// Q4_K_M prefill: dequantize a matrix once to FP16 scratch, then multiply with the FP16 kernel.
+static id<MTLComputePipelineState> pso_dequant_q4_f16 = nil;
+static id<MTLComputePipelineState> pso_gemm_q4_f16 = nil;
+static id<MTLBuffer> q4_f16_scratch = nil;
 static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
 static id<MTLComputePipelineState> pso_rope_batched = nil;
 static id<MTLComputePipelineState> pso_kv_append_batched = nil;
@@ -152,6 +159,8 @@ int metal_build_pipelines(const char* metallib_path) {
                       qwen_weight_supports_metal4;
     const char* selected_metallib_path = use_metal4 ? qwen_metallib_metal4_path : metallib_path;
     NSError* error = nil;
+    char resolved[PATH_MAX];
+    selected_metallib_path = moirae_resource_path(selected_metallib_path, resolved, sizeof resolved);
     NSString* path = [NSString stringWithUTF8String:selected_metallib_path];
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
     if (!lib) {
@@ -194,6 +203,8 @@ int metal_build_pipelines(const char* metallib_path) {
             (!weight_stationary_setting || strcmp(weight_stationary_setting, "0") != 0)) {
             pso_gemm_q4_weight_stationary =
                 load_pipeline(device, lib, @"qwen_gemm_q4_k_m_batched_metal4_weight_stationary");
+            pso_dequant_q4_f16 = load_pipeline(device, lib, @"qwen_dequant_q4_k_m_f16");
+            pso_gemm_q4_f16 = load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct");
         }
         const char* q8_weight_stationary_setting =
             getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
@@ -235,6 +246,7 @@ void metal_dispatch_embed_batched(
     void* weights_metal_buf, 
     uint64_t w_offset, 
     void* prompt_ids_buf, 
+    uint64_t ids_offset,
     uint32_t prompt_tokens, 
     uint32_t dim,
     uint32_t weight_type
@@ -243,7 +255,7 @@ void metal_dispatch_embed_batched(
     [active_encoder setComputePipelineState:pso_embed_batched];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
-    [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids_buf offset:0 atIndex:2];
+    [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids_buf offset:ids_offset atIndex:2];
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&prompt_tokens length:sizeof(uint32_t) atIndex:4];
     if (qwen_weight_uses_type_arg) {
@@ -442,12 +454,6 @@ void metal_dispatch_gemm_batched(
 
         uint32_t slot = q4_predecoded_next_slot++ & 1;
         dispatch_semaphore_wait(q4_predecoded_available[slot], DISPATCH_TIME_FOREVER);
-        if (!q4_predecoded_buffers[slot]) {
-            q4_predecoded_buffers[slot] =
-                [device newBufferWithLength:q4_predecoded_buffer_size
-                                    options:MTLResourceStorageModeShared];
-        }
-
         uint64_t output_bytes = (uint64_t)N * K * sizeof(uint16_t);
         uint64_t blocks_per_row = K / 256;
         uint64_t block_bytes = weight_type == 12 ? 144 : 210;
@@ -501,6 +507,52 @@ void metal_dispatch_gemm_batched(
     }
 #endif
     ensure_encoder();
+    const char* predecode_setting = getenv("MOIRAE_QWEN_Q4_PREDECODE");
+    uint32_t predecode_min = predecode_setting ? (uint32_t)strtoul(predecode_setting, NULL, 10) : 256;
+    static BOOL predecode_unavailable = NO;
+    BOOL use_predecode = !predecode_unavailable && pso_dequant_q4_f16 && pso_gemm_q4_f16 &&
+                         use_q4_weight_stationary && predecode_min > 0 && M >= predecode_min &&
+                         (weight_type == 12 || weight_type == 14) && K % 256 == 0 && !has_bias;
+    NSUInteger scratch_bytes = (NSUInteger)N * K * sizeof(uint16_t);
+    if (use_predecode && (!q4_f16_scratch || q4_f16_scratch.length < scratch_bytes)) {
+        q4_f16_scratch = [device newBufferWithLength:scratch_bytes options:MTLResourceStorageModePrivate];
+        if (!q4_f16_scratch) {
+            NSLog(@"[Metal Bridge] Cannot allocate %lu bytes for Q4_K_M predecoding; using the weight-stationary kernel",
+                  (unsigned long)scratch_bytes);
+            predecode_unavailable = YES;
+            use_predecode = NO;
+        }
+    }
+    if (use_predecode) {
+        static BOOL logged_predecode = NO;
+        if (!logged_predecode) {
+            NSLog(@"[Metal Bridge] Batched GEMM dispatch: Q4_K_M predecoded to FP16 (M>=%u)", predecode_min);
+            logged_predecode = YES;
+        }
+        uint32_t type = weight_type;
+        [active_encoder setComputePipelineState:pso_dequant_q4_f16];
+        [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:0];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)weights_metal_buf offset:w_offset atIndex:1];
+        [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:2];
+        [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:3];
+        [active_encoder setBytes:&type length:sizeof(uint32_t) atIndex:4];
+        NSUInteger groups = (NSUInteger)N * (K / 32);
+        [active_encoder dispatchThreads:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [active_encoder setComputePipelineState:pso_gemm_q4_f16];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
+        [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:2];
+        [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:3];
+        [active_encoder setBytes:&N length:sizeof(uint32_t) atIndex:4];
+        [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
+        [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
+        [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
+        [active_encoder setThreadgroupMemoryLength:64 * 64 * sizeof(float) atIndex:0];
+        [active_encoder dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1)
+                       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     static BOOL logged_gemm_dispatch = NO;
     if (!logged_gemm_dispatch) {
         NSLog(@"[Metal Bridge] Batched GEMM dispatch: %@ (M=%u)",
@@ -570,7 +622,47 @@ void* metal_bind_buffer_no_copy(void* host_ptr, size_t length) {
 void* metal_allocate_buffer(size_t length) {
     if (!device) return NULL;
     id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (buffer) reserved_total += buffer.allocatedSize;
     return (__bridge_retained void*)buffer;
+}
+
+void metal_release_buffer(void *buffer) {
+    if (!buffer) return;
+    id<MTLBuffer> owned = (__bridge_transfer id<MTLBuffer>)buffer;
+    const uint64_t bytes = owned.allocatedSize;
+    if (bytes <= reserved_total) reserved_total -= bytes;
+    else reserved_total = 0;
+}
+
+uint64_t metal_reserved_bytes(void) {
+    return reserved_total;
+}
+
+int metal_reserve(uint32_t max_seq_len) {
+    if (!device) return -1;
+    NSUInteger score_bytes = (NSUInteger)40 * max_seq_len * sizeof(float);
+    gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
+    if (!gqa_scores) {
+        NSLog(@"[Metal Bridge] Failed to reserve decode attention scores.");
+        return -1;
+    }
+    reserved_total += gqa_scores.allocatedSize;
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+    if (pso_gemm_q4_predecoded_metal4 != nil &&
+        strcmp(qwen_weight_format, "q4_k_m") == 0) {
+        for (int slot = 0; slot < 2; ++slot) {
+            q4_predecoded_buffers[slot] =
+                [device newBufferWithLength:q4_predecoded_buffer_size
+                                    options:MTLResourceStorageModeShared];
+            if (!q4_predecoded_buffers[slot]) {
+                NSLog(@"[Metal Bridge] Failed to reserve Q4 predecode buffers.");
+                return -1;
+            }
+            reserved_total += q4_predecoded_buffers[slot].allocatedSize;
+        }
+    }
+#endif
+    return 0;
 }
 
 void* metal_buffer_contents(void* buffer) {
@@ -653,11 +745,8 @@ void metal_dispatch_kv_append(void* kv_pool, void* k_buf, void* v_buf, uint32_t 
 void metal_dispatch_linear_gqa(void* attn_out, void* q_heads, void* kv_pool, uint32_t layer_idx, uint32_t seq_len, uint32_t max_seq_len) {
     NSUInteger score_bytes = (NSUInteger)40 * max_seq_len * sizeof(float);
     if (!gqa_scores || gqa_scores.length < score_bytes) {
-        gqa_scores = [device newBufferWithLength:score_bytes options:MTLResourceStorageModeShared];
-        if (!gqa_scores) {
-            NSLog(@"[Metal Bridge] Failed to allocate decode attention scores.");
-            exit(1);
-        }
+        NSLog(@"[Metal Bridge] Decode attention scores exceed the reservation.");
+        exit(1);
     }
     ensure_encoder();
 
