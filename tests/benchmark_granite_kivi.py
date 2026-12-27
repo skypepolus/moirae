@@ -2,6 +2,7 @@
 """Paired end-to-end Granite 30B Extended decode, in decimal GB/s (not hardware counters)."""
 import argparse
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import os
@@ -136,6 +137,28 @@ def history_end(session):
     return struct.unpack_from("<Q", (session / "context.meta").read_bytes(), 32)[0]
 
 
+def checkpoint_magic(path):
+    with path.open("rb") as stream:
+        return stream.read(8)
+
+
+def clone_session(session):
+    clone_id = "%016X" % int.from_bytes(os.urandom(8), "big")
+    directory = session.parent / clone_id
+    directory.mkdir(mode=0o700)
+    library = ctypes.CDLL(None, use_errno=True)
+    clone = library.clonefile
+    clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    clone.restype = ctypes.c_int
+    for name in ("context.meta", "history.tokens", "attention.kv"):
+        if clone(os.fsencode(session / name), os.fsencode(directory / name), 0):
+            raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+    metadata = bytearray((directory / "context.meta").read_bytes())
+    metadata[16:24] = int(clone_id, 16).to_bytes(8, "little")
+    (directory / "context.meta").write_bytes(metadata)
+    return directory
+
+
 def run(build, context, tokens, kivi, weights, suspend_seconds=None):
     prompt = FILLER * (128 if context == "short" else 2974) + TASK
     length = 1452 if context == "short" else 32758
@@ -163,7 +186,8 @@ def run(build, context, tokens, kivi, weights, suspend_seconds=None):
             restart = time.monotonic()
             restarted, _ = engine(build, session, env, kivi)
             timing = re.search(r"Restored Granite prefill checkpoint: (\d+) tokens in ([\d.]+) s", restarted)
-            if not timing or int(timing[1]) != length or checkpoint.exists():
+            if (not timing or int(timing[1]) != length or
+                    checkpoint_magic(checkpoint) != b"GRNTUR02"):
                 raise RuntimeError("Invalid resume:\n" + restarted)
             row = measure(restarted, length, 0, tokens, kivi, weights)
             row.update(snapshot, restore_s=float(timing[2]), replayed=row["prompt"], prompt=length,

@@ -16,13 +16,32 @@
 #include "mamba_checkpoint.h"
 #include "qwen_precision.h"
 
-/* One atomic attention.kv: pending reply, live layer prefixes of K then V,
+/* One atomic attention.kv: either a one-shot pending reply (GRNPFL01) or a
+ * fork-safe completed turn (GRNTUR02), followed by live K/V layer prefixes
  * and a digest. The mutable GPU mapping is never the saved copy. */
 typedef struct {
     char magic[8];
     uint64_t start, end, rng;
     uint32_t next_token, limit;
 } PendingReply;
+
+typedef struct __attribute__((packed)) {
+    char magic[8];
+    uint32_t version;
+    uint32_t header_size;
+    uint64_t start;
+    uint64_t end;
+    uint64_t rng;
+    uint32_t history_epoch;
+    uint32_t flags;
+    uint64_t payload_bytes;
+    uint64_t kv_bytes;
+} CompletedTurn;
+
+#define GRANITE_TURN_CHECKPOINT_MAGIC "GRNTUR02"
+#define GRANITE_TURN_CHECKPOINT_VERSION 2u
+#define GRANITE_TURN_CHECKPOINT_COMPLETE 1u
+_Static_assert(sizeof(CompletedTurn) == 64, "Granite turn checkpoint header changed");
 
 static size_t layer_prefix(uint32_t rows, int values) {
 #if GRANITE_KIVI
@@ -51,6 +70,23 @@ static int transfer(int fd, void *data, size_t bytes, int saving, CC_SHA256_CTX 
         p += done;
     }
     return 0;
+}
+
+static int sync_parent_directory(const char *path) {
+    char directory[4096];
+    const char *slash = strrchr(path, '/');
+    if (!slash || (size_t)(slash - path) >= sizeof directory) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t length = (size_t)(slash - path);
+    memcpy(directory, path, length);
+    directory[length] = '\0';
+    int fd = open(directory, O_RDONLY);
+    if (fd < 0) return -1;
+    int result = fsync(fd);
+    if (close(fd)) result = -1;
+    return result;
 }
 
 static int checkpoint_io(const GraniteCheckpoint *cache, int fd, PendingReply *reply, int saving) {
@@ -112,6 +148,106 @@ static int checkpoint_io(const GraniteCheckpoint *cache, int fd, PendingReply *r
     return 0;
 }
 
+static int completed_turn_io(const GraniteCheckpoint *cache, int fd,
+                             CompletedTurn *header, int saving) {
+    QwenSessionMetadata *meta = cache->session->metadata;
+    uint64_t start = atomic_load(&meta->start_offset);
+    uint64_t end = atomic_load(&meta->end_offset);
+    uint32_t epoch = atomic_load(&meta->history_epoch);
+    if (end <= start || end - start >= MOIRAE_ACTIVE_CONTEXT_LIMIT ||
+        end - start > UINT32_MAX ||
+        end > cache->session->history_size / sizeof(uint32_t)) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t rows = (uint32_t)(end - start);
+    size_t k_bytes = layer_prefix(rows, 0);
+    size_t v_bytes = layer_prefix(rows, 1);
+    if (k_bytes > SIZE_MAX - v_bytes ||
+        k_bytes + v_bytes > SIZE_MAX / GRANITE_LAYERS) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    uint64_t payload = (uint64_t)GRANITE_LAYERS * (k_bytes + v_bytes);
+    size_t stride = cache->kv_bytes / (2 * GRANITE_LAYERS);
+    struct stat file, weights;
+    if (fstat(fd, &file) || stat(cache->weights_path, &weights)) return -1;
+    if (!S_ISREG(file.st_mode) ||
+        (!saving && file.st_size !=
+             (off_t)(sizeof(*header) + payload + CC_SHA256_DIGEST_LENGTH)) ||
+        k_bytes > stride || v_bytes > stride) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (saving) {
+        *header = (CompletedTurn) {
+            .version = GRANITE_TURN_CHECKPOINT_VERSION,
+            .header_size = sizeof(*header),
+            .start = start,
+            .end = end,
+            .rng = cache->sampler->state,
+            .history_epoch = epoch,
+            .flags = GRANITE_TURN_CHECKPOINT_COMPLETE,
+            .payload_bytes = payload,
+            .kv_bytes = cache->kv_bytes
+        };
+        memcpy(header->magic, GRANITE_TURN_CHECKPOINT_MAGIC, 8);
+    }
+
+    /* Forks get the same content but a new session ID, so this digest binds the
+     * model state and history without binding the parent directory identity. */
+    uint64_t identity[] = {
+        epoch, MOIRAE_CONTEXT_LIMIT, MOIRAE_ACTIVE_CONTEXT_LIMIT,
+        cache->kv_bytes, cache->sampler->top_k,
+        weights.st_dev, weights.st_ino, weights.st_size,
+        weights.st_mtimespec.tv_sec, weights.st_mtimespec.tv_nsec
+    };
+    float sampling[] = {
+        cache->sampler->temperature,
+        cache->sampler->top_p,
+        cache->sampler->repetition_penalty
+    };
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    CC_SHA256_Update(&hash, MOIRAE_MODEL_ID, sizeof(MOIRAE_MODEL_ID));
+    CC_SHA256_Update(&hash, qwen_weight_format,
+                     (CC_LONG)strlen(qwen_weight_format) + 1);
+    CC_SHA256_Update(&hash, identity, sizeof identity);
+    CC_SHA256_Update(&hash, sampling, sizeof sampling);
+    CC_SHA256_Update(&hash, cache->session->tokens + start,
+                     (CC_LONG)(rows * sizeof(uint32_t)));
+    if (transfer(fd, header, sizeof(*header), saving, &hash)) return -1;
+    if (memcmp(header->magic, GRANITE_TURN_CHECKPOINT_MAGIC, 8) ||
+        header->version != GRANITE_TURN_CHECKPOINT_VERSION ||
+        header->header_size != sizeof(*header) ||
+        header->start != start || header->end != end ||
+        header->history_epoch != epoch ||
+        header->flags != GRANITE_TURN_CHECKPOINT_COMPLETE ||
+        header->payload_bytes != payload ||
+        header->kv_bytes != cache->kv_bytes) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (unsigned i = 0; i < GRANITE_LAYERS * 2; ++i) {
+        uint8_t *layer = (uint8_t *)cache->kv + i * stride;
+        if (transfer(fd, layer,
+                     i < GRANITE_LAYERS ? k_bytes : v_bytes,
+                     saving, &hash)) return -1;
+    }
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    uint8_t stored[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &hash);
+    if (saving)
+        return transfer(fd, digest, sizeof digest, 1, NULL);
+    if (transfer(fd, stored, sizeof stored, 0, NULL)) return -1;
+    if (memcmp(digest, stored, sizeof digest)) {
+        errno = EBADMSG;
+        return -1;
+    }
+    return 0;
+}
+
 int granite_checkpoint_save(const GraniteCheckpoint *cache, uint32_t next_token, uint32_t limit) {
     QwenSessionMetadata *meta = cache->session->metadata;
     char path[4096], tmp[4112];
@@ -135,6 +271,10 @@ int granite_checkpoint_save(const GraniteCheckpoint *cache, uint32_t next_token,
     if (failed || rename(tmp, path)) {
         perror("[Backend] Cannot publish Granite prefill checkpoint");
         if (unlink(tmp)) perror("[Backend] Cannot remove incomplete Granite checkpoint");
+        return -1;
+    }
+    if (sync_parent_directory(path)) {
+        perror("[Backend] Cannot make Granite prefill checkpoint durable");
         return -1;
     }
     if (moirae_trim_kv_caches(moirae_kv_cache_limit(), meta->session_id) < 0)
@@ -172,5 +312,54 @@ int granite_checkpoint_remove(uint64_t session_id) {
         perror("[Backend] Cannot remove consumed Granite checkpoint");
         return -1;
     }
+    return 0;
+}
+
+int granite_checkpoint_save_turn(const GraniteCheckpoint *cache) {
+    QwenSessionMetadata *meta = cache->session->metadata;
+    char path[4096], tmp[4112];
+    if (mamba_checkpoint_kv_path(meta->session_id, path, sizeof path)) {
+        fprintf(stderr, "[Backend] Granite checkpoint path is too long.\n");
+        return -1;
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        perror("[Backend] Cannot create Granite turn checkpoint");
+        return -1;
+    }
+    CompletedTurn header = {0};
+    int failed = completed_turn_io(cache, fd, &header, 1) || fsync(fd);
+    if (close(fd)) failed = 1;
+    if (failed || rename(tmp, path)) {
+        perror("[Backend] Cannot publish Granite turn checkpoint");
+        if (unlink(tmp)) perror("[Backend] Cannot remove incomplete Granite checkpoint");
+        return -1;
+    }
+    if (sync_parent_directory(path)) {
+        perror("[Backend] Cannot make Granite turn checkpoint durable");
+        return -1;
+    }
+    if (moirae_trim_kv_caches(
+            moirae_kv_cache_limit(), meta->session_id) < 0)
+        fprintf(stderr, "[Backend] Could not trim older KV caches.\n");
+    return 0;
+}
+
+int granite_checkpoint_restore_turn(const GraniteCheckpoint *cache) {
+    char path[4096];
+    if (mamba_checkpoint_kv_path(
+            cache->session->metadata->session_id,
+            path, sizeof path)) {
+        fprintf(stderr, "[Backend] Granite checkpoint path is too long.\n");
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 1 : -1;
+    CompletedTurn header;
+    int failed = completed_turn_io(cache, fd, &header, 0);
+    if (close(fd)) failed = 1;
+    if (failed) return -1;
+    cache->sampler->state = header.rng;
     return 0;
 }

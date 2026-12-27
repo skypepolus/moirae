@@ -12,9 +12,13 @@ typedef struct {
     size_t kv_bytes;
 } GraniteCheckpoint;
 
-/* After the last prefill command buffer completes, before emitting the first token. */
+/* One-shot checkpoint after prefill, before the first token is emitted. */
 int granite_checkpoint_save(const GraniteCheckpoint *cache, uint32_t next_token, uint32_t limit);
 int granite_checkpoint_restore(const GraniteCheckpoint *cache, uint32_t *next_token, uint32_t *limit);
 int granite_checkpoint_remove(uint64_t session_id);
+
+/* Durable snapshot of a completed reply, reusable by APFS forks. Returns 1 when none exists. */
+int granite_checkpoint_save_turn(const GraniteCheckpoint *cache);
+int granite_checkpoint_restore_turn(const GraniteCheckpoint *cache);
 
 #endif

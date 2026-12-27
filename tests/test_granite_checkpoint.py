@@ -1,5 +1,6 @@
 """Real Granite Extended prefill checkpoints. Run with make test_granite_checkpoint."""
 from pathlib import Path
+import re
 import unittest
 
 if __package__:
@@ -47,10 +48,62 @@ class GraniteCheckpointTests(unittest.TestCase):
             log, _ = bench.engine(KIVI, session, env, True)
             self.assertIn("Pre-fill complete: 0 tokens", log)
             self.assertEqual(bench.history_end(session), end + 12)
-            self.assertFalse(cache.exists())
-            with self.assertRaisesRegex(RuntimeError, "Cannot open Granite prefill checkpoint"):
+            self.assertEqual(bench.checkpoint_magic(cache), b"GRNTUR02")
+            with self.assertRaisesRegex(RuntimeError, "invalid or incompatible Granite prefill checkpoint"):
                 bench.engine(KIVI, session, env, True)
             self.assertEqual(bench.history_end(session), end + 12)
+
+    def test_completed_turn_snapshot_is_forkable_without_replay(self):
+        for build, kivi in ((BUILD / "30b-512k", False), (KIVI, True)):
+            with self.subTest(profile=build.name), bench.new_session(
+                    build, 12) as (session, env):
+                first, _ = bench.engine(
+                    build, session, env, kivi,
+                    bench.FILLER * 12 + bench.TASK)
+                source_end = bench.history_end(session)
+                checkpoint = session / "attention.kv"
+                self.assertIn(
+                    "Saved Granite completed-turn checkpoint", first)
+                self.assertEqual(
+                    bench.checkpoint_magic(checkpoint), b"GRNTUR02")
+                before_meta = (session / "context.meta").read_bytes()
+                before_checkpoint = checkpoint.read_bytes()
+
+                clones = [bench.clone_session(session) for _ in range(2)]
+                replies = []
+                for clone in clones:
+                    log, _ = bench.engine(
+                        build, clone, env, kivi,
+                        "Compare the two forked continuations.")
+                    self.assertIn(
+                        "Restored Granite completed-turn checkpoint", log)
+                    prefill = re.search(
+                        r"Pre-fill complete: \d+ tokens from offset (\d+)",
+                        log)
+                    self.assertIsNotNone(prefill)
+                    self.assertEqual(int(prefill[1]), source_end)
+                    replies.append(
+                        (clone / "history.tokens").read_bytes()[-12 * 4:])
+                self.assertEqual(replies[0], replies[1])
+
+                damaged = bench.clone_session(session)
+                with (damaged / "attention.kv").open("r+b") as stream:
+                    stream.seek(-1, 2)
+                    value = stream.read(1)[0]
+                    stream.seek(-1, 2)
+                    stream.write(bytes([value ^ 1]))
+                log, _ = bench.engine(
+                    build, damaged, env, kivi,
+                    "Compare the two forked continuations.")
+                self.assertIn("turn checkpoint is unusable", log)
+                replayed = re.search(
+                    r"Pre-fill complete: (\d+) tokens from offset 0", log)
+                self.assertIsNotNone(replayed)
+                self.assertEqual(int(replayed[1]), source_end + 23)
+                self.assertEqual(
+                    (session / "context.meta").read_bytes(), before_meta)
+                self.assertEqual(
+                    checkpoint.read_bytes(), before_checkpoint)
 
 
 if __name__ == "__main__":

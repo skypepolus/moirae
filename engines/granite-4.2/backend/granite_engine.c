@@ -1090,6 +1090,26 @@ int main(int argc, char** argv) {
     int exit_status = 0;
 #ifdef GRANITE_PREFILL_CHECKPOINT
     GraniteCheckpoint checkpoint = {&session, &sampler, weights_path, shm_kv_ptr, kv_pool_size};
+    if (!resume_prefill) {
+        double began = get_time_sec();
+        int restored = granite_checkpoint_restore_turn(&checkpoint);
+        if (restored == 0) {
+            uint64_t history_end =
+                atomic_load_explicit(&session.metadata->end_offset,
+                                     memory_order_acquire);
+            processed_history_end = history_end;
+            current_seq_len = (uint32_t)(
+                history_end - context_start_offset);
+            printf("[Backend] Restored Granite completed-turn checkpoint: "
+                   "%u tokens in %.3f s.\n",
+                   current_seq_len, get_time_sec() - began);
+        } else if (restored < 0) {
+            fprintf(stderr,
+                    "[Backend] The Granite turn checkpoint is unusable; "
+                    "the history will be replayed (%s).\n",
+                    strerror(errno));
+        }
+    }
 #endif
 
     // 7. Setup UDS Server
@@ -1461,7 +1481,32 @@ int main(int argc, char** argv) {
 
 backend_cleanup:
     metal_commit_and_wait();
-    if (qwen_session_sync(&session) != 0) exit_status = 1;
+    int history_synced = qwen_session_sync(&session) == 0;
+    if (!history_synced) exit_status = 1;
+#ifdef GRANITE_PREFILL_CHECKPOINT
+    uint64_t final_history_end =
+        atomic_load_explicit(&session.metadata->end_offset,
+                             memory_order_acquire);
+    int clean_turn =
+        history_synced && !exit_status && !suspend_after_prefill &&
+        atomic_load_explicit(&session.metadata->status,
+                             memory_order_acquire) == QWEN_SESSION_READY &&
+        processed_history_end == final_history_end &&
+        final_history_end > context_start_offset &&
+        current_seq_len == final_history_end - context_start_offset;
+    if (clean_turn) {
+        double began = get_time_sec();
+        if (granite_checkpoint_save_turn(&checkpoint) == 0) {
+            printf("[Backend] Saved Granite completed-turn checkpoint: "
+                   "%u tokens in %.3f s.\n",
+                   current_seq_len, get_time_sec() - began);
+        } else {
+            fprintf(stderr,
+                    "[Backend] Could not save the completed Granite turn; "
+                    "the history is still available for replay.\n");
+        }
+    }
+#endif
     int output_sock = connect_uds(output_path);
     if (output_sock < 0) {
         fprintf(stderr, "[Backend] Could not signal output frontend to shut down.\n");

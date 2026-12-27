@@ -1068,6 +1068,16 @@ damaged checkpoint fails explicitly rather than replaying a prompt or
 silently changing the continuation. Successful replay-free generation
 consumes the checkpoint. While stopped, the file counts against the
 normal `MOIRAE_KV_CACHE_LIMIT_BYTES` eviction policy.
+
+Separately, a clean shutdown after a completed reply writes `GRNTUR02` to
+the same path. This completed-turn checkpoint has no pending token or
+generation cap: the next ordinary backend start restores its K/V prefix and
+sampler state, then reads only the newly appended prompt. Its digest binds the
+model, build, weights, history and sampler configuration without binding the
+engine session ID. Moirai's `maintenance fork` can therefore APFS-clone it to
+a new session ID, rewrite only `context.meta`, and resume each branch from the
+same state. A stale or damaged completed-turn checkpoint falls back to replay;
+the `GRNPFL01` one-shot prefill checkpoint never qualifies as a fork point.
 The active capacity is part of the checkpoint identity. Resume any pending
 278,528-slot KIVI checkpoint with the old build before upgrading to 512K.
 
