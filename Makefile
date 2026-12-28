@@ -403,6 +403,34 @@ test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2
 test_deepseek_v2_oracle: deepseek_v2_all
 	python3 tests/test_greedy_oracle.py
 
+# ---- Gemma 4 31B (text-only, Step 2a FP16 CPU oracle) ----
+GEMMA4_BUILD_DIR = build/gemma-4-31b
+GEMMA4_SRC = engines/gemma-4-31b
+
+$(GEMMA4_BUILD_DIR):
+	mkdir -p $@
+
+.PHONY: gemma4_forward_test gemma4_weights_test gemma4_prefill_cli test_gemma4
+
+gemma4_forward_test: tests/test_gemma4_forward.c include/gemma4_forward.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(GEMMA4_SRC)/backend $< -o $(GEMMA4_BUILD_DIR)/test_gemma4_forward
+	$(GEMMA4_BUILD_DIR)/test_gemma4_forward
+
+gemma4_weights_test: tests/test_gemma4_weights.c include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_weights.c | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(GEMMA4_SRC)/backend/gemma4_weights.c -o $(GEMMA4_BUILD_DIR)/test_gemma4_weights
+	$(GEMMA4_BUILD_DIR)/test_gemma4_weights
+
+gemma4_prefill_cli: $(GEMMA4_BUILD_DIR)/gemma4_prefill_cli
+
+$(GEMMA4_BUILD_DIR)/gemma4_prefill_cli: $(GEMMA4_SRC)/backend/gemma4_prefill_cli.c $(GEMMA4_SRC)/backend/gemma4_forward_cpu.c $(GEMMA4_SRC)/backend/gemma4_weights.c include/gemma4_prefill.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_prefill_cli.c $(GEMMA4_SRC)/backend/gemma4_forward_cpu.c $(GEMMA4_SRC)/backend/gemma4_weights.c -lm
+
+# Config freeze, unit tests, real-AOT smoke test and (when an HF oracle
+# dump is present) parity. The parity test skips cleanly without one.
+test_gemma4: gemma4_forward_test gemma4_weights_test gemma4_prefill_cli
+	$(PYTHON) tests/test_gemma4_config.py
+	$(PYTHON) tests/test_gemma4_hf_parity.py -v
+
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
 	mkdir -p $@

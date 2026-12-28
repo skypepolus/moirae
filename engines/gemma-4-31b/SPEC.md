@@ -85,13 +85,37 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
 
 ## Open items for step 2 (engine)
 
-- Sliding-window boundary convention (inclusive vs. exclusive) — pin
-  against HF's `create_sliding_window_causal_mask` with a unit test.
 - Q4_K_M kernel support for head_dim-512 projections and the Q6_K
   embedding lookup path.
 - Whether the Q8_0 dequant path reuses the Granite kernels or needs a
   Gemma-specific GEMM (head_dim differs; hidden 5376 is not a multiple
   of the usual 256-tile expectations — verify, do not assume).
+
+## Step 2a landed (FP16 CPU oracle)
+
+- `include/gemma4_weights.h` + `backend/gemma4_weights.c` — FP16-only
+  AOT mapper; validates magic, version, all 832 tensors exactly once,
+  ggml_type, element count, 16 KB alignment and bounds against this
+  spec. `lm_head` is the tied `token_embd`.
+- `include/gemma4_forward.h` + `backend/gemma4_forward_cpu.c` —
+  prefill-only forward pass, single sequence, fp32 accumulation, no
+  KV cache. `include/gemma4_prefill.h` is the API.
+- `backend/gemma4_prefill_cli.c` — mmap + prefill + binary dump of
+  per-layer hidden states and last-position logits for parity checks.
+- Tests: `tests/test_gemma4_forward.c` (math helpers),
+  `tests/test_gemma4_weights.c` (synthetic 832-tensor manifest),
+  `tests/test_gemma4_hf_parity.py` (real-AOT smoke + HF parity when a
+  capture exists). `make test_gemma4` runs all of them.
+- Sliding-window convention pinned (HF `sliding_window_overlay`):
+  `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
+  sliding query sees exactly 1024 keys. Encoded in
+  `gemma4_attention_allowed()` and unit-tested at the boundary.
+- HF parity is gated on a reference dump from
+  `ananke/tools/gemma4_export/capture_hf_oracle.py`. That script needs
+  torch >= 2.6 (the pinned transformers requires it); the capture has
+  not yet been run in an environment with a compatible torch, so the
+  parity test currently skips. The oracle itself runs the full
+  60-layer FP16 AOT end to end.
 
 ## Skeleton landed with this freeze
 
