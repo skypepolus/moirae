@@ -31,13 +31,14 @@ ORACLE = Path(os.environ.get(
 HIDDEN = 5376
 VOCAB = 262144
 
-# BF16 reference vs FP16 weights with fp32 accumulation: relative
-# agreement at the 1e-2 level is expected; the assertions report the
-# worst layer so tolerances can be recalibrated from real runs.
-HIDDEN_RTOL = 2e-2
-HIDDEN_ATOL = 2e-2
-LOGITS_RTOL = 5e-2
-LOGITS_ATOL = 5e-2
+# BF16 reference vs FP16 weights with fp32 accumulation: per-layer
+# relative-L2 agreement of ~1-2% is expected (BF16 rounding in the
+# reference, amplified by residual cancellation). Elementwise allclose
+# is not a sound criterion here: a handful of near-zero elements miss
+# by >2% while the vectors agree to ~0.5% in L2. The assertions report
+# the worst layer so thresholds can be recalibrated from real runs.
+HIDDEN_REL_L2_MAX = 3e-2
+LOGITS_REL_L2_MAX = 3e-2
 
 
 def run_prefill(tokens, layers, dump_path):
@@ -64,6 +65,29 @@ def read_dump(path):
     if hidden.size != hidden_count or logits.size != VOCAB:
         raise AssertionError(f"truncated dump {path}: hidden {hidden.size}, logits {logits.size}")
     return n_tokens, num_layers, hidden.reshape(num_layers + 1, n_tokens, HIDDEN), logits
+
+
+def read_output_norm(aot_path):
+    """Read output_norm.weight (FP32) from an AOTW v1 file."""
+    import struct
+    with open(aot_path, "rb") as handle:
+        magic, _version, count, _pad, _total, _res = struct.unpack(
+            "<4sIIIQQ", handle.read(32))
+        if magic != b"AOTW":
+            raise AssertionError(f"{aot_path} is not an AOTW file")
+        for _ in range(count):
+            name = handle.read(40).rstrip(b"\0").decode("ascii")
+            _typ, _rank, offset, size = struct.unpack("<IIQQ", handle.read(24))
+            if name == "output_norm.weight":
+                handle.seek(offset)
+                return np.frombuffer(handle.read(size), dtype="<f4").copy()
+    raise AssertionError("output_norm.weight not found in AOT")
+
+
+def rmsnorm(x, weight, eps=1e-6):
+    """Gemma4RMSNorm in fp32: x * rsqrt(mean(x^2) + eps) * weight."""
+    return (x * np.float32(1.0 / np.sqrt(
+        (x.astype(np.float64) ** 2).mean(-1, keepdims=True) + eps))) * weight
 
 
 class PrefillSmokeTests(unittest.TestCase):
@@ -95,19 +119,29 @@ class HFParityTests(unittest.TestCase):
             n_tokens, num_layers, hidden, logits = read_dump(dump)
         self.assertEqual((n_tokens, num_layers), (len(token_ids), 60))
 
+        # Slices 0..59 are directly comparable: embedding, then one
+        # slice per decoder layer, all pre-final-norm. HF's slice 60 is
+        # the post-final-norm state, so apply output_norm to ours first.
         worst = 0.0
-        for layer in range(ref_hidden.shape[0]):
-            diff = np.abs(hidden[layer] - ref_hidden[layer])
-            worst = max(worst, float(diff.max()))
-            self.assertTrue(
-                np.allclose(hidden[layer], ref_hidden[layer],
-                            rtol=HIDDEN_RTOL, atol=HIDDEN_ATOL),
-                f"hidden state layer {layer}: max abs diff {diff.max():.6g} "
-                f"(worst layer so far {worst:.6g})")
+        for layer in range(60):
+            rel = float(np.linalg.norm(hidden[layer] - ref_hidden[layer])
+                        / np.linalg.norm(ref_hidden[layer]))
+            worst = max(worst, rel)
+            self.assertLessEqual(
+                rel, HIDDEN_REL_L2_MAX,
+                f"hidden state layer {layer}: rel_L2 {rel:.4%} "
+                f"(worst layer so far {worst:.4%})")
 
-        self.assertTrue(
-            np.allclose(logits, ref_logits[-1], rtol=LOGITS_RTOL, atol=LOGITS_ATOL),
-            f"logits: max abs diff {np.abs(logits - ref_logits[-1]).max():.6g}")
+        final_normed = rmsnorm(hidden[60], read_output_norm(AOT))
+        rel_final = float(np.linalg.norm(final_normed - ref_hidden[60])
+                          / np.linalg.norm(ref_hidden[60]))
+        self.assertLessEqual(rel_final, HIDDEN_REL_L2_MAX,
+                             f"post-final-norm state: rel_L2 {rel_final:.4%}")
+
+        rel_logits = float(np.linalg.norm(logits - ref_logits[-1])
+                           / np.linalg.norm(ref_logits[-1]))
+        self.assertLessEqual(rel_logits, LOGITS_REL_L2_MAX,
+                             f"logits: rel_L2 {rel_logits:.4%}")
         self.assertEqual(int(np.argmax(logits)), int(np.argmax(ref_logits[-1])),
                          "top-1 token disagrees with HF")
 

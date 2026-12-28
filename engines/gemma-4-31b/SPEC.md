@@ -110,12 +110,16 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
   `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
   sliding query sees exactly 1024 keys. Encoded in
   `gemma4_attention_allowed()` and unit-tested at the boundary.
-- HF parity is gated on a reference dump from
-  `ananke/tools/gemma4_export/capture_hf_oracle.py`. That script needs
-  torch >= 2.6 (the pinned transformers requires it); the capture has
-  not yet been run in an environment with a compatible torch, so the
-  parity test currently skips. The oracle itself runs the full
-  60-layer FP16 AOT end to end.
+- HF parity passes. The reference dump
+  (`tests/fixtures/gemma4_hf_oracle.npz`, 13 tokens) was captured with
+  `ananke/tools/gemma4_export/capture_hf_oracle.py` on a torch 2.15 /
+  transformers 5.24.1 / MPS environment against the pinned checkpoint.
+  Parity is judged by per-layer relative-L2 (≤3%; observed ≤2.0% over
+  all 61 slices, including after applying `output_norm` to slice 60)
+  and logits relative-L2 plus top-1 agreement, because the BF16
+  reference is too noisy for elementwise allclose at near-zero
+  magnitudes. HF's `hidden_states[60]` is the post-final-norm state;
+  slices 0..59 are the pre-norm decoder outputs.
 
 ## Skeleton landed with this freeze
 
