@@ -205,6 +205,64 @@ class MuseCheckpointTests(unittest.TestCase):
         self.assertIn(b"\x0e", fallback_wire)
         self.assertEqual(history(directory), expected)
 
+    def test_in_process_checkpoint_rolls_back_one_rejected_turn(self):
+        identifier = self.tool(
+            "session_create", checkpoint=True).stdout.strip()
+        directory, output, backend, log = self.start(
+            identifier, True, "rollback.log")
+        self.tool(
+            "input_frontend", "--session-id", identifier,
+            "--prompt", QUESTIONS[0], checkpoint=True)
+        self.wait(
+            lambda: log.read_text(errors="replace").count(
+                "Generation complete:") == 1,
+            backend, log, "the priming reply")
+        target = struct.unpack_from(
+            "<Q", (directory / "context.meta").read_bytes(),
+            END_OFFSET)[0]
+
+        self.tool(
+            "input_frontend", "--session-id", identifier,
+            "--rollback-checkpoint", "--prompt", QUESTIONS[1],
+            checkpoint=True)
+        self.wait(
+            lambda: log.read_text(errors="replace").count(
+                "Generation complete:") == 2,
+            backend, log, "the rejected reply")
+        rejected = history(directory)[target:]
+
+        self.tool(
+            "shutdown", "--session-id", identifier,
+            "--rollback-to", str(target), checkpoint=True)
+        current = struct.unpack_from(
+            "<Q", (directory / "context.meta").read_bytes(),
+            END_OFFSET)[0]
+        self.assertEqual(current, target)
+        self.assertIsNone(
+            backend.poll(), "rollback restarted the backend")
+        with (directory / "mamba.state").open("rb") as stream:
+            self.assertEqual(
+                struct.unpack_from("<Q", stream.read(32), 24)[0],
+                target)
+
+        self.tool(
+            "input_frontend", "--session-id", identifier,
+            "--rollback-checkpoint", "--prompt", QUESTIONS[1],
+            checkpoint=True)
+        self.wait(
+            lambda: log.read_text(errors="replace").count(
+                "Generation complete:") == 3,
+            backend, log, "the corrected reply")
+        self.assertEqual(history(directory)[target:], rejected)
+        self.assertIn(
+            "Rolled back the rejected turn",
+            log.read_text(errors="replace"))
+        self.tool(
+            "shutdown", "--session-id", identifier,
+            checkpoint=True)
+        self.assertEqual(backend.wait(timeout=600), 0)
+        output.communicate(timeout=60)
+
 
 if __name__ == "__main__":
     unittest.main()

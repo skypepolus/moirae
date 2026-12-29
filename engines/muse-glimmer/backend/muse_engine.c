@@ -60,6 +60,19 @@ static QwenSession session;
 static QwenSessionBackendLink backend_link;
 static MuseImages *images;
 
+typedef struct {
+    int valid;
+    uint64_t history_end;
+    uint32_t sequence_length;
+    uint32_t image_count;
+    MoiraeSampler sampler;
+    void *rings;
+    size_t ring_bytes;
+    uint64_t ring_rows;
+} TurnCheckpoint;
+
+static TurnCheckpoint turn_checkpoint;
+
 static double monotonic_seconds(void) {
     struct timeval now;
     gettimeofday(&now, NULL);
@@ -419,6 +432,162 @@ static int restore_ring_snapshot(
     return result;
 }
 
+static uint32_t current_image_count(void) {
+    uint32_t count = 0;
+    (void)muse_images_list(images, &count);
+    return count;
+}
+
+static int turn_checkpoint_now(
+    const void *kv, uint64_t context_start,
+    uint64_t history_end, uint32_t sequence_length) {
+    metal_commit_and_wait();
+    uint64_t rows = history_end - context_start;
+    size_t ring_bytes = checkpoint_ring_bytes(rows);
+    if (!ring_bytes) {
+        free(turn_checkpoint.rings);
+        turn_checkpoint.rings = NULL;
+    } else if (!turn_checkpoint.rings ||
+               turn_checkpoint.ring_bytes != ring_bytes) {
+        void *replacement = realloc(
+            turn_checkpoint.rings, ring_bytes);
+        if (!replacement) return -1;
+        turn_checkpoint.rings = replacement;
+    }
+    if (ring_bytes)
+        copy_ring_snapshot(turn_checkpoint.rings, kv, rows);
+    turn_checkpoint.history_end = history_end;
+    turn_checkpoint.sequence_length = sequence_length;
+    turn_checkpoint.image_count = current_image_count();
+    turn_checkpoint.sampler = sampler;
+    turn_checkpoint.ring_bytes = ring_bytes;
+    turn_checkpoint.ring_rows = rows;
+    turn_checkpoint.valid = 1;
+    return 0;
+}
+
+static int rollback_turn(
+    QwenSession *live, void *kv, uint64_t target,
+    uint64_t context_start, uint64_t *processed_end,
+    uint32_t *sequence_length, uint64_t *saved_end,
+    int *kept_checkpoint, const CC_SHA256_CTX *checkpoint_hash) {
+    if (!turn_checkpoint.valid ||
+        target != turn_checkpoint.history_end ||
+        current_image_count() != turn_checkpoint.image_count) {
+        fprintf(stderr,
+                "[Backend] The pre-prompt rollback checkpoint "
+                "is unavailable.\n");
+        return -1;
+    }
+    uint64_t nobody =
+        qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
+    uint64_t owner = qwen_session_owner_value(
+        QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
+    uint64_t expected_owner = nobody;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->owner, &expected_owner, owner,
+            memory_order_acq_rel, memory_order_acquire)) {
+        fprintf(stderr,
+                "[Backend] Cannot claim the session for rollback.\n");
+        return -1;
+    }
+    uint32_t ready = QWEN_SESSION_READY;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->status, &ready,
+            QWEN_SESSION_PROCESSING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        release_session_owner(live, owner);
+        fprintf(stderr, "[Backend] Session is not idle for rollback.\n");
+        return -1;
+    }
+
+    uint64_t end = atomic_load_explicit(
+        &live->metadata->end_offset, memory_order_acquire);
+    int ok = target <= end &&
+             end <= live->history_size / sizeof(uint32_t);
+    if (ok) {
+        metal_commit_and_wait();
+        if (turn_checkpoint.ring_bytes &&
+            restore_ring_snapshot(
+                kv, kv_path, turn_checkpoint.rings,
+                turn_checkpoint.ring_rows)) ok = 0;
+        if (ok) {
+            memset(
+                live->tokens + target, 0,
+                (size_t)(end - target) * sizeof(*live->tokens));
+            atomic_store_explicit(
+                &live->metadata->end_offset, target,
+                memory_order_release);
+            ok = qwen_session_sync(live) == 0;
+        }
+    }
+    if (ok) {
+        *processed_end = turn_checkpoint.history_end;
+        *sequence_length = turn_checkpoint.sequence_length;
+        sampler = turn_checkpoint.sampler;
+        if (*saved_end > target) {
+            int replaced = 0;
+            if (kv_persistent && target > context_start) {
+                uint32_t epoch = atomic_load_explicit(
+                    &live->metadata->history_epoch,
+                    memory_order_acquire);
+                uint8_t fingerprint[
+                    MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+                checkpoint_fingerprint(
+                    checkpoint_hash, live->tokens,
+                    context_start, target,
+                    turn_checkpoint.rings,
+                    turn_checkpoint.ring_bytes, fingerprint);
+                if (checkpoint_save(
+                        (uint64_t)live->metadata->session_id,
+                        epoch, target, fingerprint,
+                        turn_checkpoint.rings,
+                        turn_checkpoint.ring_bytes) == 0) {
+                    *saved_end = target;
+                    *kept_checkpoint = 1;
+                    replaced = 1;
+                } else {
+                    fprintf(stderr,
+                            "[Backend] Cannot replace the "
+                            "post-turn Muse checkpoint at rollback; "
+                            "a restart will replay safely.\n");
+                }
+            }
+            if (!replaced) {
+                char checkpoint_path[4096];
+                if (!mamba_checkpoint_path(
+                        (uint64_t)live->metadata->session_id,
+                        checkpoint_path,
+                        sizeof checkpoint_path) &&
+                    unlink(checkpoint_path) && errno != ENOENT) {
+                    fprintf(stderr,
+                            "[Backend] Cannot remove the stale Muse "
+                            "checkpoint: %s\n", strerror(errno));
+                }
+                *saved_end = context_start;
+                *kept_checkpoint = 0;
+            }
+        }
+    }
+    if (ok) {
+        atomic_store_explicit(
+            &live->metadata->status, QWEN_SESSION_READY,
+            memory_order_release);
+        release_session_owner(live, owner);
+        turn_checkpoint.valid = 0;
+        printf(
+            "[Backend] Rolled back the rejected turn to token %llu.\n",
+            (unsigned long long)target);
+        fflush(stdout);
+        return 0;
+    }
+    atomic_store_explicit(
+        &live->metadata->status, QWEN_SESSION_ERROR,
+        memory_order_release);
+    release_session_owner(live, owner);
+    return -1;
+}
+
 static int flush_global_rows(
     void *kv, const char *kv_file, uint64_t from_row,
     uint64_t to_row) {
@@ -765,7 +934,21 @@ int main(int argc, char **argv) {
             continue;
         if (frame.session_id != session_id) continue;
         if (frame.cmd == UDS_CMD_SHUTDOWN) break;
-        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT) continue;
+        if (frame.cmd == UDS_CMD_ROLLBACK) {
+            if (rollback_turn(
+                    &session, kv_map, frame.history_offset,
+                    context_start, &processed_end,
+                    &sequence_length, &saved_end,
+                    &checkpoint_kept, &checkpoint_hash)) {
+                atomic_store_explicit(
+                    &session.metadata->status,
+                    QWEN_SESSION_ERROR, memory_order_release);
+            }
+            continue;
+        }
+        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT &&
+            frame.cmd != UDS_CMD_SUBMIT_ROLLBACK) continue;
+        turn_checkpoint.valid = 0;
 
         uint64_t owner = qwen_session_owner_value(
             QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
@@ -806,6 +989,15 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (frame.cmd == UDS_CMD_SUBMIT_ROLLBACK &&
+            turn_checkpoint_now(
+                kv_map, context_start, processed_end,
+                sequence_length)) {
+            turn_checkpoint.valid = 0;
+            fprintf(stderr,
+                    "[Backend] Could not keep a pre-prompt Muse "
+                    "rollback checkpoint; a rejected turn will replay.\n");
+        }
         const uint64_t context_limit =
             context_start + MOIRAE_ACTIVE_CONTEXT_LIMIT;
         const uint64_t prefill_end =
@@ -857,6 +1049,9 @@ int main(int argc, char **argv) {
             exit_status = 1;
             break;
         }
+        if (turn_checkpoint.valid &&
+            current_image_count() != turn_checkpoint.image_count)
+            turn_checkpoint.valid = 0;
         const size_t visual_weights =
             muse_images_weight_bytes(images);
         if (visual_weights &&
@@ -1117,6 +1312,7 @@ int main(int argc, char **argv) {
     }
 
     metal_commit_and_wait();
+    free(turn_checkpoint.rings);
     uint64_t final_history_end = atomic_load_explicit(
         &session.metadata->end_offset, memory_order_acquire);
     if (kv_persistent && exit_status == 0 &&
