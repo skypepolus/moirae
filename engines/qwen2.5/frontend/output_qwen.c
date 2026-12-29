@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "shm_ipc_protocol.h"
+#include "moirae_wire.h"
 #include "qwen_session.h"
 #include "qwen_tokens.h"
 #include "qwen_model_config.h"
@@ -102,6 +103,9 @@ int main(int argc, char** argv) {
             frame.session_id != session_id) continue;
         if (frame.cmd == UDS_CMD_SHUTDOWN) {
             shutting_down = 1;
+        } else if (frame.cmd == UDS_CMD_ECHO_PROGRESS || frame.cmd == UDS_CMD_ECHO_PREFILL) {
+            moirae_wire_progress(frame.token_count, frame.history_offset,
+                                 frame.cmd == UDS_CMD_ECHO_PROGRESS, color);
         } else if (frame.cmd == UDS_CMD_ECHO_TOKEN) {
             if (frame.history_offset >= session.history_size / sizeof(uint32_t)) {
                 QwenSession resized;

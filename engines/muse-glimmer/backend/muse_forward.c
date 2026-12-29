@@ -464,8 +464,9 @@ static void gated_attention(
     metal_barrier();
 }
 
-void muse_forward(
-    MuseForward *forward, uint32_t tokens, uint32_t kv_start) {
+int muse_forward_with_progress(
+    MuseForward *forward, uint32_t tokens, uint32_t kv_start,
+    int (*completed)(void *, uint32_t), void *context) {
     rms_norm(
         forward, forward->norm, forward->hidden,
         &forward->weights->layers[0].attn_norm, tokens, MUSE_RMS_EPS);
@@ -498,7 +499,18 @@ void muse_forward(
         sandwich_add_norm(
             forward, forward->down, &weights->post_ffw_norm, next, tokens);
         metal_barrier();
+        if (completed && layer + 1 < MUSE_LAYERS) {
+            /* Keep the attention chunk intact. Enqueuing a layer is not progress. */
+            metal_commit_and_wait();
+            if (completed(context, layer + 1)) return -1;
+        }
     }
+    return 0;
+}
+
+void muse_forward(
+    MuseForward *forward, uint32_t tokens, uint32_t kv_start) {
+    muse_forward_with_progress(forward, tokens, kv_start, NULL, NULL);
 }
 
 void muse_softcap_logits(MuseForward *forward, void *logits) {

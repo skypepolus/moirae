@@ -239,6 +239,9 @@ int main(int argc, char **argv) {
                     close(backend);
                 }
             }
+        } else if (frame.cmd == UDS_CMD_ECHO_PROGRESS || frame.cmd == UDS_CMD_ECHO_PREFILL) {
+            moirae_wire_progress(frame.token_count, frame.history_offset,
+                                 frame.cmd == UDS_CMD_ECHO_PROGRESS, color);
         } else if (frame.cmd == UDS_CMD_ECHO_BEGIN) {
             reply_start = 1;
             reply_bracket_checked = 0;

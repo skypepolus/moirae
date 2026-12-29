@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <CommonCrypto/CommonDigest.h>
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 #include "metal_bridge.h"
 #include "moirae_generation_limit.h"
 #include "moirae_memory.h"
@@ -748,6 +749,7 @@ int main(int argc, char** argv) {
         uint32_t next_token = 0;
         int has_next_token = 0;
         double prefill_start_time = get_time_sec();
+        PrefillProgress progress = prefill_begin(output_path, &frame, prefill_token_count, Q35_LAYERS);
 
         if (frame.cmd == UDS_CMD_SUBMIT_ROLLBACK &&
             turn_checkpoint_now(forward, images, processed_history_end, scanned_end,
@@ -767,6 +769,7 @@ int main(int argc, char** argv) {
         scanned_end = prefill_end;
         cursor.images = q35_images_list(images, &cursor.count);
 
+        int progress_failed = 0;
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
             if (chunk_tokens > Q35_MAX_TOKENS) chunk_tokens = Q35_MAX_TOKENS;
@@ -797,7 +800,13 @@ int main(int argc, char** argv) {
             }
             metal_barrier();
             q35_cursor_next(&cursor, chunk_tokens, positions);
-            q35_forward(forward, chunk_tokens, current_seq_len, positions);
+            progress.first = processed_history_end - prefill_start;
+            progress.count = chunk_tokens;
+            if (q35_forward_with_progress(forward, chunk_tokens, current_seq_len, positions,
+                                          chunk_tokens > 1 ? prefill_layer : NULL, &progress)) {
+                progress_failed = 1;
+                break;
+            }
             current_seq_len += chunk_tokens;
             processed_history_end += chunk_tokens;
 
@@ -810,6 +819,16 @@ int main(int argc, char** argv) {
             } else {
                 metal_commit_and_wait();
             }
+            if (prefill_report(&progress, processed_history_end - prefill_start)) {
+                progress_failed = 1;
+                break;
+            }
+        }
+        if (progress_failed) {
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR, memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
 
         double prefill_elapsed = get_time_sec() - prefill_start_time;

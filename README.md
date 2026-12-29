@@ -200,10 +200,9 @@ mismatch is not fatal; the session history is replayed as before.
 A checkpoint is written after a completed reply when at least 8,192 tokens
 have passed since the last one and on a clean stop after 256 new tokens.
 `MOIRAE_MUSE_CHECKPOINT=0` disables it, and
-`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During a resume that
-needs replay, the output transport reports bounded `current/total` token
-progress; Moirai displays it without putting progress into the assistant's
-answer and resets its inactivity deadline on each frame. The persistent
+`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During replay and
+long prefills, both Muse profiles report completed layer work within each
+batch without changing attention chunk boundaries. The persistent
 files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
 policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
 with clean and killed restarts, and exercises an invalid-marker full replay.
@@ -632,6 +631,13 @@ characters, so a program can drive a session through pipes;
   reading a reply in a terminal they are coloured text instead (`--color`
   forces it, `--no-color` prevents it); programs, the gateways included, always
   use `--no-color` and the GS form.
+- **Progress.** Before STX the frontend can send `SO current/total SUB`
+  (history replay) or `SI current/total SUB` (prompt prefill). Counts are
+  token-equivalents of completed work, updated about once per second at
+  GPU completion boundaries. They are neither generated text nor durable
+  checkpoint offsets. The gateway can recognize a fresh prompt containing
+  an earlier conversation as replay. Increasing counts keep the gateway's
+  10-second inactivity timer alive even on a long wait for the first token.
 - **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
   `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
   the chat template and allows `GS name SUB` and `US digits SUB`. The output

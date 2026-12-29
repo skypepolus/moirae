@@ -274,7 +274,8 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
 }
 
-void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_t *positions) {
+int q35_forward_with_progress(Q35Forward *f, uint32_t tokens, uint32_t kv_start,
+                              const int32_t *positions, int (*completed)(void *, uint32_t), void *context) {
     memcpy(metal_buffer_contents(f->positions), positions, (size_t)tokens * 3 * sizeof *positions);
     rms_norm(f, f->norm, f->hidden, &f->w->layers[0].attn_norm, tokens);
     metal_barrier();
@@ -295,5 +296,14 @@ void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_
         const TensorRef *next = l + 1 < Q35_LAYERS ? &f->w->layers[l + 1].attn_norm : &f->w->output_norm;
         add_and_norm(f, f->down, next, tokens);
         metal_barrier();
+        if (completed && l + 1 < Q35_LAYERS) {
+            metal_commit_and_wait();
+            if (completed(context, l + 1)) return -1;
+        }
     }
+    return 0;
+}
+
+void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_t *positions) {
+    q35_forward_with_progress(f, tokens, kv_start, positions, NULL, NULL);
 }

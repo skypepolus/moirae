@@ -8,7 +8,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef MOIRAE_TEMPERATURE
@@ -30,6 +29,7 @@
 #include "muse_images.h"
 #include "muse_forward.h"
 #include "muse_weights.h"
+#include "prefill_progress.h"
 #include "qwen_model_config.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
@@ -83,12 +83,6 @@ typedef struct {
 } TurnCheckpoint;
 
 static TurnCheckpoint turn_checkpoint;
-
-static double monotonic_seconds(void) {
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    return (double)now.tv_sec + (double)now.tv_usec / 1e6;
-}
 
 static void release_session_owner(
     QwenSession *live, uint64_t owner) {
@@ -761,7 +755,7 @@ static int checkpoint_now(
     CheckpointHash *base, const uint32_t *tokens,
     uint32_t epoch, uint64_t start, uint64_t from_end,
     uint64_t covers_end) {
-    double began = monotonic_seconds();
+    double began = moirae_monotonic_seconds();
     metal_commit_and_wait();
     uint64_t rows = covers_end - start;
     size_t ring_bytes = checkpoint_ring_bytes(rows);
@@ -794,25 +788,11 @@ static int checkpoint_now(
         "[Backend] Saved a Muse KV checkpoint covering "
         "%llu tokens in %.3f s.\n",
         (unsigned long long)covers_end,
-        monotonic_seconds() - began);
+        moirae_monotonic_seconds() - began);
     fflush(stdout);
     (void)moirae_trim_kv_caches(
         moirae_kv_cache_limit(), id);
     return 0;
-}
-
-static int emit_replay_progress(
-    int output, uint64_t session_id, uint64_t current,
-    uint64_t total) {
-    UDSControlFrame progress = {
-        .cmd = UDS_CMD_ECHO_PROGRESS,
-        .session_id = session_id,
-        .token_count = current > UINT32_MAX
-            ? UINT32_MAX : (uint32_t)current,
-        .history_offset = total
-    };
-    return send_control_frame(output, &progress) ==
-        (int)sizeof progress ? 0 : -1;
 }
 
 int main(int argc, char **argv) {
@@ -1137,7 +1117,7 @@ int main(int argc, char **argv) {
         const uint64_t prefill_end =
             history_end < context_limit ? history_end : context_limit;
         const uint64_t prefill_start = processed_end;
-        const double prefill_began = monotonic_seconds();
+        const double prefill_began = moirae_monotonic_seconds();
         uint32_t next_token = 0;
         int have_next = 0;
 
@@ -1149,17 +1129,12 @@ int main(int argc, char **argv) {
             release_session_owner(&session, owner);
             continue;
         }
-        int replaying =
-            frame.history_offset > prefill_start;
-        const uint64_t replay_total =
-            frame.history_offset - context_start;
-        uint64_t replay_reported =
-            prefill_start - context_start;
-        double replay_reported_at = prefill_began;
-        if (replaying &&
-            emit_replay_progress(
-                output, session_id, replay_reported,
-                replay_total)) {
+        /* The gateway can submit the entire conversation at offset zero.
+         * Count only the work left after restoring any usable checkpoint. */
+        PrefillProgress progress = prefill_begin(
+            output_socket, &frame, prefill_end - prefill_start, MUSE_LAYERS);
+        if ((frame.history_offset > prefill_start || progress.total >= MUSE_MAX_TOKENS) &&
+            prefill_report(&progress, 0)) {
             fprintf(stderr,
                     "[Backend] Cannot send Muse replay progress.\n");
             atomic_store_explicit(
@@ -1241,32 +1216,16 @@ int main(int argc, char **argv) {
             inject_images(
                 forward, processed_end, processed_end + count);
             metal_barrier();
-            muse_forward(forward, count, sequence_length);
+            progress.first = (uint32_t)(processed_end - prefill_start);
+            progress.count = count;
+            if (muse_forward_with_progress(
+                    forward, count, sequence_length,
+                    count > 1 ? prefill_layer : NULL, &progress)) {
+                progress_failed = 1;
+                break;
+            }
             processed_end += count;
             sequence_length += count;
-
-            if (replaying) {
-                uint64_t replayed_end =
-                    processed_end < frame.history_offset
-                        ? processed_end : frame.history_offset;
-                uint64_t replayed =
-                    replayed_end - context_start;
-                double now = monotonic_seconds();
-                if ((replayed > replay_reported &&
-                     now - replay_reported_at >= 1.0) ||
-                    replayed_end == frame.history_offset) {
-                    if (emit_replay_progress(
-                            output, session_id, replayed,
-                            replay_total)) {
-                        progress_failed = 1;
-                        break;
-                    }
-                    replay_reported = replayed;
-                    replay_reported_at = now;
-                    if (replayed_end == frame.history_offset)
-                        replaying = 0;
-                }
-            }
 
             if (processed_end == prefill_end &&
                 sequence_length < MOIRAE_ACTIVE_CONTEXT_LIMIT) {
@@ -1278,6 +1237,10 @@ int main(int argc, char **argv) {
             } else {
                 /* The next chunk reuses the GPU's input token buffer. */
                 metal_commit_and_wait();
+            }
+            if (prefill_report(&progress, processed_end - prefill_start)) {
+                progress_failed = 1;
+                break;
             }
         }
         muse_images_reset(images);
@@ -1293,7 +1256,7 @@ int main(int argc, char **argv) {
             break;
         }
         const double prefill_elapsed =
-            monotonic_seconds() - prefill_began;
+            moirae_monotonic_seconds() - prefill_began;
         printf(
             "[Backend] Prefill complete: %llu tokens in %.3f s "
             "(%.2f tok/s, context %u/%u).\n",
@@ -1349,7 +1312,7 @@ int main(int argc, char **argv) {
         }
 
         uint32_t generated = 0;
-        double decode_began = monotonic_seconds();
+        double decode_began = moirae_monotonic_seconds();
         while (have_next &&
                next_token != MOIRAE_EOS_TOKEN &&
                next_token != MOIRAE_ALT_EOS_TOKEN &&
@@ -1434,7 +1397,7 @@ int main(int argc, char **argv) {
         release_session_owner(&session, owner);
         close(output);
 
-        double elapsed = monotonic_seconds() - decode_began;
+        double elapsed = moirae_monotonic_seconds() - decode_began;
         double rate = elapsed ? generated / elapsed : 0.0;
 #ifdef MUSE_KIVI
         uint64_t traffic = 0;

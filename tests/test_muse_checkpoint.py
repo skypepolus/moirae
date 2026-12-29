@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -292,8 +293,19 @@ class MuseCheckpointTests(unittest.TestCase):
         from tests.benchmark_granite_kivi import clone_session
 
         sid = self.tool("session_create", checkpoint=True).stdout.strip()
-        source, log, _ = self.turn(sid, "Depot 17 has green doors. " * 350 + QUESTIONS[0])
+        source, log, initial = self.turn(sid, "Depot 17 has green doors. " * 350 + QUESTIONS[0])
         self.assertIn("Muse KIVI-8 G128", log)
+        # A gateway can rebuild the conversation as one prompt in a fresh session.
+        prefix, _, reply = initial.partition(b"\x02")
+        total = int(re.search(r"Prefill complete: (\d+) tokens", log)[1])
+        updates = [(int(a), int(b)) for a, b in re.findall(rb"\x0f(\d+)/(\d+)\x1a", prefix)]
+        self.assertTrue(updates)
+        self.assertEqual(updates[0], (0, total))
+        self.assertTrue(any(0 < current < 2048 for current, _ in updates))
+        self.assertEqual(updates[-1], (total, total))
+        self.assertEqual({n for _, n in updates}, {total})
+        self.assertTrue(all(a[0] < b[0] for a, b in zip(updates, updates[1:])))
+        self.assertNotIn(b"\x0f", reply)
         before = history(source)
         self.assertGreater(len(before), 2048)
         self.assertNotEqual(len(before) % 128, 0)

@@ -188,7 +188,7 @@ rwkv7_session_tools: tools/qwen_session_create.c \
 		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_session_status.c \
 		shared/qwen_session.c -o $(RWKV7_BUILD_DIR)/rwkv7_session_status
 
-rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
+rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c include/prefill_progress.h \
 		engines/rwkv7/backend/rwkv7_model.m \
 		engines/rwkv7/backend/rwkv7_session.c \
 		$(RWKV7_METAL_SOURCES) \
@@ -203,7 +203,7 @@ rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
 		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
 		$(LDFLAGS) -o $(RWKV7_BUILD_DIR)/rwkv7_backend
 
-rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c \
+rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c $(ANANKE)/include/moirae_wire.h \
 		engines/rwkv7/frontend/rwkv7_output.c \
 		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
 		shared/shm_utils.c shared/uds_server.c shared/uds_client.c
@@ -805,7 +805,7 @@ MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
 	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
-	include/moirae_sampler.h include/moirae_generation_limit.h include/moirae_memory.h \
+	include/moirae_sampler.h include/moirae_generation_limit.h include/moirae_memory.h include/prefill_progress.h \
 	include/shm_ipc_protocol.h include/mamba_checkpoint.h include/kv_cache_limit.h
 MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B $(MUSE_CACHE_FLAGS)
 MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
@@ -1118,7 +1118,7 @@ $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/
 		$$($(1)_EXTRA_BACKEND) $$($(1)_BACKEND_DEPS) \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_$(2))/granite_kernels.metallib \
 		$$($(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_$(2))
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
@@ -1501,7 +1501,7 @@ QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
 define QWEN35_BACKEND_RULES
 $(call QWEN35_PRECISION_RULES,qwen3_5_27b,QWEN35_27B,$(1),$(QWEN35_27B_DIR))
 $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c \
-		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h \
+		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h include/prefill_progress.h \
 		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
 		$$(SAMPLING_STAMP)
 	@echo "[$$(QWEN35_27B_MODEL)] $(1): context limit $$(QWEN35_27B_CONTEXT_$(1)) tokens (QWEN35_27B_CONTEXT=N sets it)"
@@ -1538,7 +1538,7 @@ $$(QWEN35_27B_DIR)/$(1)/qwen3_5_input_frontend: $$(SRC_QWEN)/frontend/input_qwen
 		$$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
 		-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Foundation -lm \
 		-o $$@
-$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h $$(ANANKE)/include/moirae_wire.h
 	mkdir -p $$(@D)
 	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) \
 		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
@@ -1610,7 +1610,7 @@ $$($(1)_FP16)/granite_h_kernels_metal4.metallib: $$(GRANITE_H_KERNEL_DEPS) | $$(
 
 $$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) include/mamba_checkpoint.h \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/granite_h_kernels.metallib \
 		$$($(1)_FP16)/granite_h_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
@@ -1736,7 +1736,7 @@ $$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include
 
 $$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/$(1)_kernels.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(BITNET_BACKEND_SOURCES) -o $$@
 
@@ -1837,7 +1837,7 @@ $(DEEPSEEK_FP16_DIR)/deepseek_backend \
 	$(Q4_K64_DIR)/qwen_backend_validate \
 	$(Q4_K_M_DIR)/qwen_backend \
 	$(Q4_K_M_DIR)/qwen_backend_validate \
-	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP)
+	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP) include/prefill_progress.h
 
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py

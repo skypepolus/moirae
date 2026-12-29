@@ -352,8 +352,11 @@ def run_muse_case(name, case, fixtures, weights, timeout, engine=MUSE):
         if len(tokens) != end:
             raise RuntimeError("truncated Muse token history")
         reply = wire.read_bytes()
-        if not reply.startswith(b"\x02") or reply[-1:] not in (b"\x03", b"\x17"):
+        prefix, begin, body = reply.partition(b"\x02")
+        if (not begin or not re.fullmatch(rb"(?:[\x0e\x0f][0-9]+/[0-9]+\x1a)*", prefix)
+                or body[-1:] not in (b"\x03", b"\x17")):
             raise RuntimeError(f"{name}: invalid Muse reply framing")
+        reply = begin + body
         eos = reply.endswith(b"\x03")
         if name == "tool":
             start, stop = b"\x1d<tool_call>\x1a", b"\x1d</tool_call>\x1a"

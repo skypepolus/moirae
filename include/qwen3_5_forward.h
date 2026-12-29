@@ -33,6 +33,8 @@ void *q35_norm(const Q35Forward *f);
  * state carries over from the previous call, so the passes must follow one another in order.
  */
 void q35_forward(Q35Forward *f, uint32_t tokens, uint32_t kv_start, const int32_t *positions);
+int q35_forward_with_progress(Q35Forward *f, uint32_t tokens, uint32_t kv_start,
+                              const int32_t *positions, int (*completed)(void *, uint32_t), void *context);
 
 /*
  * Replaces `rows` rows of the hidden buffer, from `dst_row`, with FP16 rows of the model's width read from

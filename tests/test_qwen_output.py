@@ -266,10 +266,13 @@ def main():
             sid, directory = sessions[0]
             sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             sender.connect(str(directory / "output.sock"))
+            sender.send(FRAME.pack(0x800, int(sid, 16), 32, 512))
+            sender.send(FRAME.pack(0x400, int(sid, 16), 256, 512))
             sender.send(FRAME.pack(8, int(sid, 16), 0, 0))
             sender.close()
-            _, error = outputs[0].communicate(timeout=5)
+            remaining, error = outputs[0].communicate(timeout=5)
             assert outputs[0].returncode == 0, error
+            assert remaining == b"\x0f32/512\x1a\x0e256/512\x1a", remaining
             assert not (directory / "output.sock").exists()
         finally:
             for output in outputs:
