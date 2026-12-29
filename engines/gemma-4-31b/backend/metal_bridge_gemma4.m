@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "gemma4_config.h"
+#include "gemma4_precision.h"
 #include "moirae_paths.h"
 
 static id<MTLDevice> device = nil;
@@ -97,8 +98,8 @@ int gemma4_metal_build_pipelines(const char *metallib_path) {
               error.localizedDescription);
         return -1;
     }
-    pso_embed_batched = load_pipeline(device, lib, @"gemma4_embed_q8_0_batched");
-    pso_gemm_batched = load_pipeline(device, lib, @"gemma4_gemm_q8_0_batched");
+    pso_embed_batched = load_pipeline(device, lib, [NSString stringWithUTF8String:gemma4_embed_kernel_name]);
+    pso_gemm_batched = load_pipeline(device, lib, [NSString stringWithUTF8String:gemma4_gemm_kernel_name]);
     pso_rmsnorm_batched = load_pipeline(device, lib, @"gemma4_rmsnorm_batched");
     pso_head_norm_batched = load_pipeline(device, lib, @"gemma4_head_norm_batched");
     pso_rope_batched = load_pipeline(device, lib, @"gemma4_rope_batched");
@@ -158,7 +159,8 @@ void gemma4_metal_commit_and_wait(void) {
 // ==============================================================================
 
 void gemma4_metal_dispatch_embed_batched(void *dst, void *weights, uint64_t w_offset,
-                                         void *prompt_ids, uint32_t M, uint32_t dim) {
+                                         void *prompt_ids, uint32_t M, uint32_t dim,
+                                         uint32_t type) {
     ensure_encoder();
     float embed_scale = GEMMA4_EMBED_SCALE;
     [active_encoder setComputePipelineState:pso_embed_batched];
@@ -167,13 +169,18 @@ void gemma4_metal_dispatch_embed_batched(void *dst, void *weights, uint64_t w_of
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)prompt_ids offset:0 atIndex:2];
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:3];
     [active_encoder setBytes:&M length:sizeof(uint32_t) atIndex:4];
-    [active_encoder setBytes:&embed_scale length:sizeof(float) atIndex:5];
+    if (gemma4_weight_uses_type_arg) {
+        [active_encoder setBytes:&type length:sizeof(uint32_t) atIndex:5];
+        [active_encoder setBytes:&embed_scale length:sizeof(float) atIndex:6];
+    } else {
+        [active_encoder setBytes:&embed_scale length:sizeof(float) atIndex:5];
+    }
     [active_encoder dispatchThreads:MTLSizeMake(dim, M, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void gemma4_metal_dispatch_gemm_batched(void *C, void *A, void *weights, uint64_t w_offset,
-                                        uint32_t M, uint32_t N, uint32_t K) {
+                                        uint32_t M, uint32_t N, uint32_t K, uint32_t type) {
     ensure_encoder();
     uint32_t has_bias = 0;
     [active_encoder setComputePipelineState:pso_gemm_batched];
@@ -185,6 +192,9 @@ void gemma4_metal_dispatch_gemm_batched(void *C, void *A, void *weights, uint64_
     [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
     [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
+    if (gemma4_weight_uses_type_arg) {
+        [active_encoder setBytes:&type length:sizeof(uint32_t) atIndex:8];
+    }
     [active_encoder dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 31) / 32, 1)
                    threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 }

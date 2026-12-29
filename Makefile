@@ -447,14 +447,37 @@ $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib: $(GEMMA4_KERNEL_DIR)/common/gemma4_a
 
 gemma4_metal_cli: $(GEMMA4_Q8_0_DIR)/gemma4_metal_cli
 
-$(GEMMA4_Q8_0_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
-	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
+$(GEMMA4_Q8_0_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_precision.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
 
 # Metal Q8_0 prefill/decode parity against the Step 2a FP16 CPU oracle.
 # Skips cleanly without the Q8_0 AOT or the built metallib.
 .PHONY: gemma4_metal_cli test_gemma4_q8_0
 test_gemma4_q8_0: gemma4_prefill_cli gemma4_metal_cli
 	$(PYTHON) tests/test_gemma4_q8_0_parity.py -v
+
+# ---- Gemma 4 31B Q4_K_M Metal engine (Step 2c) ----
+GEMMA4_Q4_K_M_DIR = build/gemma-4-31b/q4_k_m
+
+$(GEMMA4_Q4_K_M_DIR):
+	mkdir -p $@
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib: $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_types.metal $(GEMMA4_KERNEL_DIR)/q4_k_m/gemma4_gemm.metal | $(GEMMA4_Q4_K_M_DIR)
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_attention.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_common.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/q4_k_m/gemma4_gemm.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_q4_k_m.air
+	xcrun -sdk macosx metallib $(GEMMA4_Q4_K_M_DIR)/gemma4_attention.air $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_common.air $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_q4_k_m.air -o $@
+
+gemma4_metal_cli_q4_k_m: $(GEMMA4_Q4_K_M_DIR)/gemma4_metal_cli
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_precision.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
+
+# Metal Q4_K_M prefill/decode parity against the Q8_0 Metal engine.
+# Skips cleanly without the Q4_K_M AOT or the built metallib.
+.PHONY: gemma4_metal_cli_q4_k_m test_gemma4_q4_k_m
+test_gemma4_q4_k_m: gemma4_metal_cli gemma4_metal_cli_q4_k_m
+	$(PYTHON) tests/test_gemma4_q4_k_m_parity.py -v
 
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):

@@ -6,7 +6,7 @@
 #include "gemma4_config.h"
 
 /*
- * Gemma 4 31B text engine on Metal, Q8_0 only (Step 2b).
+ * Gemma 4 31B text engine on Metal (Step 2b: Q8_0, Step 2c: Q4_K_M).
  *
  * Chunked prefill (chunks of at most GEMMA4_METAL_PREFILL_CHUNK tokens,
  * KV appended per chunk) plus single-token decode through the same
@@ -22,8 +22,10 @@
 
 typedef struct Gemma4MetalSession Gemma4MetalSession;
 
+/* precision is "q8_0" or "q4_k_m"; the build must link the matching
+ * gemma4_precision_*.c. */
 Gemma4MetalSession *gemma4_metal_create(const char *aot_path, const char *metallib_path,
-                                        uint32_t num_layers);
+                                        uint32_t num_layers, const char *precision);
 void gemma4_metal_free(Gemma4MetalSession *s);
 
 /* Prefill from scratch (resets the sequence). When dump_hidden is set,

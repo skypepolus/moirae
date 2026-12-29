@@ -110,6 +110,31 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
   `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
   sliding query sees exactly 1024 keys. Encoded in
   `gemma4_attention_allowed()` and unit-tested at the boundary.
+## Step 2c landed (Q4_K_M Metal engine)
+
+- `gemma4_map_weights_q4_k_m()` — same 832-tensor contract, matrices
+  as Q4_K (144 bytes / 256 values) or Q6_K (210 bytes / 256 values)
+  per the Q4_K_M tensor-type policy (`gemma4_q4_k_m_expected_type`,
+  mirroring ananke's kquant: tied embedding Q6_K; wide tensors
+  `ffn_down`/`attn_v` in more-bits layers Q6_K; all else Q4_K).
+  The policy unit test reproduces the real artifact's 353 Q4_K /
+  58 Q6_K histogram.
+- `kernels/q4_k_m/gemma4_gemm.metal` — the generic Qwen/Granite
+  Q4_K_M GEMM/embed kernels carry over unchanged (every Gemma
+  dimension is divisible by 256); embed takes the `sqrt(hidden)`
+  scale. The engine/bridge are precision-selected through
+  `gemma4_precision_{q8_0,q4_k_m}.c` (kernel names + type-arg flag),
+  and each GEMM/embed dispatch passes the tensor's ggml_type.
+- `tests/test_gemma4_q4_k_m_parity.py` (`make test_gemma4_q4_k_m`) —
+  prefill and greedy decode parity against the Q8_0 Metal engine.
+  Gates separate structure from quantization noise: every slice
+  finite, layers 0..10 within 3% relative-L2, all slices within 25%,
+  logits within 10%, top-1 and decode chains identical. Q4_K_M
+  divergence grows smoothly with depth (1% early, ~20% at layer 59)
+  because Gemma's late-layer outliers amplify per-group quantization
+  error; both higher-precision references agree with each other at
+  <=2%, so this is quantization, not a misread tensor type.
+
 ## Step 2b landed (Q8_0 Metal engine)
 
 - `gemma4_map_weights_q8_0()` — same 832-tensor contract as the FP16

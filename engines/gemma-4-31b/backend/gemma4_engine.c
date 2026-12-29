@@ -25,9 +25,11 @@ extern void *gemma4_metal_buffer_contents(void *buffer);
 extern void gemma4_metal_commit_and_wait(void);
 extern void gemma4_metal_barrier(void);
 extern void gemma4_metal_dispatch_embed_batched(void *dst, void *weights, uint64_t w_offset,
-                                                 void *prompt_ids, uint32_t M, uint32_t dim);
+                                                 void *prompt_ids, uint32_t M, uint32_t dim,
+                                                 uint32_t type);
 extern void gemma4_metal_dispatch_gemm_batched(void *C, void *A, void *weights,
-                                               uint64_t w_offset, uint32_t M, uint32_t N, uint32_t K);
+                                               uint64_t w_offset, uint32_t M, uint32_t N, uint32_t K,
+                                               uint32_t type);
 extern void gemma4_metal_dispatch_rmsnorm_batched(void *out, void *in, void *weights,
                                                   uint64_t w_offset, float eps, uint32_t dim,
                                                   uint32_t M);
@@ -135,7 +137,7 @@ static int alloc_buffers(Gemma4MetalSession *s) {
 }
 
 Gemma4MetalSession *gemma4_metal_create(const char *aot_path, const char *metallib_path,
-                                        uint32_t num_layers) {
+                                        uint32_t num_layers, const char *precision) {
     if (!aot_path || !metallib_path || num_layers < 1 || num_layers > GEMMA4_LAYERS) return NULL;
 
     int fd = open(aot_path, O_RDONLY);
@@ -165,8 +167,18 @@ Gemma4MetalSession *gemma4_metal_create(const char *aot_path, const char *metall
     s->weights_size = (size_t)st.st_size;
     s->num_layers = num_layers;
 
-    if (gemma4_map_weights_q8_0(map, (size_t)st.st_size, &s->model) != 0) {
-        fprintf(stderr, "Failed to map %s (Q8_0 AOT required).\n", aot_path);
+    int map_rc;
+    if (strcmp(precision, "q4_k_m") == 0) {
+        map_rc = gemma4_map_weights_q4_k_m(map, (size_t)st.st_size, &s->model);
+    } else if (strcmp(precision, "q8_0") == 0) {
+        map_rc = gemma4_map_weights_q8_0(map, (size_t)st.st_size, &s->model);
+    } else {
+        fprintf(stderr, "Unknown precision '%s' (expected q8_0 or q4_k_m).\n", precision);
+        gemma4_metal_free(s);
+        return NULL;
+    }
+    if (map_rc != 0) {
+        fprintf(stderr, "Failed to map %s (%s AOT required).\n", aot_path, precision);
         gemma4_metal_free(s);
         return NULL;
     }
@@ -244,12 +256,12 @@ static void forward_layers(Gemma4MetalSession *s, uint32_t M, uint64_t base_pos,
         gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden, s->mtl_weights,
                                               lw->attn_norm.offset, GEMMA4_RMS_EPS, H, M);
         gemma4_metal_dispatch_gemm_batched(s->q, s->norm, s->mtl_weights, lw->wq.offset,
-                                           M, q_dim, H);
+                                           M, q_dim, H, lw->wq.ggml_type);
         gemma4_metal_dispatch_gemm_batched(s->k, s->norm, s->mtl_weights, lw->wk.offset,
-                                           M, k_dim, H);
+                                           M, k_dim, H, lw->wk.ggml_type);
         if (!is_full) {
             gemma4_metal_dispatch_gemm_batched(s->v, s->norm, s->mtl_weights, lw->wv.offset,
-                                               M, k_dim, H);
+                                               M, k_dim, H, lw->wv.ggml_type);
             gemma4_metal_dispatch_head_norm_batched(s->v, s->v, s->mtl_weights, lw->wv.offset,
                                                     GEMMA4_RMS_EPS, kv_heads, head_dim, M, 0);
         } else {
@@ -274,7 +286,7 @@ static void forward_layers(Gemma4MetalSession *s, uint32_t M, uint64_t base_pos,
                                                  head_dim,
                                                  is_full ? 0 : GEMMA4_SLIDING_WINDOW, M);
         gemma4_metal_dispatch_gemm_batched(s->proj, s->attn_out, s->mtl_weights,
-                                           lw->wo.offset, M, H, q_dim);
+                                           lw->wo.offset, M, H, q_dim, lw->wo.ggml_type);
         gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->proj, s->mtl_weights,
                                               lw->post_attn_norm.offset, GEMMA4_RMS_EPS, H, M);
         gemma4_metal_dispatch_residual_add_batched(s->hidden, s->norm, M * H);
@@ -283,12 +295,12 @@ static void forward_layers(Gemma4MetalSession *s, uint32_t M, uint64_t base_pos,
         gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden, s->mtl_weights,
                                               lw->pre_ffn_norm.offset, GEMMA4_RMS_EPS, H, M);
         gemma4_metal_dispatch_gemm_batched(s->gate, s->norm, s->mtl_weights, lw->w_gate.offset,
-                                           M, GEMMA4_MLP, H);
+                                           M, GEMMA4_MLP, H, lw->w_gate.ggml_type);
         gemma4_metal_dispatch_gemm_batched(s->up, s->norm, s->mtl_weights, lw->w_up.offset,
-                                           M, GEMMA4_MLP, H);
+                                           M, GEMMA4_MLP, H, lw->w_up.ggml_type);
         gemma4_metal_dispatch_mlp_act(s->mlp_inter, s->gate, s->up, M * GEMMA4_MLP);
         gemma4_metal_dispatch_gemm_batched(s->down, s->mlp_inter, s->mtl_weights,
-                                           lw->w_down.offset, M, H, GEMMA4_MLP);
+                                           lw->w_down.offset, M, H, GEMMA4_MLP, lw->w_down.ggml_type);
         gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->down, s->mtl_weights,
                                               lw->post_ffn_norm.offset, GEMMA4_RMS_EPS, H, M);
         gemma4_metal_dispatch_residual_add_batched(s->hidden, s->norm, M * H);
@@ -323,7 +335,7 @@ int gemma4_metal_prefill(Gemma4MetalSession *s, const int32_t *tokens, uint32_t 
         for (uint32_t i = 0; i < M; i++) ids[i] = (uint32_t)tokens[start + i];
         gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
                                             s->model.token_embd.offset, s->prompt_ids, M,
-                                            GEMMA4_HIDDEN);
+                                            GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
         if (dump_hidden) {
             gemma4_metal_commit_and_wait();
             dump_hidden_slice(s, 0, start, M);
@@ -342,13 +354,13 @@ int gemma4_metal_decode_step(Gemma4MetalSession *s, int32_t token_in, int32_t *t
     ids[0] = (uint32_t)token_in;
     gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
                                         s->model.token_embd.offset, s->prompt_ids, 1,
-                                        GEMMA4_HIDDEN);
+                                        GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
     forward_layers(s, 1, s->seq_len, s->seq_len);
     gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden, s->mtl_weights,
                                           s->model.output_norm.offset, GEMMA4_RMS_EPS,
                                           GEMMA4_HIDDEN, 1);
     gemma4_metal_dispatch_gemm_batched(s->logits, s->norm, s->mtl_weights,
-                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN);
+                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN, s->model.lm_head.ggml_type);
     gemma4_metal_dispatch_argmax(s->out_token, s->logits, GEMMA4_VOCAB);
     gemma4_metal_commit_and_wait();
     *token_out = (int32_t)*(const uint32_t *)gemma4_metal_buffer_contents(s->out_token);
@@ -367,7 +379,7 @@ int gemma4_metal_last_logits(Gemma4MetalSession *s, float *out_logits) {
                                           s->model.output_norm.offset, GEMMA4_RMS_EPS,
                                           GEMMA4_HIDDEN, 1);
     gemma4_metal_dispatch_gemm_batched(s->logits, s->norm, s->mtl_weights,
-                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN);
+                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN, s->model.lm_head.ggml_type);
     gemma4_metal_dispatch_softcap(s->logits, GEMMA4_VOCAB);
     gemma4_metal_commit_and_wait();
     const uint16_t *logits = (const uint16_t *)gemma4_metal_buffer_contents(s->logits);

@@ -68,4 +68,15 @@ int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *m
  * (GGML type 8, 34 bytes per 32 values) instead of FP16 (Step 2b). */
 int gemma4_map_weights_q8_0(void *weights_map, size_t map_size, Gemma4ModelWeights *model);
 
+/* Same contract as gemma4_map_weights(), but matrices must be Q4_K
+ * (GGML type 12, 144 bytes per 256 values) or Q6_K (GGML type 14,
+ * 210 bytes per 256 values) per the Q4_K_M tensor-type policy
+ * (Step 2c). */
+int gemma4_map_weights_q4_k_m(void *weights_map, size_t map_size, Gemma4ModelWeights *model);
+
+/* The Q4_K_M tensor-type policy for one matrix tensor name: 0 and the
+ * expected GGML type (12 or 14) on success, -1 for non-matrix or
+ * unknown names. Mirrors ananke's kquant.tensor_type for Gemma names. */
+int gemma4_q4_k_m_expected_type(const char *name, uint32_t *ggml_type);
+
 #endif /* GEMMA4_WEIGHTS_H */

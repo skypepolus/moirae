@@ -135,6 +135,53 @@ static void test_geometry(void) {
     CHECK(gemma4_tensor_geometry("blk.60.attn_q.weight", &elems, &type, &is_matrix) == -1);
 }
 
+static void test_q4_k_m_policy(void) {
+    uint32_t type;
+    /* Tied embedding is Q6_K (has_output=False); norms are not matrices. */
+    CHECK(gemma4_q4_k_m_expected_type("token_embd.weight", &type) == 0 && type == 14);
+    CHECK(gemma4_q4_k_m_expected_type("output_norm.weight", &type) == -1);
+    CHECK(gemma4_q4_k_m_expected_type("blk.0.attn_norm.weight", &type) == -1);
+    /* Ordinary matrices are Q4_K. */
+    CHECK(gemma4_q4_k_m_expected_type("blk.0.attn_q.weight", &type) == 0 && type == 12);
+    CHECK(gemma4_q4_k_m_expected_type("blk.30.ffn_gate.weight", &type) == 0 && type == 12);
+    /* Wide tensors (ffn_down, attn_v) in more-bits layers are Q6_K:
+     * layers 0..6, 52..59, and layers with (layer - 7) % 3 == 2. */
+    CHECK(gemma4_q4_k_m_expected_type("blk.0.ffn_down.weight", &type) == 0 && type == 14);
+    CHECK(gemma4_q4_k_m_expected_type("blk.4.attn_v.weight", &type) == 0 && type == 14);
+    CHECK(gemma4_q4_k_m_expected_type("blk.9.ffn_down.weight", &type) == 0 && type == 14);
+    CHECK(gemma4_q4_k_m_expected_type("blk.52.attn_v.weight", &type) == 0 && type == 14);
+    /* attn_output is not wide under the policy as applied to Gemma
+     * target names (it does not end in ".out.weight"). */
+    CHECK(gemma4_q4_k_m_expected_type("blk.0.attn_output.weight", &type) == 0 && type == 12);
+    /* Outside more-bits layers, wide tensors stay Q4_K. */
+    CHECK(gemma4_q4_k_m_expected_type("blk.7.attn_v.weight", &type) == 0 && type == 12);
+    CHECK(gemma4_q4_k_m_expected_type("blk.8.ffn_down.weight", &type) == 0 && type == 12);
+    /* Full layers have no v_proj. */
+    CHECK(gemma4_q4_k_m_expected_type("blk.5.attn_v.weight", &type) == -1);
+    CHECK(gemma4_q4_k_m_expected_type("blk.5.ffn_down.weight", &type) == 0 && type == 14);
+
+    /* The policy must reproduce the real Q4_K_M artifact's histogram:
+     * 353 Q4_K, 58 Q6_K (1 embedding + 30 ffn_down + 27 attn_v). */
+    int q4 = 0, q6 = 0;
+    for (int layer = 0; layer < GEMMA4_LAYERS; layer++) {
+        char name[64];
+        const char *suffixes[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                  "attn_output.weight", "ffn_gate.weight",
+                                  "ffn_up.weight", "ffn_down.weight"};
+        for (size_t s = 0; s < sizeof(suffixes) / sizeof(suffixes[0]); s++) {
+            if (GEMMA4_IS_FULL(layer) && strcmp(suffixes[s], "attn_v.weight") == 0) continue;
+            snprintf(name, sizeof(name), "blk.%d.%s", layer, suffixes[s]);
+            CHECK(gemma4_q4_k_m_expected_type(name, &type) == 0);
+            if (type == 12) q4++;
+            else if (type == 14) q6++;
+        }
+    }
+    CHECK(gemma4_q4_k_m_expected_type("token_embd.weight", &type) == 0);
+    q6++; /* token_embd */
+    CHECK(q4 == 353);
+    CHECK(q6 == 58);
+}
+
 static void test_valid_manifest(void) {
     uint64_t total = 0;
     uint8_t *buf = build_manifest(&total);
@@ -220,6 +267,7 @@ static void test_rejections(void) {
 
 int main(void) {
     test_geometry();
+    test_q4_k_m_policy();
     test_valid_manifest();
     test_rejections();
     if (failures) {

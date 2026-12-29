@@ -4,7 +4,7 @@
  *   gemma4_metal_cli --aot /path/gemma-4-31B-it-q8_0.aot \
  *                    --metallib /path/gemma4_kernels.metallib \
  *                    --tokens 2 220 1234 [--layers 6] [--dump FILE] \
- *                    [--decode-steps K]
+ *                    [--decode-steps K] [--precision q8_0|q4_k_m]
  *
  * Prefills the prompt, prints the top-5 last-position logits, writes a
  * dump identical in format to the Step 2a CPU oracle CLI, and (with
@@ -22,7 +22,7 @@
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --aot FILE --metallib FILE --tokens ID... "
-            "[--layers N] [--dump FILE] [--decode-steps K]\n",
+            "[--layers N] [--dump FILE] [--decode-steps K] [--precision q8_0|q4_k_m]\n",
             prog);
 }
 
@@ -48,6 +48,7 @@ int main(int argc, char **argv) {
     const char *dump_path = NULL;
     int layers = GEMMA4_LAYERS;
     int decode_steps = 0;
+    const char *precision = "q8_0";
     int32_t tokens[GEMMA4_INITIAL_CONTEXT_CAP];
     int n_tokens = 0;
 
@@ -62,6 +63,8 @@ int main(int argc, char **argv) {
             layers = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--decode-steps") == 0 && i + 1 < argc) {
             decode_steps = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--precision") == 0 && i + 1 < argc) {
+            precision = argv[++i];
         } else if (strcmp(argv[i], "--tokens") == 0) {
             for (i++; i < argc && argv[i][0] != '-'; i++) {
                 if (n_tokens >= GEMMA4_INITIAL_CONTEXT_CAP) {
@@ -82,7 +85,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    Gemma4MetalSession *s = gemma4_metal_create(aot_path, metallib_path, (uint32_t)layers);
+    Gemma4MetalSession *s = gemma4_metal_create(aot_path, metallib_path, (uint32_t)layers, precision);
     if (!s) return 1;
 
     if (gemma4_metal_prefill(s, tokens, (uint32_t)n_tokens, dump_path != NULL) != 0) {
