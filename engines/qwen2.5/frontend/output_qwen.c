@@ -48,8 +48,11 @@ int main(int argc, char** argv) {
     char moirae_root[4096];
     if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     char vocab_path[4096], socket_path[4096];
+#ifndef MOIRAE_VOCAB_AOT_FILE
+#define MOIRAE_VOCAB_AOT_FILE "qwen_vocab_aot.bin"
+#endif
     int n = snprintf(vocab_path, sizeof(vocab_path),
-                     "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", moirae_root);
+                     "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/" MOIRAE_VOCAB_AOT_FILE, moirae_root);
     if (n < 0 || (size_t)n >= sizeof(vocab_path) ||
         qwen_session_output_socket_path(session_id, socket_path, sizeof(socket_path)) != 0) {
         fprintf(stderr, "[Output Frontend] Path is invalid or too long.\n");

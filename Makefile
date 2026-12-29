@@ -548,6 +548,66 @@ test_gemma4_backend: $(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy
 	$(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session \
 		$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy /tmp/gemma4-31B-it-q4_k_m.aot
 
+# ---- Gemma 4 31B frontends and session tools (Step 3b) ----
+# Shared BPE frontends, built with Gemma flags and the generated
+# gemma_tokens.c control-token table.
+GEMMA4_CFLAGS = -DMOIRAE_MODEL_ID=\"gemma-4-31b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"gemma-4-31b\" \
+	-DMOIRAE_CONTEXT_LIMIT=8192u -DMOIRAE_RMS_NORM_EPS=1e-6f \
+	-DMOIRAE_EOS_TOKEN=1u -DMOIRAE_ALT_EOS_TOKEN=1u \
+	-DMOIRAE_GEMMA_CHAT_TEMPLATE=1 \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GEMMA4_WEIGHTS\" \
+	-DMOIRAE_VOCAB_AOT_FILE=\"gemma_vocab_aot.bin\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"gemma-4-31b\"
+
+gemma4_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		include/qwen_model_config.h include/input_protocol.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) -I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/input_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		$(ANANKE_BPE) \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_input_frontend
+
+gemma4_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) -I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/output_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_output_frontend
+
+gemma4_session_create: tools/qwen_session_create.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_session_create.c \
+		shared/qwen_session.c -o $(GEMMA4_BUILD_DIR)/gemma4_session_create
+
+gemma4_session_status: tools/qwen_session_status.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_session_status.c \
+		shared/qwen_session.c -o $(GEMMA4_BUILD_DIR)/gemma4_session_status
+
+gemma4_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		include/shm_ipc_protocol.h include/qwen_session.h \
+		include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_shutdown.c \
+		$(SRC_SHARED)/uds_client.c shared/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_shutdown
+
+.PHONY: gemma4_input_frontend gemma4_output_frontend gemma4_session_create \
+	gemma4_session_status gemma4_shutdown
+	@if [ ! -f /tmp/gemma4-31B-it-q4_k_m.aot ]; then echo "test_gemma4_backend: Q4_K_M AOT not present, skipping"; exit 0; fi
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		-I$(GEMMA4_SRC)/backend tests/test_gemma4_backend_session.c \
+		$(SRC_SHARED)/qwen_session.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/uds_client.c -o $(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session
+	$(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session \
+		$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy /tmp/gemma4-31B-it-q4_k_m.aot
+
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
 	mkdir -p $@
