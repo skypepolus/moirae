@@ -314,6 +314,71 @@ static void forward_layers(Gemma4MetalSession *s, uint32_t M, uint64_t base_pos,
     }
 }
 
+int gemma4_metal_prefill_chunk(Gemma4MetalSession *s, const int32_t *tokens, uint32_t n,
+                               uint64_t base_pos) {
+    if (!s || !tokens || n == 0 || n > GEMMA4_METAL_PREFILL_CHUNK) return -1;
+    if (base_pos + n > GEMMA4_INITIAL_CONTEXT_CAP) return -1;
+    uint32_t *ids = (uint32_t *)gemma4_metal_buffer_contents(s->prompt_ids);
+    for (uint32_t i = 0; i < n; i++) ids[i] = (uint32_t)tokens[i];
+    gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
+                                        s->model.token_embd.offset, s->prompt_ids, n,
+                                        GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
+    if (s->dump_hidden) {
+        gemma4_metal_commit_and_wait();
+        dump_hidden_slice(s, 0, (uint32_t)base_pos, n);
+    }
+    forward_layers(s, n, base_pos, (uint32_t)base_pos);
+    s->last_chunk_M = n;
+    s->seq_len = (uint32_t)(base_pos + n);
+    return 0;
+}
+
+int gemma4_metal_step_logits(Gemma4MetalSession *s, int32_t token_in, void **logits_buffer) {
+    if (!s || !logits_buffer || s->seq_len >= GEMMA4_INITIAL_CONTEXT_CAP) return -1;
+    uint32_t *ids = (uint32_t *)gemma4_metal_buffer_contents(s->prompt_ids);
+    ids[0] = (uint32_t)token_in;
+    gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
+                                        s->model.token_embd.offset, s->prompt_ids, 1,
+                                        GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
+    forward_layers(s, 1, s->seq_len, s->seq_len);
+    gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden, s->mtl_weights,
+                                          s->model.output_norm.offset, GEMMA4_RMS_EPS,
+                                          GEMMA4_HIDDEN, 1);
+    gemma4_metal_dispatch_gemm_batched(s->logits, s->norm, s->mtl_weights,
+                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN,
+                                       s->model.lm_head.ggml_type);
+    gemma4_metal_commit_and_wait();
+    s->seq_len++;
+    *logits_buffer = s->logits;
+    return 0;
+}
+
+int gemma4_metal_last_logits_raw(Gemma4MetalSession *s, void **logits_buffer) {
+    if (!s || !logits_buffer || s->last_chunk_M == 0) return -1;
+    gemma4_metal_commit_and_wait();
+    const uint16_t *hidden = (const uint16_t *)gemma4_metal_buffer_contents(s->hidden);
+    uint16_t *row = (uint16_t *)gemma4_metal_buffer_contents(s->hidden_row);
+    memcpy(row, hidden + (size_t)(s->last_chunk_M - 1) * GEMMA4_HIDDEN,
+           GEMMA4_HIDDEN * sizeof(uint16_t));
+    gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden_row, s->mtl_weights,
+                                          s->model.output_norm.offset, GEMMA4_RMS_EPS,
+                                          GEMMA4_HIDDEN, 1);
+    gemma4_metal_dispatch_gemm_batched(s->logits, s->norm, s->mtl_weights,
+                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN,
+                                       s->model.lm_head.ggml_type);
+    gemma4_metal_commit_and_wait();
+    *logits_buffer = s->logits;
+    return 0;
+}
+
+int gemma4_metal_argmax_logits(Gemma4MetalSession *s, int32_t *token_out) {
+    if (!s || !token_out) return -1;
+    gemma4_metal_dispatch_argmax(s->out_token, s->logits, GEMMA4_VOCAB);
+    gemma4_metal_commit_and_wait();
+    *token_out = (int32_t)*(const uint32_t *)gemma4_metal_buffer_contents(s->out_token);
+    return 0;
+}
+
 int gemma4_metal_prefill(Gemma4MetalSession *s, const int32_t *tokens, uint32_t n_tokens,
                          int dump_hidden) {
     if (!s || !tokens || n_tokens == 0 || n_tokens > GEMMA4_INITIAL_CONTEXT_CAP) return -1;
@@ -327,45 +392,22 @@ int gemma4_metal_prefill(Gemma4MetalSession *s, const int32_t *tokens, uint32_t 
         if (!s->hidden_dump) return -1;
         s->hidden_dump_tokens = n_tokens;
     }
-
     for (uint32_t start = 0; start < n_tokens; start += GEMMA4_METAL_PREFILL_CHUNK) {
-        uint32_t M = n_tokens - start;
-        if (M > GEMMA4_METAL_PREFILL_CHUNK) M = GEMMA4_METAL_PREFILL_CHUNK;
-        uint32_t *ids = (uint32_t *)gemma4_metal_buffer_contents(s->prompt_ids);
-        for (uint32_t i = 0; i < M; i++) ids[i] = (uint32_t)tokens[start + i];
-        gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
-                                            s->model.token_embd.offset, s->prompt_ids, M,
-                                            GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
-        if (dump_hidden) {
-            gemma4_metal_commit_and_wait();
-            dump_hidden_slice(s, 0, start, M);
+        if (gemma4_metal_prefill_chunk(s, tokens + start, n_tokens - start > GEMMA4_METAL_PREFILL_CHUNK
+                                                    ? GEMMA4_METAL_PREFILL_CHUNK
+                                                    : n_tokens - start, start) != 0) {
+            return -1;
         }
-        forward_layers(s, M, start, start);
-        s->last_chunk_M = M;
-        s->seq_len = start + M;
     }
     gemma4_metal_commit_and_wait();
     return 0;
 }
 
 int gemma4_metal_decode_step(Gemma4MetalSession *s, int32_t token_in, int32_t *token_out) {
-    if (!s || !token_out || s->seq_len >= GEMMA4_INITIAL_CONTEXT_CAP) return -1;
-    uint32_t *ids = (uint32_t *)gemma4_metal_buffer_contents(s->prompt_ids);
-    ids[0] = (uint32_t)token_in;
-    gemma4_metal_dispatch_embed_batched(s->hidden, s->mtl_weights,
-                                        s->model.token_embd.offset, s->prompt_ids, 1,
-                                        GEMMA4_HIDDEN, s->model.token_embd.ggml_type);
-    forward_layers(s, 1, s->seq_len, s->seq_len);
-    gemma4_metal_dispatch_rmsnorm_batched(s->norm, s->hidden, s->mtl_weights,
-                                          s->model.output_norm.offset, GEMMA4_RMS_EPS,
-                                          GEMMA4_HIDDEN, 1);
-    gemma4_metal_dispatch_gemm_batched(s->logits, s->norm, s->mtl_weights,
-                                       s->model.lm_head.offset, 1, GEMMA4_VOCAB, GEMMA4_HIDDEN, s->model.lm_head.ggml_type);
-    gemma4_metal_dispatch_argmax(s->out_token, s->logits, GEMMA4_VOCAB);
-    gemma4_metal_commit_and_wait();
-    *token_out = (int32_t)*(const uint32_t *)gemma4_metal_buffer_contents(s->out_token);
-    s->seq_len++;
-    return 0;
+    void *logits = NULL;
+    if (gemma4_metal_step_logits(s, token_in, &logits) != 0) return -1;
+    (void)logits;
+    return gemma4_metal_argmax_logits(s, token_out);
 }
 
 int gemma4_metal_last_logits(Gemma4MetalSession *s, float *out_logits) {

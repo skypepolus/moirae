@@ -110,6 +110,26 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
   `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
   sliding query sees exactly 1024 keys. Encoded in
   `gemma4_attention_allowed()` and unit-tested at the boundary.
+## Step 3a landed (session backend)
+
+- `backend/gemma4_backend.c` — a UDS session server on the shared
+  QwenSession protocol: incremental chunked prefill, sampling from
+  raw logits (temperature/top-p/top-k, repetition penalty via
+  `moirae_sampler.c`), single-token decode, EOS stop (token 1),
+  context cap 8192, and generation-limit handling. Sampling defaults
+  to temperature 1.0/top-p 0.95; build greedy with
+  `SAMPLING=-DMOIRAE_TEMPERATURE=0`. The engine gained
+  `gemma4_metal_prefill_chunk` / `gemma4_metal_step_logits` /
+  `gemma4_metal_last_logits_raw` / `gemma4_metal_argmax_logits` so
+  the backend can sample instead of hard-argmaxing.
+- `gemma4_backend` builds in both precisions
+  (`gemma4_backend_q8_0`, `gemma4_backend_q4_k_m`); the shared
+  `qwen_session.c` is compiled with `-DMOIRAE_MODEL_ID` and
+  `-DMOIRAE_CONTEXT_LIMIT=8192u` to match the Gemma session format.
+- `tests/test_gemma4_backend_session.c` (`make test_gemma4_backend`)
+  drives the greedy Q4_K_M backend through the real protocol and
+  checks the generated tokens against the known greedy chain.
+
 ## Step 2c landed (Q4_K_M Metal engine)
 
 - `gemma4_map_weights_q4_k_m()` — same 832-tensor contract, matrices

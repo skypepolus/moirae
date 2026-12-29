@@ -33,6 +33,25 @@ void gemma4_metal_free(Gemma4MetalSession *s);
 int gemma4_metal_prefill(Gemma4MetalSession *s, const int32_t *tokens, uint32_t n_tokens,
                          int dump_hidden);
 
+/* One prefill chunk at an explicit base position (incremental prefill
+ * for session backends): embed + forward_layers, seq_len becomes
+ * base_pos + n. n must not exceed GEMMA4_METAL_PREFILL_CHUNK. */
+int gemma4_metal_prefill_chunk(Gemma4MetalSession *s, const int32_t *tokens, uint32_t n,
+                               uint64_t base_pos);
+
+/* Ingest token_in at seq_len and compute raw (un-softcapped) logits in
+ * the session logits buffer; seq_len advances by one. The returned
+ * buffer is the Metal logits buffer (half values); callers read it via
+ * gemma4_metal_buffer_contents after this returns. */
+int gemma4_metal_step_logits(Gemma4MetalSession *s, int32_t token_in, void **logits_buffer);
+
+/* Final norm + lm_head on the last hidden row of the most recent
+ * prefill chunk; raw logits in the session buffer. */
+int gemma4_metal_last_logits_raw(Gemma4MetalSession *s, void **logits_buffer);
+
+/* Argmax of the current session logits buffer. */
+int gemma4_metal_argmax_logits(Gemma4MetalSession *s, int32_t *token_out);
+
 /* One greedy decode step: ingest token_in at the current position and
  * return the argmax of the resulting logits. seq_len advances by one. */
 int gemma4_metal_decode_step(Gemma4MetalSession *s, int32_t token_in, int32_t *token_out);

@@ -479,6 +479,75 @@ $(GEMMA4_Q4_K_M_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c 
 test_gemma4_q4_k_m: gemma4_metal_cli gemma4_metal_cli_q4_k_m
 	$(PYTHON) tests/test_gemma4_q4_k_m_parity.py -v
 
+# ---- Gemma 4 31B session backends (Step 3a) ----
+# UDS session servers on top of the Gemma Metal engine. Defaults to
+# sampling (MOIRAE_TEMPERATURE=1.0); build greedy with
+#   make gemma4_backend_q4_k_m SAMPLING=-DMOIRAE_TEMPERATURE=0
+GEMMA4_BACKEND_SOURCES = $(GEMMA4_SRC)/backend/gemma4_backend.c \
+	$(GEMMA4_SRC)/backend/gemma4_engine.c \
+	$(GEMMA4_SRC)/backend/gemma4_weights.c \
+	$(GEMMA4_SRC)/backend/metal_bridge_gemma4.m \
+	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c \
+	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+	$(SRC_SHARED)/moirae_sampler.c
+
+$(GEMMA4_Q8_0_DIR)/gemma4_backend: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		$(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c -o $@
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_backend: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		$(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c -o $@
+
+.PHONY: gemma4_backend_q8_0 gemma4_backend_q4_k_m
+gemma4_backend_q8_0: $(GEMMA4_Q8_0_DIR)/gemma4_backend
+gemma4_backend_q4_k_m: $(GEMMA4_Q4_K_M_DIR)/gemma4_backend
+
+# Greedy Q4_K_M backend for the deterministic session test.
+$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_TEMPERATURE=0 -DMOIRAE_MODEL_ID=\"gemma-4-31b\" \
+		-DMOIRAE_CONTEXT_LIMIT=8192u $(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c -o $@
+
+# End-to-end session test: drives the greedy Q4_K_M backend through the
+# real QwenSession/UDS protocol and checks the generated tokens.
+# Skips cleanly without the Q4_K_M AOT.
+.PHONY: test_gemma4_backend
+test_gemma4_backend: $(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy
+	@if [ ! -f /tmp/gemma4-31B-it-q4_k_m.aot ]; then echo "test_gemma4_backend: Q4_K_M AOT not present, skipping"; exit 0; fi
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		-I$(GEMMA4_SRC)/backend tests/test_gemma4_backend_session.c \
+		$(SRC_SHARED)/qwen_session.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/uds_client.c -o $(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session
+	$(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session \
+		$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy /tmp/gemma4-31B-it-q4_k_m.aot
+
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
 	mkdir -p $@
