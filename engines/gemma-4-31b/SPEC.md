@@ -110,6 +110,28 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
   `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
   sliding query sees exactly 1024 keys. Encoded in
   `gemma4_attention_allowed()` and unit-tested at the boundary.
+## Step 3b landed (frontends and registry)
+
+- `frontend/gemma_tokens.c` — control-token table generated from
+  the checkpoint's tokenizer.json with the vocab converter's own
+  renderer (turn/channel markers are `<|turn>` / `<turn|>` /
+  `<|channel>` / `<channel|>`, no space after `<`).
+- `MOIRAE_CHAT_TEMPLATE_GEMMA` in `ananke/include/moirae_chat_templates.h`
+  — the canonical Gemma 4 template, thinking off, no system turn,
+  generation prompt opening an empty thought channel. The shared BPE
+  frontends gain a `MOIRAE_GEMMA_CHAT_TEMPLATE` branch and a
+  `MOIRAE_VOCAB_AOT_FILE` macro (`gemma_vocab_aot.bin`).
+- `gemma4_input_frontend`, `gemma4_output_frontend`,
+  `gemma4_session_create`, `gemma4_session_status`, `gemma4_shutdown`.
+- Registered as `gemma-4-31b` (precisions Q8_0 and Q4_K_M) in both
+  `moirai/src/registry.c` and `moirai/moirai/model_registry.py`, with
+  a `gemma` renderer in `moirai/moirai/chat_templates.py` and a
+  `chat_templates.json` entry. The ananke installer now places the
+  AOT under `bin/gemma-4-31b/<precision>/` to match.
+- Tests: token-table unit test, exact canonical prompt tokenization
+  via the input frontend, a Python/C macro cross-check, and an
+  end-to-end frontend-backend-output reply.
+
 ## Step 3a landed (session backend)
 
 - `backend/gemma4_backend.c` — a UDS session server on the shared
