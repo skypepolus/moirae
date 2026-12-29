@@ -8,7 +8,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 
 #ifndef MOIRAE_TEMPERATURE
@@ -30,6 +29,7 @@
 #include "muse_images.h"
 #include "muse_forward.h"
 #include "muse_weights.h"
+#include "prefill_progress.h"
 #include "qwen_model_config.h"
 #include "qwen_precision.h"
 #include "qwen_session.h"
@@ -60,11 +60,29 @@ static QwenSession session;
 static QwenSessionBackendLink backend_link;
 static MuseImages *images;
 
-static double monotonic_seconds(void) {
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    return (double)now.tv_sec + (double)now.tv_usec / 1e6;
-}
+typedef struct {
+    CC_SHA256_CTX model;
+#ifdef MUSE_KIVI
+    CC_SHA256_CTX packed;
+    uint32_t groups;
+#endif
+} CheckpointHash;
+
+typedef struct {
+    int valid;
+    uint64_t history_end;
+    uint32_t sequence_length;
+    uint32_t image_count;
+    MoiraeSampler sampler;
+    void *rings;
+    size_t ring_bytes;
+    uint64_t ring_rows;
+#ifdef MUSE_KIVI
+    CheckpointHash hash;
+#endif
+} TurnCheckpoint;
+
+static TurnCheckpoint turn_checkpoint;
 
 static void release_session_owner(
     QwenSession *live, uint64_t owner) {
@@ -223,23 +241,39 @@ static void checkpoint_base(
     }
 }
 
-static size_t checkpoint_ring_rows(uint64_t rows) {
-    return rows < MUSE_SLIDING_WINDOW
-        ? (size_t)rows : (size_t)MUSE_SLIDING_WINDOW;
+static size_t ring_plane_bytes(uint32_t layer, uint64_t rows) {
+    size_t capacity = MUSE_SLIDING_WINDOW;
+    if (MUSE_IS_GLOBAL(layer)) {
+#ifdef MUSE_KIVI
+        capacity = KIVI_GROUP;
+#else
+        return 0;
+#endif
+    }
+    return (rows < capacity ? (size_t)rows : capacity) *
+        MUSE_KV_WIDTH * sizeof(uint16_t);
 }
 
 static size_t checkpoint_ring_bytes(uint64_t rows) {
-    return checkpoint_ring_rows(rows) *
-        (size_t)MUSE_KV_WIDTH * sizeof(uint16_t) *
-        (size_t)MUSE_SLIDING_LAYERS * 2;
+    size_t bytes = 0;
+    for (uint32_t layer = 0; layer < MUSE_LAYERS; layer++)
+        bytes += 2 * ring_plane_bytes(layer, rows);
+#ifdef MUSE_KIVI
+    if (rows >= KIVI_GROUP && rows % KIVI_GROUP)
+        bytes += MUSE_GLOBAL_LAYERS * MUSE_KIVI_GROUP_BYTES;
+#endif
+    return bytes;
 }
 
 static void checkpoint_fingerprint(
-    const CC_SHA256_CTX *base, const uint32_t *tokens,
+    const CheckpointHash *base, const uint32_t *tokens,
     uint64_t start, uint64_t covers_end, const void *rings,
     size_t ring_bytes,
     uint8_t out[MAMBA_CHECKPOINT_FINGERPRINT_SIZE]) {
-    CC_SHA256_CTX hash = *base;
+    CC_SHA256_CTX hash = base->model;
+#ifdef MUSE_KIVI
+    if (base->groups) hash = base->packed;
+#endif
     CC_SHA256_Update(&hash, &start, sizeof start);
     CC_SHA256_Update(&hash, &covers_end, sizeof covers_end);
     CC_SHA256_Update(
@@ -277,6 +311,59 @@ static int read_all_fd(int descriptor, void *data, size_t size) {
     }
     return 0;
 }
+
+#ifdef MUSE_KIVI
+/* The compact file is never GPU scratch. At boundary g+1, K[g] and
+ * (if g > 0) V[g-1] are immutable. Only append these groups; a crash
+ * before the marker rename leaves its previous prefix readable. */
+static int packed_io(CheckpointHash *state, void *kv, uint64_t rows, int saving) {
+    static const char magic[8] = "MUSKV801";
+    const uint32_t groups = (uint32_t)(rows / KIVI_GROUP);
+    if (state->groups > groups) return -1;
+    int flags = saving ? O_WRONLY : O_RDONLY;
+    if (saving && !state->groups) flags |= O_CREAT;
+    int fd = open(kv_path, flags, 0600);
+    if (fd < 0) return -1;
+    int failed = 0;
+    if (!state->groups) {
+        char header[sizeof magic];
+        failed = saving ? write_all_fd(fd, magic, sizeof magic)
+                        : read_all_fd(fd, header, sizeof header) || memcmp(header, magic, sizeof magic);
+        state->packed = state->model;
+    } else {
+        off_t offset = sizeof magic + (2ull * state->groups - 1) *
+            MUSE_GLOBAL_LAYERS * MUSE_KIVI_GROUP_BYTES;
+        struct stat info;
+        failed = fstat(fd, &info) || info.st_size < offset || lseek(fd, offset, SEEK_SET) != offset;
+    }
+    uint8_t *blocks = (uint8_t *)kv + MUSE_KIVI_TAIL_BYTES;
+    for (uint32_t g = state->groups; !failed && g < groups; ++g) {
+        const size_t at = (size_t)g * MUSE_KIVI_GROUP_BYTES;
+        for (uint32_t l = 0; !failed && l < MUSE_LAYERS; ++l) {
+            if (!MUSE_IS_GLOBAL(l)) continue;
+            const unsigned planes = g ? 2 : 1;
+            for (unsigned v = 0; v < planes; ++v) {
+                const size_t offset = v ? muse_layer_value_offset(l, MOIRAE_ACTIVE_CONTEXT_LIMIT)
+                                        : muse_layer_key_offset(l, MOIRAE_ACTIVE_CONTEXT_LIMIT);
+                uint8_t *group = blocks + offset + at - v * MUSE_KIVI_GROUP_BYTES;
+                if (saving ? write_all_fd(fd, group, MUSE_KIVI_GROUP_BYTES)
+                           : read_all_fd(fd, group, MUSE_KIVI_GROUP_BYTES)) {
+                    failed = 1;
+                    break;
+                }
+                CC_SHA256_Update(&state->packed, group, MUSE_KIVI_GROUP_BYTES);
+            }
+        }
+    }
+    if (!failed && saving) {
+        const off_t end = lseek(fd, 0, SEEK_CUR);
+        failed = end < 0 || ftruncate(fd, end) || fsync(fd);
+    }
+    if (close(fd)) failed = 1;
+    if (!failed) state->groups = groups;
+    return failed ? -1 : 0;
+}
+#endif
 
 static int pwrite_all_fd(
     int descriptor, const void *data, size_t size, off_t offset) {
@@ -362,12 +449,9 @@ static int checkpoint_load_snapshot(
 static void copy_ring_snapshot(
     void *rings, const void *kv, uint64_t rows) {
     uint8_t *cursor = rings;
-    const size_t row_bytes =
-        (size_t)MUSE_KV_WIDTH * sizeof(uint16_t);
-    const size_t block_bytes =
-        checkpoint_ring_rows(rows) * row_bytes;
     for (uint32_t layer = 0; layer < MUSE_LAYERS; layer++) {
-        if (MUSE_IS_GLOBAL(layer)) continue;
+        const size_t block_bytes = ring_plane_bytes(layer, rows);
+        if (!block_bytes) continue;
         memcpy(
             cursor,
             (const uint8_t *)kv +
@@ -382,43 +466,243 @@ static void copy_ring_snapshot(
                     layer, MOIRAE_ACTIVE_CONTEXT_LIMIT),
             block_bytes);
         cursor += block_bytes;
+#ifdef MUSE_KIVI
+        /* V can have one partially filled packed group. Its live rows
+         * belong to the marker, not to the append-only stream. */
+        if (MUSE_IS_GLOBAL(layer) && rows >= KIVI_GROUP && rows % KIVI_GROUP) {
+            const size_t offset = muse_layer_value_offset(layer, MOIRAE_ACTIVE_CONTEXT_LIMIT) +
+                MUSE_KIVI_TAIL_BYTES + (rows / KIVI_GROUP - 1) * MUSE_KIVI_GROUP_BYTES;
+            const size_t partial = rows % KIVI_GROUP;
+            for (uint32_t head = 0; head < MUSE_KV_HEADS; head++) {
+                const uint8_t *src = (const uint8_t *)kv + offset + head * KIVI_BLOCK_BYTES;
+                memset(cursor, 0, KIVI_BLOCK_BYTES);
+                memcpy(cursor, src, partial * 4);
+                memcpy(cursor + KIVI_GROUP * 4, src + KIVI_GROUP * 4, partial * KIVI_GROUP);
+                cursor += KIVI_BLOCK_BYTES;
+            }
+        }
+#endif
     }
 }
 
 static int restore_ring_snapshot(
     void *kv, const char *kv_file, const void *rings,
     uint64_t rows) {
+#ifdef MUSE_KIVI
+    (void)kv_file;
+    const int descriptor = -1;
+#else
     int descriptor = open(kv_file, O_RDWR);
     if (descriptor < 0) return -1;
+#endif
     const uint8_t *cursor = rings;
-    const size_t row_bytes =
-        (size_t)MUSE_KV_WIDTH * sizeof(uint16_t);
-    const size_t block_bytes =
-        checkpoint_ring_rows(rows) * row_bytes;
     int result = 0;
     for (uint32_t layer = 0;
          !result && layer < MUSE_LAYERS; layer++) {
-        if (MUSE_IS_GLOBAL(layer)) continue;
+        const size_t block_bytes = ring_plane_bytes(layer, rows);
+        if (!block_bytes) continue;
         size_t key_offset = muse_layer_key_offset(
             layer, MOIRAE_ACTIVE_CONTEXT_LIMIT);
         memcpy((uint8_t *)kv + key_offset, cursor, block_bytes);
-        if (pwrite_all_fd(
+        if (descriptor >= 0 && pwrite_all_fd(
                 descriptor, cursor, block_bytes,
                 (off_t)key_offset)) result = -1;
         cursor += block_bytes;
         size_t value_offset = muse_layer_value_offset(
             layer, MOIRAE_ACTIVE_CONTEXT_LIMIT);
         memcpy((uint8_t *)kv + value_offset, cursor, block_bytes);
-        if (!result && pwrite_all_fd(
+        if (descriptor >= 0 && !result && pwrite_all_fd(
                 descriptor, cursor, block_bytes,
                 (off_t)value_offset)) result = -1;
         cursor += block_bytes;
+#ifdef MUSE_KIVI
+        if (MUSE_IS_GLOBAL(layer) && rows >= KIVI_GROUP && rows % KIVI_GROUP) {
+            const size_t offset = value_offset + MUSE_KIVI_TAIL_BYTES +
+                (rows / KIVI_GROUP - 1) * MUSE_KIVI_GROUP_BYTES;
+            memcpy((uint8_t *)kv + offset, cursor, MUSE_KIVI_GROUP_BYTES);
+            cursor += MUSE_KIVI_GROUP_BYTES;
+        }
+#endif
     }
-    if (!result && fsync(descriptor)) result = -1;
-    if (close(descriptor)) result = -1;
+    if (descriptor >= 0) {
+        if (!result && fsync(descriptor)) result = -1;
+        if (close(descriptor)) result = -1;
+    }
     return result;
 }
 
+static uint32_t current_image_count(void) {
+    uint32_t count = 0;
+    (void)muse_images_list(images, &count);
+    return count;
+}
+
+static int turn_checkpoint_now(
+    const void *kv, uint64_t context_start,
+    uint64_t history_end, uint32_t sequence_length) {
+    metal_commit_and_wait();
+    uint64_t rows = history_end - context_start;
+    size_t ring_bytes = checkpoint_ring_bytes(rows);
+    if (!ring_bytes) {
+        free(turn_checkpoint.rings);
+        turn_checkpoint.rings = NULL;
+    } else if (!turn_checkpoint.rings ||
+               turn_checkpoint.ring_bytes != ring_bytes) {
+        void *replacement = realloc(
+            turn_checkpoint.rings, ring_bytes);
+        if (!replacement) return -1;
+        turn_checkpoint.rings = replacement;
+    }
+    if (ring_bytes)
+        copy_ring_snapshot(turn_checkpoint.rings, kv, rows);
+    turn_checkpoint.history_end = history_end;
+    turn_checkpoint.sequence_length = sequence_length;
+    turn_checkpoint.image_count = current_image_count();
+    turn_checkpoint.sampler = sampler;
+    turn_checkpoint.ring_bytes = ring_bytes;
+    turn_checkpoint.ring_rows = rows;
+    turn_checkpoint.valid = 1;
+    return 0;
+}
+
+static int publish_checkpoint(
+    CheckpointHash *base, void *kv, uint64_t id, uint32_t epoch,
+    const uint32_t *tokens, uint64_t start, uint64_t end,
+    const void *rings, size_t ring_bytes) {
+    CheckpointHash next = *base;
+#ifdef MUSE_KIVI
+    if (packed_io(&next, kv, end - start, 1)) return -1;
+#else
+    (void)kv;
+#endif
+    uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+    checkpoint_fingerprint(&next, tokens, start, end, rings, ring_bytes, fingerprint);
+    if (checkpoint_save(id, epoch, end, fingerprint, rings, ring_bytes)) return -1;
+    *base = next;
+    return 0;
+}
+
+static int rollback_turn(
+    QwenSession *live, void *kv, uint64_t target,
+    uint64_t context_start, uint64_t *processed_end,
+    uint32_t *sequence_length, uint64_t *saved_end,
+    int *kept_checkpoint, CheckpointHash *checkpoint_hash) {
+    if (!turn_checkpoint.valid ||
+        target != turn_checkpoint.history_end ||
+        current_image_count() != turn_checkpoint.image_count) {
+        fprintf(stderr,
+                "[Backend] The pre-prompt rollback checkpoint "
+                "is unavailable.\n");
+        return -1;
+    }
+    uint64_t nobody =
+        qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0);
+    uint64_t owner = qwen_session_owner_value(
+        QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
+    uint64_t expected_owner = nobody;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->owner, &expected_owner, owner,
+            memory_order_acq_rel, memory_order_acquire)) {
+        fprintf(stderr,
+                "[Backend] Cannot claim the session for rollback.\n");
+        return -1;
+    }
+    uint32_t ready = QWEN_SESSION_READY;
+    if (!atomic_compare_exchange_strong_explicit(
+            &live->metadata->status, &ready,
+            QWEN_SESSION_PROCESSING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        release_session_owner(live, owner);
+        fprintf(stderr, "[Backend] Session is not idle for rollback.\n");
+        return -1;
+    }
+
+    uint64_t end = atomic_load_explicit(
+        &live->metadata->end_offset, memory_order_acquire);
+    int ok = target <= end &&
+             end <= live->history_size / sizeof(uint32_t);
+    if (ok) {
+        metal_commit_and_wait();
+        if (turn_checkpoint.ring_bytes &&
+            restore_ring_snapshot(
+                kv, kv_path, turn_checkpoint.rings,
+                turn_checkpoint.ring_rows)) ok = 0;
+        if (ok) {
+            memset(
+                live->tokens + target, 0,
+                (size_t)(end - target) * sizeof(*live->tokens));
+            atomic_store_explicit(
+                &live->metadata->end_offset, target,
+                memory_order_release);
+            ok = qwen_session_sync(live) == 0;
+        }
+    }
+    if (ok) {
+        *processed_end = turn_checkpoint.history_end;
+        *sequence_length = turn_checkpoint.sequence_length;
+        sampler = turn_checkpoint.sampler;
+        if (*saved_end > target) {
+#ifdef MUSE_KIVI
+            *checkpoint_hash = turn_checkpoint.hash;
+#endif
+            int replaced = 0;
+            if (kv_persistent && target > context_start) {
+                uint32_t epoch = atomic_load_explicit(
+                    &live->metadata->history_epoch,
+                    memory_order_acquire);
+                if (publish_checkpoint(
+                        checkpoint_hash, kv, live->metadata->session_id, epoch,
+                        live->tokens, context_start, target, turn_checkpoint.rings,
+                        turn_checkpoint.ring_bytes) == 0) {
+                    *saved_end = target;
+                    *kept_checkpoint = 1;
+                    replaced = 1;
+                } else {
+                    fprintf(stderr,
+                            "[Backend] Cannot replace the "
+                            "post-turn Muse checkpoint at rollback; "
+                            "a restart will replay safely.\n");
+                }
+            }
+            if (!replaced) {
+                char checkpoint_path[4096];
+                if (!mamba_checkpoint_path(
+                        (uint64_t)live->metadata->session_id,
+                        checkpoint_path,
+                        sizeof checkpoint_path) &&
+                    unlink(checkpoint_path) && errno != ENOENT) {
+                    fprintf(stderr,
+                            "[Backend] Cannot remove the stale Muse "
+                            "checkpoint: %s\n", strerror(errno));
+                }
+                *saved_end = context_start;
+                *kept_checkpoint = 0;
+#ifdef MUSE_KIVI
+                checkpoint_hash->groups = 0;
+#endif
+            }
+        }
+    }
+    if (ok) {
+        atomic_store_explicit(
+            &live->metadata->status, QWEN_SESSION_READY,
+            memory_order_release);
+        release_session_owner(live, owner);
+        turn_checkpoint.valid = 0;
+        printf(
+            "[Backend] Rolled back the rejected turn to token %llu.\n",
+            (unsigned long long)target);
+        fflush(stdout);
+        return 0;
+    }
+    atomic_store_explicit(
+        &live->metadata->status, QWEN_SESSION_ERROR,
+        memory_order_release);
+    release_session_owner(live, owner);
+    return -1;
+}
+
+#ifndef MUSE_KIVI
 static int flush_global_rows(
     void *kv, const char *kv_file, uint64_t from_row,
     uint64_t to_row) {
@@ -464,19 +748,24 @@ static int flush_global_rows(
     if (descriptor >= 0 && close(descriptor)) result = -1;
     return result;
 }
+#endif
 
 static int checkpoint_now(
     void *kv, const char *kv_file, uint64_t id,
-    const CC_SHA256_CTX *base, const uint32_t *tokens,
+    CheckpointHash *base, const uint32_t *tokens,
     uint32_t epoch, uint64_t start, uint64_t from_end,
     uint64_t covers_end) {
-    double began = monotonic_seconds();
+    double began = moirae_monotonic_seconds();
     metal_commit_and_wait();
     uint64_t rows = covers_end - start;
     size_t ring_bytes = checkpoint_ring_bytes(rows);
     void *rings = malloc(ring_bytes);
     if (!rings) return -1;
     copy_ring_snapshot(rings, kv, rows);
+#ifdef MUSE_KIVI
+    (void)kv_file;
+    (void)from_end;
+#else
     if (flush_global_rows(
             kv, kv_file, from_end - start, rows)) {
         free(rings);
@@ -485,13 +774,9 @@ static int checkpoint_now(
                 "the history is kept and a restart replays it.\n");
         return -1;
     }
-    uint8_t fingerprint[
-        MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
-    checkpoint_fingerprint(
-        base, tokens, start, covers_end, rings, ring_bytes,
-        fingerprint);
-    int result = checkpoint_save(
-        id, epoch, covers_end, fingerprint, rings, ring_bytes);
+#endif
+    int result = publish_checkpoint(
+        base, kv, id, epoch, tokens, start, covers_end, rings, ring_bytes);
     free(rings);
     if (result) {
         fprintf(stderr,
@@ -503,25 +788,11 @@ static int checkpoint_now(
         "[Backend] Saved a Muse KV checkpoint covering "
         "%llu tokens in %.3f s.\n",
         (unsigned long long)covers_end,
-        monotonic_seconds() - began);
+        moirae_monotonic_seconds() - began);
     fflush(stdout);
     (void)moirae_trim_kv_caches(
         moirae_kv_cache_limit(), id);
     return 0;
-}
-
-static int emit_replay_progress(
-    int output, uint64_t session_id, uint64_t current,
-    uint64_t total) {
-    UDSControlFrame progress = {
-        .cmd = UDS_CMD_ECHO_PROGRESS,
-        .session_id = session_id,
-        .token_count = current > UINT32_MAX
-            ? UINT32_MAX : (uint32_t)current,
-        .history_offset = total
-    };
-    return send_control_frame(output, &progress) ==
-        (int)sizeof progress ? 0 : -1;
 }
 
 int main(int argc, char **argv) {
@@ -611,7 +882,7 @@ int main(int argc, char **argv) {
     const size_t kv_bytes =
         muse_kv_bytes(MOIRAE_ACTIVE_CONTEXT_LIMIT);
     void *kv_map = NULL;
-    int kv_reused = 0;
+    int check_saved = 0;
     if (checkpoint_enabled()) {
         (void)moirae_trim_kv_caches(
             moirae_kv_cache_limit(), session_id);
@@ -626,9 +897,19 @@ int main(int argc, char **argv) {
             if (qwen_session_set_backend_info(
                     &session, (uint32_t)getpid(), kv_path))
                 return 1;
+#ifdef MUSE_KIVI
+            kv_map = moirae_reserve(kv_bytes);
+            if (!kv_map) {
+                perror("[Backend] Cannot allocate Muse KIVI cache");
+                return 1;
+            }
+            kv_persistent = 1;
+            check_saved = 1;
+#else
             kv_map = map_persistent_kv_cache(
-                kv_path, kv_bytes, &kv_reused);
+                kv_path, kv_bytes, &check_saved);
             kv_persistent = kv_map != NULL;
+#endif
         } else {
             fprintf(stderr,
                     "[Backend] The session path is too long "
@@ -655,6 +936,10 @@ int main(int argc, char **argv) {
         "[Backend] Bound %.2f GiB of mixed Muse KV cache "
         "(13 global layers and 39 sliding layers).\n",
         (double)kv_bytes / (1024.0 * 1024.0 * 1024.0));
+#ifdef MUSE_KIVI
+    printf("[Backend] Muse KIVI-8 G128: %zu bytes including FP16 tails and sliding rings.\n",
+           kv_bytes);
+#endif
 
     MuseForward *forward = muse_create(
         &weights, weights_buffer, kv_buffer,
@@ -683,11 +968,11 @@ int main(int argc, char **argv) {
     uint64_t saved_end = context_start;
     int exit_status = 0;
 
-    CC_SHA256_CTX checkpoint_hash;
+    CheckpointHash checkpoint_hash = {0};
     checkpoint_base(
-        &checkpoint_hash, weights_map, weights_size,
+        &checkpoint_hash.model, weights_map, weights_size,
         qwen_weight_format);
-    if (kv_persistent && kv_reused) {
+    if (kv_persistent && check_saved) {
         MambaCheckpointHeader saved;
         uint64_t history_end = atomic_load_explicit(
             &session.metadata->end_offset, memory_order_acquire);
@@ -715,6 +1000,10 @@ int main(int argc, char **argv) {
         if (usable) {
             usable = checkpoint_load_snapshot(
                 session_id, &saved, &rings) == 0;
+#ifdef MUSE_KIVI
+            if (usable)
+                usable = packed_io(&checkpoint_hash, kv_map, saved.covers_end - context_start, 0) == 0;
+#endif
             if (usable) {
                 checkpoint_fingerprint(
                     &checkpoint_hash, session.tokens,
@@ -741,6 +1030,9 @@ int main(int argc, char **argv) {
                 (unsigned long long)saved.covers_end);
             fflush(stdout);
         } else if (found) {
+#ifdef MUSE_KIVI
+            checkpoint_hash.groups = 0;
+#endif
             fprintf(stderr,
                     "[Backend] The saved Muse KV checkpoint "
                     "does not belong to this history; the "
@@ -765,7 +1057,21 @@ int main(int argc, char **argv) {
             continue;
         if (frame.session_id != session_id) continue;
         if (frame.cmd == UDS_CMD_SHUTDOWN) break;
-        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT) continue;
+        if (frame.cmd == UDS_CMD_ROLLBACK) {
+            if (rollback_turn(
+                    &session, kv_map, frame.history_offset,
+                    context_start, &processed_end,
+                    &sequence_length, &saved_end,
+                    &checkpoint_kept, &checkpoint_hash)) {
+                atomic_store_explicit(
+                    &session.metadata->status,
+                    QWEN_SESSION_ERROR, memory_order_release);
+            }
+            continue;
+        }
+        if (frame.cmd != UDS_CMD_SUBMIT_PROMPT &&
+            frame.cmd != UDS_CMD_SUBMIT_ROLLBACK) continue;
+        turn_checkpoint.valid = 0;
 
         uint64_t owner = qwen_session_owner_value(
             QWEN_SESSION_OWNER_BACKEND, (uint32_t)getpid());
@@ -811,7 +1117,7 @@ int main(int argc, char **argv) {
         const uint64_t prefill_end =
             history_end < context_limit ? history_end : context_limit;
         const uint64_t prefill_start = processed_end;
-        const double prefill_began = monotonic_seconds();
+        const double prefill_began = moirae_monotonic_seconds();
         uint32_t next_token = 0;
         int have_next = 0;
 
@@ -823,17 +1129,12 @@ int main(int argc, char **argv) {
             release_session_owner(&session, owner);
             continue;
         }
-        int replaying =
-            frame.history_offset > prefill_start;
-        const uint64_t replay_total =
-            frame.history_offset - context_start;
-        uint64_t replay_reported =
-            prefill_start - context_start;
-        double replay_reported_at = prefill_began;
-        if (replaying &&
-            emit_replay_progress(
-                output, session_id, replay_reported,
-                replay_total)) {
+        /* The gateway can submit the entire conversation at offset zero.
+         * Count only the work left after restoring any usable checkpoint. */
+        PrefillProgress progress = prefill_begin(
+            output_socket, &frame, prefill_end - prefill_start, MUSE_LAYERS);
+        if ((frame.history_offset > prefill_start || progress.total >= MUSE_MAX_TOKENS) &&
+            prefill_report(&progress, 0)) {
             fprintf(stderr,
                     "[Backend] Cannot send Muse replay progress.\n");
             atomic_store_explicit(
@@ -857,6 +1158,8 @@ int main(int argc, char **argv) {
             exit_status = 1;
             break;
         }
+        const int rollback = frame.cmd == UDS_CMD_SUBMIT_ROLLBACK &&
+            current_image_count() == 0;
         const size_t visual_weights =
             muse_images_weight_bytes(images);
         if (visual_weights &&
@@ -877,6 +1180,20 @@ int main(int argc, char **argv) {
             uint32_t count =
                 (uint32_t)(prefill_end - processed_end);
             if (count > prefill_limit) count = prefill_limit;
+            /* A resumed checkpoint may cover only a prefix. Finish that
+             * replay before copying the rings at the actual turn boundary. */
+            if (rollback && processed_end < frame.history_offset &&
+                frame.history_offset - processed_end < count)
+                count = (uint32_t)(frame.history_offset - processed_end);
+            if (rollback && processed_end == frame.history_offset) {
+#ifdef MUSE_KIVI
+                turn_checkpoint.hash = checkpoint_hash;
+#endif
+                if (turn_checkpoint_now(kv_map, context_start, processed_end, sequence_length))
+                    fprintf(stderr,
+                            "[Backend] Could not keep a pre-prompt Muse "
+                            "rollback checkpoint; a rejected turn will replay.\n");
+            }
             if (count == 1) {
                 *(uint32_t *)metal_buffer_contents(out_token_id) =
                     session.tokens[processed_end];
@@ -899,32 +1216,16 @@ int main(int argc, char **argv) {
             inject_images(
                 forward, processed_end, processed_end + count);
             metal_barrier();
-            muse_forward(forward, count, sequence_length);
+            progress.first = (uint32_t)(processed_end - prefill_start);
+            progress.count = count;
+            if (muse_forward_with_progress(
+                    forward, count, sequence_length,
+                    count > 1 ? prefill_layer : NULL, &progress)) {
+                progress_failed = 1;
+                break;
+            }
             processed_end += count;
             sequence_length += count;
-
-            if (replaying) {
-                uint64_t replayed_end =
-                    processed_end < frame.history_offset
-                        ? processed_end : frame.history_offset;
-                uint64_t replayed =
-                    replayed_end - context_start;
-                double now = monotonic_seconds();
-                if ((replayed > replay_reported &&
-                     now - replay_reported_at >= 1.0) ||
-                    replayed_end == frame.history_offset) {
-                    if (emit_replay_progress(
-                            output, session_id, replayed,
-                            replay_total)) {
-                        progress_failed = 1;
-                        break;
-                    }
-                    replay_reported = replayed;
-                    replay_reported_at = now;
-                    if (replayed_end == frame.history_offset)
-                        replaying = 0;
-                }
-            }
 
             if (processed_end == prefill_end &&
                 sequence_length < MOIRAE_ACTIVE_CONTEXT_LIMIT) {
@@ -936,6 +1237,10 @@ int main(int argc, char **argv) {
             } else {
                 /* The next chunk reuses the GPU's input token buffer. */
                 metal_commit_and_wait();
+            }
+            if (prefill_report(&progress, processed_end - prefill_start)) {
+                progress_failed = 1;
+                break;
             }
         }
         muse_images_reset(images);
@@ -951,7 +1256,7 @@ int main(int argc, char **argv) {
             break;
         }
         const double prefill_elapsed =
-            monotonic_seconds() - prefill_began;
+            moirae_monotonic_seconds() - prefill_began;
         printf(
             "[Backend] Prefill complete: %llu tokens in %.3f s "
             "(%.2f tok/s, context %u/%u).\n",
@@ -1007,7 +1312,7 @@ int main(int argc, char **argv) {
         }
 
         uint32_t generated = 0;
-        double decode_began = monotonic_seconds();
+        double decode_began = moirae_monotonic_seconds();
         while (have_next &&
                next_token != MOIRAE_EOS_TOKEN &&
                next_token != MOIRAE_ALT_EOS_TOKEN &&
@@ -1092,14 +1397,25 @@ int main(int argc, char **argv) {
         release_session_owner(&session, owner);
         close(output);
 
-        double elapsed = monotonic_seconds() - decode_began;
+        double elapsed = moirae_monotonic_seconds() - decode_began;
         double rate = elapsed ? generated / elapsed : 0.0;
+#ifdef MUSE_KIVI
+        uint64_t traffic = 0;
+        for (uint32_t i = 0; i < generated; i++) {
+            const uint32_t prior = sequence_length - generated + i;
+            const uint32_t local = prior < MUSE_SLIDING_WINDOW ? prior : MUSE_SLIDING_WINDOW;
+            traffic += MUSE_GLOBAL_LAYERS * kivi_layer_live_bytes(prior, MUSE_KV_WIDTH) +
+                MUSE_SLIDING_LAYERS * (uint64_t)local * MUSE_KV_WIDTH * sizeof(uint16_t) * 2;
+        }
+        double bytes_per_token = weights_size + (generated ? (double)traffic / generated : 0);
+#else
         double bytes_per_token =
             (double)weights_size +
             (double)sequence_length * MUSE_GLOBAL_LAYERS *
             MUSE_KV_WIDTH * sizeof(uint16_t) * 2 +
             (double)MUSE_SLIDING_LAYERS * MUSE_SLIDING_WINDOW *
             MUSE_KV_WIDTH * sizeof(uint16_t) * 2;
+#endif
         printf(
             "[Backend] Generation complete: %u tokens in %.3f s "
             "(%.2f tok/s, ~%.1f GB/s aggregate, context %u/%u).\n",
@@ -1117,6 +1433,7 @@ int main(int argc, char **argv) {
     }
 
     metal_commit_and_wait();
+    free(turn_checkpoint.rings);
     uint64_t final_history_end = atomic_load_explicit(
         &session.metadata->end_offset, memory_order_acquire);
     if (kv_persistent && exit_status == 0 &&

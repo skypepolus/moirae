@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 #include "metal_bridge.h"
 #include "moirae_generation_limit.h"
 #include "moirae_memory.h"
@@ -113,9 +114,9 @@ typedef struct {
     const QwenModelWeights* model_weights;
 } QwenForwardState;
 
-static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
-                                               uint32_t kv_start_seq_len,
-                                               uint64_t rope_start_pos) {
+static int forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
+                                              uint32_t kv_start_seq_len,
+                                              uint64_t rope_start_pos, PrefillProgress* progress) {
     // 0. Pre-Attention RMSNorm across all M prompt tokens
     metal_dispatch_rmsnorm_batched(s->batched_norm, s->batched_hidden, s->mtl_weights_buffer,
                                    s->model_weights->layers[0].attn_norm.offset, MOIRAE_RMS_NORM_EPS, 5120, M);
@@ -181,10 +182,17 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
                                                  : s->model_weights->output_norm.offset;
         metal_dispatch_fused_residual_rmsnorm_batched(s->batched_hidden, s->batched_norm, s->batched_down,
                                                       s->mtl_weights_buffer, next_norm_offset, MOIRAE_RMS_NORM_EPS, 5120, M);
+        if (l + 1 < 64) {
+            metal_commit_and_wait();
+            if (prefill_layer(progress, l + 1)) return -1;
+#if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
+            metal_enable_cpu_weight_pipeline(M);
+#endif
+        }
     }
 
-    // Single pipeline synchronization before logits projection
     metal_barrier();
+    return 0;
 }
 
 static void forward_transformer_layers(QwenForwardState* s, uint32_t current_seq_len,
@@ -573,6 +581,8 @@ int main(int argc, char** argv) {
         uint32_t next_token = 0;
         int has_next_token = 0;
         double prefill_start_time = get_time_sec();
+        PrefillProgress progress = prefill_begin(output_path, &frame, prefill_token_count, 64);
+        int progress_failed = 0;
 
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
@@ -606,8 +616,13 @@ int main(int argc, char** argv) {
                                              model_weights.token_embd.offset, fstate.prompt_ids_buf, 0,
                                              chunk_tokens, 5120, model_weights.token_embd.ggml_type);
                 metal_barrier();
-                forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
-                                                   absolute_position);
+                progress.first = processed_history_end - prefill_start;
+                progress.count = chunk_tokens;
+                if (forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
+                                                       absolute_position, &progress)) {
+                    progress_failed = 1;
+                    break;
+                }
                 current_seq_len += chunk_tokens;
                 processed_history_end += chunk_tokens;
             }
@@ -641,7 +656,19 @@ int main(int argc, char** argv) {
                                             processed_history_end - context_start_offset);
                 }
                 has_next_token = 1;
+            } else {
+                metal_commit_and_wait();
             }
+            if (prefill_report(&progress, processed_history_end - prefill_start)) {
+                progress_failed = 1;
+                break;
+            }
+        }
+        if (progress_failed) {
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR, memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
 
         double prefill_elapsed = get_time_sec() - prefill_start_time;

@@ -188,7 +188,7 @@ rwkv7_session_tools: tools/qwen_session_create.c \
 		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_session_status.c \
 		shared/qwen_session.c -o $(RWKV7_BUILD_DIR)/rwkv7_session_status
 
-rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
+rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c include/prefill_progress.h \
 		engines/rwkv7/backend/rwkv7_model.m \
 		engines/rwkv7/backend/rwkv7_session.c \
 		$(RWKV7_METAL_SOURCES) \
@@ -203,7 +203,7 @@ rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
 		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
 		$(LDFLAGS) -o $(RWKV7_BUILD_DIR)/rwkv7_backend
 
-rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c \
+rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c $(ANANKE)/include/moirae_wire.h \
 		engines/rwkv7/frontend/rwkv7_output.c \
 		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
 		shared/shm_utils.c shared/uds_server.c shared/uds_client.c
@@ -978,12 +978,20 @@ muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
 # Muse Glimmer 1.5's multimodal backend, frontends and session tools. They
 # consume the streamed AOT weights/vocabulary and use the ordinary qwen session
 # history ABI.
-MUSE_DIR = build/muse-glimmer-1.5-30b/q4_k
+MUSE_MODEL = muse-glimmer-1.5-30b
+MUSE_KIVI_MODEL = muse-glimmer-1.5-30b-kivi8-g128
+ifeq ($(MUSE_KIVI8_G128),1)
+MUSE_MODEL = $(MUSE_KIVI_MODEL)
+MUSE_CACHE_FLAGS = -DMUSE_KIVI -DMOIRAE_SESSION_LINK_SIZE=\"30b-kivi8-g128\"
+MUSE_CACHE_DEPS = include/kivi_g128.h $(MUSE_SRC)/kernels/muse_kivi.metal
+endif
+MUSE_DIR = build/$(MUSE_MODEL)/q4_k
 MUSE_SRC = engines/muse-glimmer
 MUSE_GRANITE_SRC = engines/granite-4.2
 MUSE_GRANITE_KERNEL_DIR = $(MUSE_GRANITE_SRC)/kernels
-MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"muse-glimmer-1.5-30b\" \
+MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"$(MUSE_MODEL)\" $(MUSE_CACHE_FLAGS) \
 	-DMOIRAE_MODEL_AOT_ROOT=\"muse-glimmer-1.5-30b\" \
+	-DMOIRAE_ROLLBACK_CHECKPOINT \
 	-DMOIRAE_CONTEXT_LIMIT=1048576u \
 	-DMOIRAE_EOS_TOKEN=200008u -DMOIRAE_ALT_EOS_TOKEN=200001u \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"muse-glimmer-1.5\" \
@@ -998,13 +1006,13 @@ MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
 	$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c \
 	$(SRC_SHARED)/kv_cache_limit.c
-MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
+MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h $(MUSE_CACHE_DEPS) \
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
 	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
-	include/moirae_sampler.h include/moirae_generation_limit.h \
+	include/moirae_sampler.h include/moirae_generation_limit.h include/moirae_memory.h include/prefill_progress.h \
 	include/shm_ipc_protocol.h include/mamba_checkpoint.h include/kv_cache_limit.h
-MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B
+MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B $(MUSE_CACHE_FLAGS)
 MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_MUSE_WEIGHTS\"
 MUSE_TINY_DIR = build/muse_tiny/fp16
@@ -1061,6 +1069,7 @@ muse_frontends: $(foreach tool,$(MUSE_TOOLS),$(MUSE_DIR)/$(tool))
 .PHONY: muse_frontends
 
 $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -1077,6 +1086,7 @@ $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -1103,6 +1113,10 @@ $(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
 muse_backend: $(MUSE_DIR)/muse_glimmer_backend
 muse_all: muse_frontends muse_backend
 .PHONY: muse_backend muse_all
+
+.PHONY: muse_kivi8_g128_q4_k
+muse_kivi8_g128_q4_k: $(SAMPLING_STAMP)
+	$(MAKE) muse_all MUSE_KIVI8_G128=1 SAMPLING="$(SAMPLING)"
 
 test_muse_frontends: muse_frontends
 	$(PYTHON) tests/test_muse_frontends.py
@@ -1134,6 +1148,7 @@ $(MUSE_TINY_DIR):
 	mkdir -p $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -1147,6 +1162,7 @@ $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_TINY_DIR)/granite_gemm.air $(MUSE_TINY_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -1186,6 +1202,7 @@ build/muse_tiny/test_muse_weight_map: tests/test_muse_weight_map.c \
 		$(LDFLAGS) -o $@
 
 $(MUSE_DIR)/test_muse_full_kernels: tests/test_muse_full_kernels.c \
+		include/muse_config.h include/qwen_model_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
 		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
 		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
@@ -1221,15 +1238,21 @@ test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 	$(MUSE_DIR)/test_muse_full_kernels
 	build/test_muse_images
 
+.PHONY: test_muse_kivi
+test_muse_kivi:
+	$(MAKE) build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels MUSE_KIVI8_G128=1
+	build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+	MOIRAE_QWEN_DISABLE_METAL4=1 build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+
 .PHONY: test_muse_oracle
 test_muse_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
-	$(PYTHON) tests/test_greedy_oracle.py --engine muse-glimmer-1.5-30b --precision q4_k
+	$(PYTHON) tests/test_greedy_oracle.py --engine $(MUSE_MODEL) --precision q4_k
 
 .PHONY: test_muse_checkpoint
 test_muse_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_checkpoint: muse_all
-	$(PYTHON) -m unittest tests.test_muse_checkpoint
+	MUSE_KIVI8_G128=$(MUSE_KIVI8_G128) $(PYTHON) -m unittest tests.test_muse_checkpoint
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
@@ -1283,29 +1306,30 @@ $$($(1)_$(2)):
 	mkdir -p $$@
 
 $$($(1)_$(2))/granite_kernels.metallib: $$($(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h $$($(1)_KERNEL_DEPS) | $$($(1)_$(2))
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention.air
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common.air
 	xcrun -sdk macosx metal $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm.air
 	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention.air $$($(1)_$(2))/granite_gemm_common.air $$($(1)_$(2))/granite_gemm.air -o $$@
 
 $$($(1)_$(2))/granite_kernels_metal4.metallib: $$($(1)_$(2)_SOURCES) \
-		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h | $$($(1)_$(2))
+		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal include/granite_config.h $$($(1)_KERNEL_DEPS) | $$($(1)_$(2))
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(2))/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(2))/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(2)/granite_gemm.metal -o $$($(1)_$(2))/granite_gemm_metal4.air
 	xcrun -sdk macosx metallib $$($(1)_$(2))/granite_attention_metal4.air $$($(1)_$(2))/granite_gemm_common_metal4.air $$($(1)_$(2))/granite_gemm_metal4.air -o $$@
 
 $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c \
+		$$($(1)_EXTRA_BACKEND) $$($(1)_BACKEND_DEPS) \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_$(2))/granite_kernels.metallib \
 		$$($(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_$(2))
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
 		-DMOIRAE_METALLIB_PATH=\"$$($(1)_$(2))/granite_kernels.metallib\" \
 		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_$(2))/granite_kernels_metal4.metallib\" \
-		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
+		$$(LDFLAGS) $$(GRANITE_BACKEND_SOURCES) $$($(1)_EXTRA_BACKEND) $$(SRC_GRANITE)/backend/granite_precision_$(2).c -o $$@
 
 $(1)_backend_$(2): $$($(1)_$(2))/$$($(1)_BIN)_backend
 .PHONY: $(1)_backend_$(2)
@@ -1354,36 +1378,103 @@ $(1)_all: $(1)_backend $(1)_input_frontend $(1)_output_frontend \
 	$(1)_session_create $(1)_session_status $(1)_shutdown
 endef
 
-# $(1) = size (8b, 30b); $(2) = model macro.
-GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(1)\" \
+# $(1) = profile; $(2) = optional shared weights and vocabulary profile.
+GRANITE_FLAGS = -DMOIRAE_MODEL_ID=\"granite-4.2-$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/$(if $(2),$(2),$(1))\" \
 	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
 	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
 	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"$(1)\"
 $(eval $(call DENSE_RULES,granite_8b,GRANITE_8B,build/granite-4.2/8b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b)))
 $(eval $(call DENSE_RULES,granite_30b,GRANITE_30B,build/granite-4.2/30b,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,30b)))
+GRANITE_8B_TRANSMLA_FLAGS = \
+	-DMOIRAE_MODEL_ID=\"granite-4.2-8b-transmla\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/8b-transmla\" \
+	-DMOIRAE_CONTEXT_LIMIT=131072u -DMOIRAE_RMS_NORM_EPS=1e-5f \
+	-DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
+	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2-transmla\" \
+	-DMOIRAE_SESSION_LINK_SIZE=\"8b-50pct\"
+$(eval $(call DENSE_RULES,granite_8b_transmla,GRANITE_8B_TRANSMLA,build/granite-4.2/8b-transmla,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(GRANITE_8B_TRANSMLA_FLAGS)))
+$(eval $(call DENSE_RULES,granite_8b_transmla_int8,GRANITE_8B_TRANSMLA_INT8,build/granite-4.2/8b-transmla-int8,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b-transmla-int8)))
+$(eval $(call DENSE_RULES,granite_8b_transmla_int4,GRANITE_8B_TRANSMLA_INT4,build/granite-4.2/8b-transmla-int4,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_FLAGS,8b-transmla-int4,8b-transmla-int8)))
 
-# Granite 4.2 30B's 512K profile has the checkpoint's ordinary dimensions and
-# reuses the 30B AOT weights and vocabulary. Managed conversations are compacted
-# at 256K and the backend keeps a 68 GiB active cache: 34 GiB each for K and V,
-# enough for 272K tokens (256K plus 16K generation/summary headroom). The
-# canonical conversation and session history still have 512K-token capacity.
+define GRANITE_TRANSMLA_RULES
+$$($(1)_DIR)/test_contract: tests/test_granite_transmla_contract.c \
+		include/granite_config.h | $$($(1)_FP16)
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$< -o $$@
+
+test_$(1)_contract: $$($(1)_DIR)/test_contract
+	$$<
+
+$$($(1)_DIR)/test_kernels: \
+		tests/test_granite_transmla_kernels.c \
+		$$(SRC_GRANITE)/backend/metal_bridge_granite.m \
+		$$(SRC_GRANITE)/backend/granite_precision_fp16.c \
+		$$(SRC_SHARED)/shm_utils.c \
+		$$($(1)_FP16)/granite_kernels.metallib \
+		$$($(1)_FP16)/granite_kernels_metal4.metallib
+	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$$($(1)_FP16)/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$$($(1)_FP16)/granite_kernels_metal4.metallib\" \
+		$$(filter %.c %.m,$$^) $$(LDFLAGS) -o $$@
+
+test_$(1)_kernels: $$($(1)_DIR)/test_kernels
+	$$<
+
+$(1)_fp16: $(1)_backend_fp16 $(1)_input_frontend $(1)_output_frontend \
+		$(1)_session_create $(1)_session_status $(1)_shutdown
+.PHONY: $(1)_fp16 test_$(1)_contract test_$(1)_kernels
+endef
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla))
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla_int8))
+$(eval $(call GRANITE_TRANSMLA_RULES,granite_8b_transmla_int4))
+
+# Both 512K profiles share the ordinary 30B AOT weights and vocabulary.
+# Managed conversations compact at 256K. FP16 reserves 272K active slots
+# (68 GiB); KIVI-8 can keep the full 512K active (66.03 GiB).
 GRANITE_30B_512K_CONTEXT ?= 524288
 GRANITE_30B_512K_ACTIVE_CONTEXT ?= 278528
+# $(1) = profile suffix, $(2) = active capacity for the backend and frontends.
 GRANITE_30B_512K_FLAGS = \
-	-DMOIRAE_MODEL_ID=\"granite-4.2-30b-512k\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/30b\" \
+	-DMOIRAE_MODEL_ID=\"granite-4.2-30b-512k$(1)\" -DMOIRAE_MODEL_AOT_ROOT=\"granite-4.2/30b\" \
+	-DGRANITE_PREFILL_CHECKPOINT \
 	-DMOIRAE_CONTEXT_LIMIT=$(GRANITE_30B_512K_CONTEXT)u \
-	-DMOIRAE_ACTIVE_CONTEXT_LIMIT=$(GRANITE_30B_512K_ACTIVE_CONTEXT)u \
+	-DMOIRAE_ACTIVE_CONTEXT_LIMIT=$(2)u \
 	-DMOIRAE_RMS_NORM_EPS=1e-5f -DMOIRAE_EOS_TOKEN=100257u -DMOIRAE_ALT_EOS_TOKEN=UINT32_MAX \
 	-DMOIRAE_GRANITE_CHAT_TEMPLATE=1 -DMOIRAE_GRANITE_THINKING=$$(GRANITE_THINKING) \
-	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"30b-512k\"
-$(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(GRANITE_30B_512K_FLAGS)))
+	-DMOIRAE_SESSION_LINK_FAMILY=\"granite-4.2\" -DMOIRAE_SESSION_LINK_SIZE=\"30b-512k$(1)\"
+granite_30b_512k_EXTRA_BACKEND = $(SRC_GRANITE)/backend/granite_checkpoint.c $(SRC_SHARED)/kv_cache_limit.c
+granite_30b_512k_BACKEND_DEPS = include/granite_checkpoint.h include/mamba_checkpoint.h include/kv_cache_limit.h
+$(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,,$(GRANITE_30B_512K_ACTIVE_CONTEXT))))
+granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h include/kivi_g128.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
+granite_30b_512k_kivi8_g128_BACKEND_DEPS = $(granite_30b_512k_BACKEND_DEPS) Makefile
+granite_30b_512k_kivi8_g128_EXTRA_BACKEND = $(granite_30b_512k_EXTRA_BACKEND) $(SRC_GRANITE)/backend/granite_kivi.c
+$(eval $(call DENSE_RULES,granite_30b_512k_kivi8_g128,GRANITE_30B_KIVI8_G128,build/granite-4.2/30b-512k-kivi8-g128,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,-kivi8-g128,$(GRANITE_30B_512K_CONTEXT))))
 
 # Q4_K_M is the supported default for the 512K profile on the 128 GiB target.
 granite_30b_512k_q4_k_m: granite_30b_512k_backend_q4_k_m \
 	granite_30b_512k_input_frontend granite_30b_512k_output_frontend \
 	granite_30b_512k_session_create granite_30b_512k_session_status granite_30b_512k_shutdown
 .PHONY: granite_30b_512k_q4_k_m
+
+granite_30b_512k_kivi8_g128_q4_k_m: granite_30b_512k_kivi8_g128_backend_q4_k_m \
+	granite_30b_512k_kivi8_g128_input_frontend granite_30b_512k_kivi8_g128_output_frontend \
+	granite_30b_512k_kivi8_g128_session_create granite_30b_512k_kivi8_g128_session_status granite_30b_512k_kivi8_g128_shutdown
+.PHONY: granite_30b_512k_kivi8_g128_q4_k_m
+
+$(granite_30b_512k_kivi8_g128_DIR)/test_kivi: tests/test_granite_kivi.c \
+		$(SRC_GRANITE)/backend/granite_kivi.c $(SRC_GRANITE)/backend/metal_bridge_granite.m \
+		$(SRC_GRANITE)/backend/granite_precision_q4_k_m.c $(SRC_SHARED)/shm_utils.c \
+		$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels.metallib \
+		$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels_metal4.metallib
+	$(CC) $(CFLAGS) $(granite_30b_512k_kivi8_g128_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(granite_30b_512k_kivi8_g128_q4_k_m)/granite_kernels_metal4.metallib\" \
+		$(filter %.c %.m,$^) $(LDFLAGS) -o $@
+
+test_granite_kivi: $(granite_30b_512k_kivi8_g128_DIR)/test_kivi
+	$<
+.PHONY: test_granite_kivi
 
 test_granite_8b_oracle: granite_8b_all
 	python3 tests/test_greedy_oracle.py --engine granite-8b
@@ -1396,6 +1487,17 @@ test_granite_30b_512k_oracle: granite_30b_512k_q4_k_m \
 		granite_30b_backend_q4_k_m granite_30b_session_create granite_30b_input_frontend granite_30b_output_frontend
 	python3 tests/test_greedy_oracle.py --engine granite-30b-512k \
 		--compare-engine granite-30b --precision q4_k_m
+
+.PHONY: test_granite_kivi_oracle
+test_granite_kivi_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_granite_kivi_oracle: granite_30b_512k_kivi8_g128_q4_k_m granite_30b_512k_q4_k_m
+	python3 tests/test_greedy_oracle.py --engine granite-30b-512k-kivi8-g128 \
+		--compare-engine granite-30b-512k --precision q4_k_m
+
+.PHONY: test_granite_checkpoint
+test_granite_checkpoint: override SAMPLING = -DMOIRAE_SEED=21
+test_granite_checkpoint: granite_30b_512k_kivi8_g128_q4_k_m granite_30b_512k_q4_k_m
+	$(PYTHON) tests/test_granite_checkpoint.py
 
 # Context sizes of the larger models. The KV cache is reserved up front (40 GB
 # for 131072 tokens), which together with Q8_0 weights is more than 128 GB allows.
@@ -1604,7 +1706,7 @@ QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
 define QWEN35_BACKEND_RULES
 $(call QWEN35_PRECISION_RULES,qwen3_5_27b,QWEN35_27B,$(1),$(QWEN35_27B_DIR))
 $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c \
-		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h \
+		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h include/prefill_progress.h \
 		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
 		$$(SAMPLING_STAMP)
 	@echo "[$$(QWEN35_27B_MODEL)] $(1): context limit $$(QWEN35_27B_CONTEXT_$(1)) tokens (QWEN35_27B_CONTEXT=N sets it)"
@@ -1641,7 +1743,7 @@ $$(QWEN35_27B_DIR)/$(1)/qwen3_5_input_frontend: $$(SRC_QWEN)/frontend/input_qwen
 		$$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
 		-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Foundation -lm \
 		-o $$@
-$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h $$(ANANKE)/include/moirae_wire.h
 	mkdir -p $$(@D)
 	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) \
 		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
@@ -1680,7 +1782,7 @@ QWEN35_512K = QWEN35_27B_MODEL=qwen3.8-27b-512k \
 qwen3_5_512k_q4_k_m:
 	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K)
 
-granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m
+granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m
 
 # ---- Mamba2 engine: Granite 4.0 H Small (hybrid with attention and MoE), Mamba-Codestral-7B (pure Mamba2) ----
 SRC_GRANITE_H = engines/granite-4.0-h-small
@@ -1713,7 +1815,7 @@ $$($(1)_FP16)/granite_h_kernels_metal4.metallib: $$(GRANITE_H_KERNEL_DEPS) | $$(
 
 $$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) include/mamba_checkpoint.h \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/granite_h_kernels.metallib \
 		$$($(1)_FP16)/granite_h_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
@@ -1788,6 +1890,8 @@ test_granite_h_oracle: granite_h_all
 
 # The input and output frontends of three model families against ananke/docs/PROTOCOL.md; no weights.
 test_input_protocol: granite_8b_input_frontend granite_8b_output_frontend granite_8b_session_create \
+		granite_30b_512k_kivi8_g128_input_frontend granite_30b_512k_kivi8_g128_output_frontend \
+		granite_30b_512k_kivi8_g128_session_create \
 		codestral_input_frontend codestral_output_frontend codestral_session_create rwkv7_frontends \
 		rwkv7_session_tools
 	$(PYTHON) tests/test_input_protocol.py
@@ -1837,7 +1941,7 @@ $$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include
 
 $$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/$(1)_kernels.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(BITNET_BACKEND_SOURCES) -o $$@
 
@@ -1938,7 +2042,7 @@ $(DEEPSEEK_FP16_DIR)/deepseek_backend \
 	$(Q4_K64_DIR)/qwen_backend_validate \
 	$(Q4_K_M_DIR)/qwen_backend \
 	$(Q4_K_M_DIR)/qwen_backend_validate \
-	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP)
+	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP) include/prefill_progress.h
 
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
@@ -2056,7 +2160,7 @@ clean:
 	rm -rf $(RWKV7_BUILD_DIR)
 	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
 		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
-	rm -rf build/muse-glimmer-1.5-30b build/muse_tiny
+	rm -rf build/muse-glimmer-1.5-30b build/muse-glimmer-1.5-30b-kivi8-g128 build/muse_tiny
 	rm -f build/bpe_tokenize_cli build/muse_tokenizer_cli build/test_sampler build/test_generation_limit \
 		build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

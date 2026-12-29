@@ -72,18 +72,23 @@ class DequantKernelTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory()
         root = Path(cls.directory.name)
+        kernels = ROOT / "engines/granite-4.2/kernels"
+
+        def compile_library(name, model):
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-O3", "-I" + str(kernels),
+                            "-I" + str(ROOT / "include"), "-D" + model, "-c",
+                            str(kernels / "q4_k_m/granite_gemm.metal"), "-o", str(root / "k.air")], check=True)
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k.air"),
+                            "-o", str(root / (name + ".metallib"))], check=True)
+
         try:
-            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-O3", "-I" + str(ROOT / "engines/granite-4.2/kernels"),
-                            "-I" + str(ROOT / "include"), "-DGRANITE_8B", "-c",
-                            str(ROOT / "engines/granite-4.2/kernels/q4_k_m/granite_gemm.metal"), "-o", str(root / "k.air")],
-                           check=True, capture_output=True)
-            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k.air"), "-o", str(root / "k.metallib")],
-                           check=True, capture_output=True)
+            compile_library("k", "GRANITE_8B")
             subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O2", str(ROOT / "tests/metal_run.m"),
                             "-framework", "Metal", "-framework", "Foundation", "-o", str(root / "metal_run")],
                            check=True, capture_output=True)
         except (OSError, subprocess.CalledProcessError) as error:
             raise unittest.SkipTest("the Metal toolchain is not available: %s" % error)
+        compile_library("kivi", "GRANITE_30B_KIVI8_G128")
 
     @classmethod
     def tearDownClass(cls):
@@ -119,13 +124,13 @@ class DequantKernelTests(unittest.TestCase):
     def test_a_single_block_row(self):
         self.check(Q4_K, 144, (0, 2), decode_q4_k, 3, 256)
 
-    def gemv(self, blocks, x, rows, k, weight_type):
+    def gemv(self, blocks, x, rows, k, weight_type, library):
         root = Path(self.directory.name)
         source, vector, result = root / "w.bin", root / "x.bin", root / "y.bin"
         source.write_bytes(blocks.tobytes())
         vector.write_bytes(x.astype(np.float16).tobytes())
         run = subprocess.run(
-            [str(root / "metal_run"), str(root / "k.metallib"), "qwen_gemv_q4_k_m",
+            [str(root / "metal_run"), str(root / library), "qwen_gemv_q4_k_m",
              "--grid", f"{(rows + 3) // 4},1,1", "--threads", "128,1,1",
              "--buf", f"0:-:{rows * 2}", "--buf", f"1:{vector}", "--buf", f"2:{source}",
              "--const", "3:" + struct.pack("<I", k).hex(), "--const", "4:" + struct.pack("<I", rows).hex(),
@@ -141,7 +146,9 @@ class DequantKernelTests(unittest.TestCase):
         x = rng.normal(0, 1, k).astype(np.float16)
         weights = decode(blocks).reshape(rows, k).astype(np.float16).astype(np.float64)
         expected = (weights * x.astype(np.float64)).sum(axis=1)
-        np.testing.assert_allclose(self.gemv(blocks, x, rows, k, weight_type), expected, rtol=2e-3, atol=0.05)
+        ordinary = self.gemv(blocks, x, rows, k, weight_type, "k.metallib")
+        np.testing.assert_allclose(ordinary, expected, rtol=2e-3, atol=0.05)
+        np.testing.assert_array_equal(self.gemv(blocks, x, rows, k, weight_type, "kivi.metallib"), ordinary)
 
     def test_the_decode_product_reads_every_q4_k_scale_and_minimum(self):
         # Random scale bytes use both layouts of the 6-bit fields (groups 0-3 and 4-7); 37 rows leave a

@@ -23,6 +23,8 @@ typedef struct {
     TensorRef wv;               // blk.{i}.attn_v.weight
 	TensorRef bv;          		// blk.{i}.attn_v.bias
     TensorRef wo;               // blk.{i}.attn_output.weight
+    TensorRef wkv_b_k;          // blk.{i}.attn_kv_b_k.weight
+    TensorRef wkv_b_v;          // blk.{i}.attn_kv_b_v.weight
     TensorRef mlp_norm;         // blk.{i}.ffn_norm.weight
     TensorRef w_gate;           // blk.{i}.ffn_gate.weight
     TensorRef w_up;             // blk.{i}.ffn_up.weight

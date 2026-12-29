@@ -19,7 +19,9 @@ typedef enum {
     UDS_CMD_ECHO_ERROR     = 0x80, // CAN: the backend failed mid-reply
     UDS_CMD_ROLLBACK       = 0x100, // restore the pre-prompt in-process checkpoint and truncate its history tail
     UDS_CMD_SUBMIT_ROLLBACK = 0x200, // submit a prompt and keep that pre-prompt checkpoint until it is validated
-    UDS_CMD_ECHO_PROGRESS  = 0x400 // token_count / history_offset: completed and total prefill work
+    /* token_count / history_offset: completed and total work, before ECHO_BEGIN */
+    UDS_CMD_ECHO_PROGRESS  = 0x400, // includes replay of a persisted history
+    UDS_CMD_ECHO_PREFILL   = 0x800  // only the newly submitted prompt
 } UDSCmdType;
 
 // POD Control Header sent over Unix Domain Socket

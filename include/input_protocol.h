@@ -587,7 +587,7 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
             prompt = argv[++i];
         } else if (strcmp(argv[i], "--raw") == 0) {
             raw = 1;
-#ifdef QWEN35_27B
+#if defined(QWEN35_27B) || defined(MOIRAE_ROLLBACK_CHECKPOINT)
         } else if (strcmp(argv[i], "--rollback-checkpoint") == 0) {
             rollback_checkpoint = 1;
 #endif
@@ -603,7 +603,7 @@ static int input_protocol_main(int argc, char** argv, InputModel* model) {
     }
     /* Without --prompt, messages come from standard input; a terminal gets the usage text instead. */
     if (usage || (!prompt && isatty(STDIN_FILENO))) {
-#ifdef QWEN35_27B
+#if defined(QWEN35_27B) || defined(MOIRAE_ROLLBACK_CHECKPOINT)
         const char* rollback_usage = " [--rollback-checkpoint]";
 #else
         const char* rollback_usage = "";

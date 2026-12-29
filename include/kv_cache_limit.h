@@ -4,8 +4,8 @@
 #include <stdint.h>
 
 /*
- * The KV caches that backends keep in their session directories (<session>/attention.kv, with the state checkpoint
- * <session>/mamba.state beside it) save a restart from reading a conversation's history again, and a long conversation's
+ * The KV caches that backends keep in their session directories (<session>/attention.kv, optionally with a separate
+ * <session>/mamba.state) save a restart from reading a conversation's history again, and a long conversation's
  * is gigabytes. They are only a backup of what the session's token history can rebuild, so when they take more disk
  * than a limit the least recently used ones go first, and never the session itself: a session whose cache is gone is
  * read again from its history when it next runs.

@@ -20,6 +20,7 @@
 #include "moirae_sampler.h"
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 
 /*
  * MOIRAE_HISTORY_CHECKPOINT: a pure Mamba model that lets its history start over.
@@ -286,7 +287,8 @@ static void axpy_batched(void *a, void *b, float scale, uint32_t m) {
 /* Runs all layers for m prompt tokens starting at history position `position`.
  * The Mamba recurrence still runs in token order inside its kernel; everything
  * else is a matrix product over the chunk. */
-static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position) {
+static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position,
+                         PrefillProgress *progress) {
     Batch *b = &s->b;
     const GhWeights *w = s->model;
     void *W = s->weights;
@@ -302,6 +304,10 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
     p.rows = 0;
 #endif
     for (uint32_t layer = 0; layer < GH_LAYERS; ++layer) {
+        if (layer && layer % 4 == 0) {
+            gh_metal_wait();
+            if (prefill_layer(progress, layer)) return -1;
+        }
         void *mixer_input = b->hidden;
 #if GH_SHARED_BLOCKS
         if (GH_IS_HYBRID(layer)) {
@@ -813,30 +819,39 @@ int main(int argc, char **argv) {
         struct timespec generation_start, first_token_time, generation_end;
         uint64_t prompt_tokens = end - processed;
         clock_gettime(CLOCK_MONOTONIC, &generation_start);
+        PrefillProgress progress = prefill_begin(output_path, &frame, prompt_tokens, GH_LAYERS);
         int batch_failed = 0;
         while (s.batched && end - processed >= 2) {
             uint32_t m = end - processed < chunk_limit ? (uint32_t)(end - processed) : chunk_limit;
-            if (prefill_chunk(&s, &session.tokens[processed], m, sequence) != 0) { batch_failed = 1; break; }
+            progress.first = prompt_tokens - (end - processed);
+            progress.count = m;
+            if (prefill_chunk(&s, &session.tokens[processed], m, sequence, &progress) != 0) {
+                batch_failed = 1;
+                break;
+            }
             processed += m; sequence += m;
             if (processed == end)
                 memcpy(gh_metal_contents(s.hidden),
                        (uint16_t *)gh_metal_contents(s.b.hidden) + (size_t)(m - 1) * GH_HIDDEN,
                        GH_HIDDEN * sizeof(uint16_t));
         }
-        if (batch_failed) {
-            fprintf(stderr, TAG " Batched prefill failed; session state is invalid.\n");
+        for (; !batch_failed && processed < end; ++processed, ++sequence) {
+            embed(&s, session.tokens[processed]);
+            forward(&s, sequence);
+            /* Bound the work queued in one command buffer. */
+            if ((sequence & 7) == 7) {
+                gh_metal_wait();
+                if (prefill_report(&progress, prompt_tokens - (end - processed - 1))) batch_failed = 1;
+            }
+        }
+        uint32_t generated = 0, limit = 0, token = batch_failed ? 0 : next_token(&s);
+        if (batch_failed || prefill_report(&progress, prompt_tokens)) {
+            fprintf(stderr, TAG " Prefill failed; session state is invalid.\n");
             atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
             atomic_store(&session.metadata->owner, no_owner);
             result = 1;
             continue;
         }
-        for (; processed < end; ++processed, ++sequence) {
-            embed(&s, session.tokens[processed]);
-            forward(&s, sequence);
-            /* Bound the work queued in one command buffer. */
-            if ((sequence & 7) == 7) gh_metal_wait();
-        }
-        uint32_t generated = 0, limit = 0, token = next_token(&s);
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
         if (moirae_parse_generation_limit(limit_env, &limit) != 0) {

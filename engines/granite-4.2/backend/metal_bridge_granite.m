@@ -176,6 +176,16 @@ int metal_build_pipelines(const char* metallib_path) {
     NSLog(@"[Metal Bridge] Prefill GEMM path: %@",
           use_metal4 ? @"Metal 4 tensor API (prefill batches >= 64 tokens)" : @"legacy simdgroup");
     custom_library = lib;
+#if GRANITE_KIVI
+    /* Do not compile a new pipeline in the first decode step or at the first flush. */
+    custom_pipelines = [NSMutableDictionary dictionary];
+    for (NSString *name in @[@"granite_kivi_expand", @"granite_kivi_pack_keys",
+                            @"granite_kivi_pack_values", @"granite_kivi_tails",
+                            @"granite_kivi_push", @"granite_kivi_copy_state",
+                            @"granite_kivi_split", @"granite_kivi_merge"]) {
+        custom_pipelines[name] = load_pipeline(device, lib, name);
+    }
+#endif
 
     // Single-token pipelines
     pso_embed              = load_pipeline(device, lib, [NSString stringWithUTF8String:qwen_embed_kernel_name]);
@@ -422,7 +432,7 @@ void metal_dispatch_causal_gqa_batched_split(
     if (use_mpp_attention) {
         [active_encoder setThreadgroupMemoryLength:mpp_attention_shared_memory_size atIndex:0];
         tg = MTLSizeMake(128, 1, 1);
-        tg_count = MTLSizeMake(GRANITE_HEADS, (M + 15) / 16, 1);
+        tg_count = MTLSizeMake(GRANITE_HEADS, (M + GRANITE_MPP_QUERY_TILE - 1) / GRANITE_MPP_QUERY_TILE, 1);
     } else {
         tg = MTLSizeMake(32, 1, 1);
         tg_count = MTLSizeMake(GRANITE_HEADS, M, 1);
@@ -878,6 +888,11 @@ void metal_dispatch_custom(const char* kernel, const MetalBinding* bindings, uin
     for (uint32_t i = 0; i < binding_count; i++)
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)bindings[i].buffer offset:bindings[i].offset atIndex:i];
     if (params_size) [active_encoder setBytes:params length:params_size atIndex:binding_count];
+    if (!strcmp(kernel, "granite_transmla_gemm_f16") ||
+        !strcmp(kernel, "granite_transmla_gemm_f32")) {
+        [active_encoder setThreadgroupMemoryLength:
+            64 * 64 * sizeof(float) atIndex:0];
+    }
     [active_encoder dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
                    threadsPerThreadgroup:MTLSizeMake(threads[0], threads[1], threads[2])];
 }
@@ -953,9 +968,8 @@ void metal_dispatch_fused_residual_rmsnorm(
     [active_encoder setBytes:&dim length:sizeof(uint32_t) atIndex:5];
     [active_encoder setThreadgroupMemoryLength:32 * sizeof(float) atIndex:0];
 
-    MTLSize tg = MTLSizeMake(256, 1, 1);
-    MTLSize grid = MTLSizeMake(256, 1, 1);
-    [active_encoder dispatchThreads:grid threadsPerThreadgroup:tg];
+    MTLSize tg = MTLSizeMake(GRANITE_KIVI ? 1024 : 256, 1, 1);
+    [active_encoder dispatchThreads:tg threadsPerThreadgroup:tg];
 }
 
 void metal_commit_and_wait(void) {

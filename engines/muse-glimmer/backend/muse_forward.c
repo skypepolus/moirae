@@ -78,11 +78,17 @@ typedef struct {
 
 enum {
     MUSE_SPLIT_MAX_TOKENS = 8,
-    MUSE_SPLIT_MAX_RANGES = 128,
+    MUSE_SPLIT_BATCH_RANGES = 128,
     MUSE_SPLIT_FEW_RANGES = 16,
     MUSE_SPLIT_MIN_RANGE = 16,
     MUSE_SPLIT_TILE = 256,
 };
+
+#ifdef MUSE_KIVI
+_Static_assert(MUSE_KIVI_GLOBAL_DECODE_RANGES <= 256 &&
+               MUSE_KIVI_GLOBAL_DECODE_RANGES <= MUSE_SPLIT_MAX_TOKENS * MUSE_SPLIT_BATCH_RANGES,
+               "single-token splits must fit the merge threads and shared partials buffer");
+#endif
 
 struct MuseForward {
     const MuseWeights *weights;
@@ -116,6 +122,11 @@ size_t muse_layer_cache_capacity(uint32_t layer, uint32_t context) {
 }
 
 static size_t layer_block_bytes(uint32_t layer, uint32_t context) {
+#ifdef MUSE_KIVI
+    if (MUSE_IS_GLOBAL(layer))
+        return MUSE_KIVI_TAIL_BYTES +
+            ((size_t)context + KIVI_GROUP - 1) / KIVI_GROUP * MUSE_KIVI_GROUP_BYTES;
+#endif
     return muse_layer_cache_capacity(layer, context) *
            (size_t)MUSE_KV_WIDTH * HALF;
 }
@@ -172,7 +183,7 @@ MuseForward *muse_create(
     forward->attn_out = activation(MUSE_Q_WIDTH);
     forward->partials = metal_allocate_buffer(
         (size_t)MUSE_SPLIT_MAX_TOKENS * MUSE_HEADS *
-        MUSE_SPLIT_MAX_RANGES * (MUSE_HEAD_DIM + 2) * sizeof(float));
+        MUSE_SPLIT_BATCH_RANGES * (MUSE_HEAD_DIM + 2) * sizeof(float));
     void *all[] = {
         forward->hidden, forward->norm, forward->mix, forward->down,
         forward->gate_mlp, forward->up_mlp, forward->inter,
@@ -335,6 +346,13 @@ static void gated_attention(
     uint32_t capacity = (uint32_t)muse_layer_cache_capacity(
         layer, forward->context);
     uint32_t window = MUSE_IS_GLOBAL(layer) ? 0 : MUSE_SLIDING_WINDOW;
+#ifdef MUSE_KIVI
+    const int packed = MUSE_IS_GLOBAL(layer);
+#else
+    const int packed = 0;
+#endif
+    const MetalBinding keys = {forward->kv, muse_layer_key_offset(layer, forward->context)};
+    const MetalBinding values = {forward->kv, muse_layer_value_offset(layer, forward->context)};
     MuseAttentionPrepParams prep = {
         MUSE_HEADS, MUSE_KV_HEADS, MUSE_HEAD_DIM,
         MUSE_IS_GLOBAL(layer) ? 0 : MUSE_HEAD_DIM,
@@ -354,14 +372,21 @@ static void gated_attention(
 
     const uint32_t length = kv_start + tokens;
     if (tokens <= MUSE_SPLIT_MAX_TOKENS) {
+        uint32_t queries = MUSE_HEADS / MUSE_KV_HEADS;
+        uint32_t ranges = MUSE_SPLIT_BATCH_RANGES;
+#ifdef MUSE_KIVI
+        if (tokens == 1) {
+            if (packed) ranges = MUSE_KIVI_GLOBAL_DECODE_RANGES;
+            else queries = MUSE_KIVI_LOCAL_DECODE_QUERIES;
+        }
+#endif
         const uint32_t attended = window && length > window ? window : length;
         uint32_t chunk = (
             (attended + MUSE_SPLIT_FEW_RANGES - 1) /
             MUSE_SPLIT_FEW_RANGES + 7) / 8 * 8;
         if (chunk < MUSE_SPLIT_MIN_RANGE) chunk = MUSE_SPLIT_MIN_RANGE;
         if (chunk > MUSE_SPLIT_TILE) {
-            const uint32_t most =
-                MUSE_SPLIT_TILE * MUSE_SPLIT_MAX_RANGES;
+            const uint32_t most = MUSE_SPLIT_TILE * ranges;
             chunk = MUSE_SPLIT_TILE * ((attended + most - 1) / most);
         }
         MuseSplitParams split = {
@@ -372,18 +397,15 @@ static void gated_attention(
         char kernel[48];
         snprintf(
             kernel, sizeof kernel, "muse_attention_split_%u_%u",
-            MUSE_HEADS / MUSE_KV_HEADS, MUSE_HEAD_DIM / 32);
+            queries, MUSE_HEAD_DIM / 32);
         custom(
-            kernel,
+            packed ? "muse_kivi_split" : kernel,
             (MetalBinding[]){
                 {forward->partials, 0}, {forward->q, 0},
-                {forward->kv,
-                 muse_layer_key_offset(layer, forward->context)},
-                {forward->kv,
-                 muse_layer_value_offset(layer, forward->context)},
+                keys, values,
                 {forward->k, 0}, {forward->v_raw, 0},
             },
-            6, &split, sizeof split, split.splits, MUSE_KV_HEADS, tokens,
+            6, &split, sizeof split, split.splits, MUSE_HEADS / queries, tokens,
             256, 1, 1);
         metal_barrier();
         custom(
@@ -402,13 +424,10 @@ static void gated_attention(
         snprintf(kernel, sizeof kernel, "muse_attention_flash_%u",
                  MUSE_HEAD_DIM);
         custom(
-            kernel,
+            packed ? "muse_kivi_flash" : kernel,
             (MetalBinding[]){
                 {forward->attn_out, 0}, {forward->q, 0},
-                {forward->kv,
-                 muse_layer_key_offset(layer, forward->context)},
-                {forward->kv,
-                 muse_layer_value_offset(layer, forward->context)},
+                keys, values,
                 {forward->gate, 0},
                 {forward->k, 0}, {forward->v_raw, 0},
             },
@@ -419,11 +438,21 @@ static void gated_attention(
     MuseCacheAppendParams append = {
         MUSE_KV_HEADS, MUSE_HEAD_DIM, kv_start, tokens, capacity
     };
+#ifdef MUSE_KIVI
+    const uint32_t groups = (kv_start + tokens) / KIVI_GROUP - kv_start / KIVI_GROUP;
+    if (packed && groups) {
+        /* Complete groups still need the old raw K slots until this dispatch finishes. */
+        custom(
+            "muse_kivi_pack_keys",
+            (MetalBinding[]){keys, {forward->k, 0}},
+            2, &append, sizeof append, MUSE_KV_WIDTH, groups, 1, 32, 1, 1);
+        metal_barrier();
+    }
+#endif
     custom(
-        "muse_cache_append",
+        packed ? "muse_kivi_append" : "muse_cache_append",
         (MetalBinding[]){
-            {forward->kv, muse_layer_key_offset(layer, forward->context)},
-            {forward->kv, muse_layer_value_offset(layer, forward->context)},
+            keys, values,
             {forward->k, 0}, {forward->v_raw, 0},
         },
         4, &append, sizeof append, tokens,
@@ -435,8 +464,9 @@ static void gated_attention(
     metal_barrier();
 }
 
-void muse_forward(
-    MuseForward *forward, uint32_t tokens, uint32_t kv_start) {
+int muse_forward_with_progress(
+    MuseForward *forward, uint32_t tokens, uint32_t kv_start,
+    int (*completed)(void *, uint32_t), void *context) {
     rms_norm(
         forward, forward->norm, forward->hidden,
         &forward->weights->layers[0].attn_norm, tokens, MUSE_RMS_EPS);
@@ -469,7 +499,18 @@ void muse_forward(
         sandwich_add_norm(
             forward, forward->down, &weights->post_ffw_norm, next, tokens);
         metal_barrier();
+        if (completed && layer + 1 < MUSE_LAYERS) {
+            /* Keep the attention chunk intact. Enqueuing a layer is not progress. */
+            metal_commit_and_wait();
+            if (completed(context, layer + 1)) return -1;
+        }
     }
+    return 0;
+}
+
+void muse_forward(
+    MuseForward *forward, uint32_t tokens, uint32_t kv_start) {
+    muse_forward_with_progress(forward, tokens, kv_start, NULL, NULL);
 }
 
 void muse_softcap_logits(MuseForward *forward, void *logits) {

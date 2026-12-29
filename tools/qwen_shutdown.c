@@ -62,7 +62,7 @@ static int wait_for_rollback(uint64_t session_id, uint64_t target) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-        puts("Signal the Qwen backend to sync active session files and shut down "
+        puts("Signal the active model backend to sync session files and shut down "
              "the output frontend, or roll back one checkpointed turn.");
         return 0;
     }
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
 
     int sock = connect_uds(backend_path);
     if (sock < 0) {
-        fprintf(stderr, "[Shutdown] Could not connect to the Qwen backend.\n");
+        fprintf(stderr, "[Shutdown] Could not connect to the model backend.\n");
         return 1;
     }
 

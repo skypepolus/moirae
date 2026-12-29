@@ -7,13 +7,6 @@ using namespace mpp::tensor_ops;
 using namespace metal;
 #include "common/granite_gemm_types.metal"
 
-struct block_q4_K {
-    half d;
-    half dmin;
-    uchar scales[12];
-    uchar qs[128];
-};
-
 struct block_q6_K {
     uchar ql[128];
     uchar qh[64];
@@ -121,6 +114,11 @@ kernel void qwen_gemv_q4_k_m(
     uint block_offset = lane / 16;
 
     if (type == 12) {
+        device const block_q4_K* row_weights =
+            (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
+#if defined(GRANITE_30B_KIVI8_G128)
+        lane_accum = q4_k_gemv_lane_words(row_weights, x, blocks_per_row, lane);
+#else
         // Each lane owns eight consecutive packed bytes of one group pair: 16
         // weights per step from two 4-byte loads, with the block's d/dmin read
         // once. The per-weight arithmetic is that of the prefill decoder. With
@@ -130,18 +128,16 @@ kernel void qwen_gemv_q4_k_m(
         uint pair = lane16 / 4;
         uint element = (lane16 % 4) * 8;
         uint group = pair * 2;
+        bool low = group < 4;
         // The lane's two groups never change, so the bytes that hold their 6-bit
         // scales and minimums sit at fixed offsets: three 16-bit loads and masks
         // chosen once, instead of picking bytes out of the 12 by a variable index
         // (which held this kernel to 375 GB/s).
-        bool low = group < 4;
         uint low_offset = low ? group : group + 4;
         uint mid_offset = low ? group + 4 : group - 4;
         uint low_mask = low ? 63u : 15u;
         uint high_mask = low ? 0u : 0x30u;
         uint min_shift = low ? 0u : 4u;
-        device const block_q4_K* row_weights =
-            (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
         for (uint b = 0; b < blocks_per_row; b += 2) {
             uint index = b + block_offset;
             if (index >= blocks_per_row) continue;
@@ -167,6 +163,7 @@ kernel void qwen_gemv_q4_k_m(
                           dot(float4(w10), float4(*(device const packed_half4*)(x + k + 32))) +
                           dot(float4(w11), float4(*(device const packed_half4*)(x + k + 36)));
         }
+#endif
     } else {
         // Q6_K: each lane owns four consecutive positions of one half block,
         // which is 16 weights.
@@ -180,15 +177,29 @@ kernel void qwen_gemv_q4_k_m(
             if (index >= blocks_per_row) continue;
             device const block_q6_K& block = row_weights[index];
             float d = float(block.d);
+#if defined(GRANITE_30B_KIVI8_G128)
+            // Q6_K blocks have a 210-byte stride, so loads must remain unaligned.
+            uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position)));
+            uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position)));
+            uint qh = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.qh + half_block * 32 + position)));
+#else
             uint4 ql0 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position));
             uint4 ql1 = uint4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position));
             uint4 qh = uint4(*(device const packed_uchar4*)(block.qh + half_block * 32 + position));
+#endif
             char4 scales_low = *(device const packed_char4*)(block.scales + half_block * 8);
             char4 scales_high = *(device const packed_char4*)(block.scales + half_block * 8 + 4);
+#if defined(GRANITE_30B_KIVI8_G128)
+            float4 q0 = float4(as_type<uchar4>((ql0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u))) - 32;
+            float4 q1 = float4(as_type<uchar4>((ql1 & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u))) - 32;
+            float4 q2 = float4(as_type<uchar4>(((ql0 >> 4) & 0x0f0f0f0fu) | (qh & 0x30303030u))) - 32;
+            float4 q3 = float4(as_type<uchar4>(((ql1 >> 4) & 0x0f0f0f0fu) | ((qh >> 2) & 0x30303030u))) - 32;
+#else
             float4 q0 = float4(int4((ql0 & 15u) | ((qh & 3u) << 4u)) - 32);
             float4 q1 = float4(int4((ql1 & 15u) | (((qh >> 2u) & 3u) << 4u)) - 32);
             float4 q2 = float4(int4((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
             float4 q3 = float4(int4((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+#endif
             half4 w0 = half4(d * float(scales_low[scale_index]) * q0);
             half4 w1 = half4(d * float(scales_low[scale_index + 2]) * q1);
             half4 w2 = half4(d * float(scales_high[scale_index]) * q2);

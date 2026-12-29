@@ -138,6 +138,7 @@ all five native greedy oracle cases.
 | Granite 4.2 8B | dense GQA | `granite-4.2` | `granite_8b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B | dense GQA | `granite-4.2` | `granite_30b_all` | FP16, Q8_0, Q4_K_M | 131K |
 | Granite 4.2 30B Extended | dense GQA, split file-backed K/V | `granite-4.2` | `granite_30b_512k_q4_k_m` | Q4_K_M | 512K managed; 278,528 active |
+| Granite 4.2 30B Extended KIVI-8 G128 | dense GQA, asymmetric 8-bit K/V | `granite-4.2` | `granite_30b_512k_kivi8_g128_q4_k_m` | Q4_K_M | 512K active; 256K managed compaction |
 | DeepSeek-R1-Distill-Llama-70B | dense GQA | `granite-4.2` | `r1_llama_70b_all` | Q4_K_M (Q8_0 with a smaller context) | 131K |
 | Qwen 2.5 72B | dense GQA | `granite-4.2` | `qwen_72b_all` | Q8_0, Q4_K_M | 32K |
 | Devstral 2 123B | dense GQA, YaRN | `granite-4.2` | `devstral_123b_all` | Q4_K_M | 64K (build option) |
@@ -154,6 +155,7 @@ all five native greedy oracle cases.
 | Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
+| Muse Glimmer 1.5 30B KIVI-8 G128 | packed global K/V, FP16 sliding attention; same multimodal assets | `muse-glimmer` | `muse_kivi8_g128_q4_k` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -177,7 +179,7 @@ Run
 `make test_muse_forward` for split-K/flash attention and prompt-scoped visual
 feature lifetime.
 
-The backend retains FP16 K/V for both cache classes: the 13 global layers
+The ordinary backend retains FP16 K/V for both cache classes: the 13 global layers
 grow to 1M positions and the 39 local layers remain 2,048-position rings.
 The GGUF interleaves Q/K projection rows within a head. Local text attention
 rotates adjacent pairs; global attention does not rotate. The vision tower
@@ -185,7 +187,7 @@ restores split halves before the shared vision RoPE and packs each 2x2 merge
 in channel-major order. Update the backend, both Metal libraries and the
 [Ananke projector](../ananke/README.md) together.
 
-Muse restarts from a persistent checkpoint by default. The 13 global K/V
+Muse restarts from a persistent checkpoint by default. In the ordinary profile the 13 global K/V
 blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
 names the covered history and holds an immutable snapshot of the 39
 2,048-position sliding rings. The latter is important because a later turn
@@ -198,10 +200,9 @@ mismatch is not fatal; the session history is replayed as before.
 A checkpoint is written after a completed reply when at least 8,192 tokens
 have passed since the last one and on a clean stop after 256 new tokens.
 `MOIRAE_MUSE_CHECKPOINT=0` disables it, and
-`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During a resume that
-needs replay, the output transport reports bounded `current/total` token
-progress; Moirai displays it without putting progress into the assistant's
-answer and resets its inactivity deadline on each frame. The persistent
+`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During replay and
+long prefills, both Muse profiles report completed layer work within each
+batch without changing attention chunk boundaries. The persistent
 files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
 policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
 with clean and killed restarts, and exercises an invalid-marker full replay.
@@ -216,7 +217,7 @@ headroom that remains.
 installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
 `~/.moirae`). It uses temporary sessions and the [captured HF
 references](tests/fixtures/muse/), not a second copy of the model. Run
-`make muse_all` afterwards to restore normal sampling.
+`make muse_all` afterwards to restore normal sampling in the ordinary profile.
 
 - The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
   EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
@@ -236,6 +237,47 @@ references](tests/fixtures/muse/), not a second copy of the model. Run
   BF16 model. Generation used eager attention, FP16 text and KV, FP32 vision,
   cached argmax and no dynamic date. The video uses source frames 0, 15, 31
   and 47 at 24 fps.
+
+#### Muse KIVI-8 G128
+
+`make muse_kivi8_g128_q4_k` builds the experimental profile under
+`build/muse-glimmer-1.5-30b-kivi8-g128/q4_k/`. The gateway ID is
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k`. It has its own session tools, backend
+and Metal libraries but reads the ordinary Muse Q4_K text, vocabulary and
+vision assets. No additional model conversion is needed. Both profiles keep
+1,048,576 active positions and compact managed conversations at 524,288.
+Use the same profile for a session and its forks.
+
+Only the 13 global layers use KIVI. Keys are quantized after per-head
+normalization, one channel over 128 positions at a time. Values are quantized
+per position across each head's 128 channels. Incomplete key groups and the
+newest 128 values stay FP16. Split and flash attention read packed history
+directly, retaining Muse's scaling and sigmoid output gate. Each incoming
+chunk attends to its own FP16 rows before packing, so earlier chunks can be
+quantized without staging the full prompt. The 39 local layers keep their
+FP16 sliding windows and rotary positions.
+
+Each KV head still serves 16 query heads. For single-token decode, this
+profile splits those queries into two groups of eight in local layers.
+Global layers keep all 16 together and split the history into up to 256
+ranges instead of 128. Both use the existing scratch buffer. The Q4_K
+matrix-vector kernel unpacks weights a word at a time. The default
+FP16-cache profile and both checkpoint formats are unchanged.
+
+The full K/V reservation falls from **13.08 to 6.78 GiB**, including the
+78 MiB local rings. This is not an RSS estimate. The compact checkpoint is
+separate from the live GPU buffer. `attention.kv` starts with `MUSKV801` and
+stores only sealed blocks. `mamba.state` covers the packed prefix, the token
+history and a snapshot of all mutable rings and the partial V block. A restart
+verifies that prefix, ignoring any unfinished append beyond the marker. The
+format is not interchangeable with ordinary Muse. See [measurements and
+limitations](PERFORMANCE.md#muse-glimmer-15-kivi-8-g128).
+
+```sh
+make test_muse_kivi                         # both Metal paths, no model assets
+make MUSE_KIVI8_G128=1 test_muse_checkpoint test_muse_oracle
+make muse_kivi8_g128_q4_k                  # restore normal sampling after greedy tests
+```
 
 Reference coverage differs by model and is documented in each section.
 `make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
@@ -589,6 +631,13 @@ characters, so a program can drive a session through pipes;
   reading a reply in a terminal they are coloured text instead (`--color`
   forces it, `--no-color` prevents it); programs, the gateways included, always
   use `--no-color` and the GS form.
+- **Progress.** Before STX the frontend can send `SO current/total SUB`
+  (history replay) or `SI current/total SUB` (prompt prefill). Counts are
+  token-equivalents of completed work, updated about once per second at
+  GPU completion boundaries. They are neither generated text nor durable
+  checkpoint offsets. The gateway can recognize a fresh prompt containing
+  an earlier conversation as replay. Increasing counts keep the gateway's
+  10-second inactivity timer alive even on a long wait for the first token.
 - **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
   `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
   the chat template and allows `GS name SUB` and `US digits SUB`. The output
@@ -895,7 +944,7 @@ SESSION_ID=$(./build/granite-4.2/8b/granite_session_create)
 
 For the 30B, replace `8b` with `30b` throughout; both sizes ship the same
 tokenizer, so the vocabulary file and control-token source are identical.
-`make granite_all` builds both ordinary sizes and the 30B Extended Q4 profile.
+`make granite_all` builds both ordinary sizes and both 30B Extended Q4 profiles.
 The converter checks the configuration
 and every tensor before writing. Set `MOIRAE_GRANITE_WEIGHTS` to use a weight
 file elsewhere.
@@ -923,12 +972,67 @@ IBM asks for temperature 1.0 and top-p 0.95 in every mode, which are this
 engine's [sampling](#sampling) defaults. The steps above make FP16;
 see [Q8_0 weights](#q8_0-weights) and [Q4_K_M weights](#q4_k_m-weights) for the others.
 
+### Granite 4.2 8B TransMLA (experimental, 50% K/V cache)
+
+All three improved CARE-E builds keep the **model weights in FP16**. The cache
+format determines how many key and value coordinates fit beside the 128
+FP16 RoPE coordinates. Each row takes 2,048 bytes instead of 4,096: 10 GiB
+at 131,072 tokens across 40 layers instead of 20 GiB. This is the cache
+mapping, not total memory or a claim of 131K retrieval quality.
+
+| Build | Latents per layer/token | RoPE | Cache bytes |
+| --- | ---: | ---: | ---: |
+| `granite_8b_transmla_fp16` | 896 FP16 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int8_fp16` | 1,792 INT8 | 128 FP16 | 1,792 + 256 |
+| `granite_8b_transmla_int4_fp16` | 1,792 INT4 + 448 FP16 scales | 128 FP16 | 896 + 896 + 256 |
+
+`--improved-care-e` selects K/V ranks by marginal spectral energy and projects
+the original weights onto the calibrated bases without fine-tuning. For INT8,
+each latent channel's calibration peak sets its scale. The converter folds
+the scale into the two projections; the cache stores signed bytes rounded
+and clipped to [-127, 127], with no per-token scales. The INT8 build requires
+its own export, not an FP16-cache AOT or Q8_0 model weights.
+
+The INT4 build **reuses the INT8 profile's normalized FP16 AOT and
+vocabulary**. It quantizes the projection output directly, not already
+rounded INT8 codes. Each group of four consecutive latent coordinates
+stores four signed nibbles and one FP16 scale. Grouping the combined K/V
+row avoids padding when a group straddles an odd K rank. This spends the
+saved bytes on finer scale granularity, not a smaller cache than INT8.
+
+From `moirae`, use a local Granite 8B checkpoint, the ordinary vocabulary,
+the [export dependencies](../ananke/tools/granite_export/requirements-transmla.txt)
+and a representative UTF-8 corpus with at least 16 chunks of 256 tokens:
+
+```bash
+python3 ../ananke/tools/granite_export/convert_transmla_safetensors_aot.py \
+  --input-dir ~/.moirae/models/granite-4.2-8b \
+  --calibration-file calibration.txt \
+  --improved-care-e int8 --stats granite-8b-care-e-int8.json \
+  --output ~/.moirae/bin/granite-4.2/8b-transmla-int8/fp16/qwen_weights_aot.bin
+cp ~/.moirae/bin/granite-4.2/8b/qwen_vocab_aot.bin \
+  ~/.moirae/bin/granite-4.2/8b-transmla-int8/
+make granite_8b_transmla_int8_fp16 granite_8b_transmla_int4_fp16
+make test_granite_8b_transmla_int8_contract test_granite_8b_transmla_int8_kernels
+make test_granite_8b_transmla_int4_contract test_granite_8b_transmla_int4_kernels
+```
+
+For the FP16-cache control use `--improved-care-e fp16` with the
+`8b-transmla` directory and `granite_8b_transmla_fp16`. The original
+ridge-fit CARE-U and CARE-E exports remain available by omitting
+`--improved-care-e` and optionally adding `--care-adaptive-ranks`.
+
+All three use 64-token Metal 4 prefill and a temporary cache. The INT8 and
+INT4 variants are standalone experiments, not gateway defaults. All three
+retrieved the code at 8K and 32K, but none reproduced a full greedy
+continuation. See [measurements and commands](PERFORMANCE.md#granite-42-8b-transmla-experimental-50-kv-cache).
+
 ### Granite 4.2 30B Extended (512K managed context)
 
 `granite-4.2-30b-512k-q4_k_m` uses the same 30B checkpoint, tokenizer,
 vocabulary and AOT weights as the ordinary 30B profile. It has a 512K session
 history and compaction budget, but a managed conversation is compacted at
-262,144 tokens. The backend enforces a 278,528-token active ceiling so a live
+262,144 tokens. This FP16-cache backend enforces a 278,528-token active ceiling so a live
 summary and one last reply have room before the model session is replaced.
 Its split K and V mappings are 34 GiB each; direct sessions that do not use the
 managed compaction configuration cannot claim a full 512K active prompt.
@@ -949,6 +1053,86 @@ engine's K/V cache is split into separate 34 GiB Metal buffers, so neither
 buffer reaches the device's single-buffer limit. `make
 test_granite_30b_512k_oracle` compares the extended Q4 output token for token
 with the ordinary 30B Q4 build on every installed Granite oracle.
+
+#### KIVI-8 G128 (optional compressed cache)
+
+Select `granite-4.2-30b-512k-kivi8-g128-q4_k_m` for **524,288 active tokens**
+(prompt and generation together). The K/V mapping is **66.03125 GiB**,
+versus 128 GiB for FP16 at the same length. No conversion, calibration or fine-tuning
+is needed if the 30B Q4_K_M assets are already installed. The backend and
+frontends live under `granite-4.2/30b-512k-kivi8-g128`, not the shared
+`granite-4.2/30b` asset directory.
+
+Moirai discovery keeps the managed compaction threshold at **262,144 tokens**
+(50%). At a safe turn or tool boundary, Moirai asks the live session to
+summarize from its in-memory K/V and preserves the canonical history. The
+threshold is not a second engine limit: standalone sessions can use the
+full window, and the backend does not truncate an in-progress reply at 50%.
+
+After RoPE, each key channel is quantized across 128 consecutive positions.
+Each value is quantized across the 128 channels of one head at one position.
+Both store unsigned bytes with an FP16 step and minimum. Unfinished key
+groups and the most recent 128 values stay in FP16. Decode reads compressed
+history directly and includes the current token before evicting any value.
+Quantization is lossy and can change replies.
+
+Prefill expands prior history one layer at a time. New tokens in the same
+prompt attend to each other in FP16, including across chunk boundaries.
+The backend reserves 2 GiB for one layer of K/V and 8 GiB for multi-chunk
+activations in addition to the cache and ordinary engine buffers. The
+dashboard estimates 95.5 GiB including weights. This is more total memory
+than the smaller active window of the FP16-cache profile.
+
+```bash
+make -C moirae granite_30b_512k_kivi8_g128_q4_k_m
+make -C moirae test_granite_kivi          # Metal vs CPU; no model assets needed
+make -C moirae test_granite_kivi_oracle   # greedy vs Extended using installed 30B oracles
+```
+
+The oracle target builds both backends greedy. Rebuild the sampled targets
+before installing or [measuring decode bandwidth](PERFORMANCE.md#granite-42-30b-extended-kivi-8-g128).
+
+#### Suspending at the prefill boundary
+
+Both 30B Extended backends support an opt-in, one-shot checkpoint. This
+is for separating prefill from decode, not an automatic delay between
+prompts. The ordinary launch and the gateway's turn/idle policies are unchanged.
+
+1. Start `granite_output_frontend` and `q4_k_m/granite_backend` for the
+   same `--session-id` as usual, adding `--suspend-after-prefill` to the
+   backend. Submit the prompt **once**. After prefill the backend saves the
+   pending first token, sampler position, generation cap and live K/V
+   prefixes, then both processes exit without emitting a reply.
+2. After the desired idle period, start the output frontend again. Run
+   the same backend with `--session-id ID --resume-prefill` instead. It
+   restores the saved state and starts decoding without another submission.
+   Add `--shutdown-on-complete` to exit after this reply.
+
+The backend writes a compact `<session>/attention.kv` atomically, not the
+entire sparse mapping. It includes the FP16 residual rings for KIVI.
+Restore checks the session, history, model, precision, local weights file
+identity, sampler configuration and snapshot digest. A missing, stale or
+damaged checkpoint fails explicitly rather than replaying a prompt or
+silently changing the continuation. Successful replay-free generation
+consumes the checkpoint. While stopped, the file counts against the
+normal `MOIRAE_KV_CACHE_LIMIT_BYTES` eviction policy.
+
+Separately, a clean shutdown after a completed reply writes `GRNTUR02` to
+the same path. This completed-turn checkpoint has no pending token or
+generation cap: the next ordinary backend start restores its K/V prefix and
+sampler state, then reads only the newly appended prompt. Its digest binds the
+model, build, weights, history and sampler configuration without binding the
+engine session ID. Moirai's `maintenance fork` can therefore APFS-clone it to
+a new session ID, rewrite only `context.meta`, and resume each branch from the
+same state. A stale or damaged completed-turn checkpoint falls back to replay;
+the `GRNPFL01` one-shot prefill checkpoint never qualifies as a fork point.
+The active capacity is part of the checkpoint identity. Resume any pending
+278,528-slot KIVI checkpoint with the old build before upgrading to 512K.
+
+`make -C moirae test_granite_checkpoint` compares uninterrupted and restarted
+sampled replies in isolated sessions using the installed Q4_K_M assets,
+then checks for stale, corrupted and already-consumed checkpoints. The
+target builds with seed 21; rebuild with the default sampler before installing.
 
 ## DeepSeek-R1-Distill-Llama-70B (Q4_K_M, 131K)
 
@@ -1189,17 +1373,20 @@ checkpoint, and a checkpoint of 22,068 tokens took 0.18 s to write; the history 
 before every turn equals that of one backend that served the whole conversation (`make test_qwen3_5_checkpoint`).
 
 For a prompt a coordinator may reject after generation (currently client-owned
-tool output), the input frontend also accepts `--rollback-checkpoint`. The
-backend copies its recurrent state, cursor, image count and sampler state
-immediately before that prompt. `qwen3_5_shutdown --session-id ID --rollback-to
-OFFSET` sends a rollback datagram: the backend restores the in-process
-checkpoint, truncates generated history to `OFFSET`, and stays active. The
-coordinator then resends only that turn with its correction. A rollback that
-crossed a persisted checkpoint invalidates the later `mamba.state`, so the next
-restart falls back to safe history replay rather than trusting it. Prompts that
-add pictures or videos cannot use this shortcut; they take the canonical replay
-fallback. The in-process recurrent-state copy is about 150 MB for Qwen3.8 and is
-allocated only after the coordinator requests a rollback checkpoint.
+tool output), the Qwen and Muse input frontends also accept
+`--rollback-checkpoint`. The backend copies the state needed to restore the
+pre-prompt position: about 150 MB of Qwen recurrent state, cursor and sampler
+state, or up to 78 MiB of Muse sliding-attention rings and sampler state.
+Muse KIVI also snapshots the two global tails and partial packed V blocks
+(up to another 2.05 MiB) and the incremental checkpoint digest. The model's
+`*_shutdown --session-id ID --rollback-to OFFSET` tool sends a rollback
+datagram: the backend restores the in-process checkpoint, truncates generated
+history to `OFFSET`, and stays active. Muse also rewrites a later persisted
+checkpoint to the restored offset, so a restart can resume from the repaired
+boundary. The coordinator then resends only that turn with its correction.
+Prompts that add pictures or videos cannot use this shortcut; they take the
+canonical replay fallback. The in-process copy is allocated only after the
+coordinator requests a rollback checkpoint.
 
 - **Limits.** A conversation with a picture or a video is not checkpointed (the walk that finds the rotary position of the
   next token needs the pictures); it is read again as before. Nothing is kept for a session whose context is full.

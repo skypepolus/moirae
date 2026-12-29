@@ -29,6 +29,9 @@ void muse_lm_head(
     MuseForward *forward, void *logits, uint32_t row);
 void muse_forward(
     MuseForward *forward, uint32_t tokens, uint32_t kv_start);
+int muse_forward_with_progress(
+    MuseForward *forward, uint32_t tokens, uint32_t kv_start,
+    int (*completed)(void *, uint32_t), void *context);
 void muse_softcap_logits(MuseForward *forward, void *logits);
 
 #endif
