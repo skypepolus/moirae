@@ -1,0 +1,48 @@
+#ifndef GEMMA4_METAL_ENGINE_H
+#define GEMMA4_METAL_ENGINE_H
+
+#include <stdint.h>
+
+#include "gemma4_config.h"
+
+/*
+ * Gemma 4 31B text engine on Metal, Q8_0 only (Step 2b).
+ *
+ * Chunked prefill (chunks of at most GEMMA4_METAL_PREFILL_CHUNK tokens,
+ * KV appended per chunk) plus single-token decode through the same
+ * batched forward, with M = 1. KV caches are per layer: sliding layers
+ * keep GEMMA4_SLIDING_WINDOW rows, full layers keep up to
+ * GEMMA4_INITIAL_CONTEXT_CAP rows. The hidden-state dump layout
+ * matches the Step 2a CPU oracle: (num_layers + 1) * n_tokens *
+ * GEMMA4_HIDDEN fp32 values, slice 0 = scaled embeddings,
+ * slice l + 1 = after layer l, pre-final-norm.
+ */
+
+#define GEMMA4_METAL_PREFILL_CHUNK 2048
+
+typedef struct Gemma4MetalSession Gemma4MetalSession;
+
+Gemma4MetalSession *gemma4_metal_create(const char *aot_path, const char *metallib_path,
+                                        uint32_t num_layers);
+void gemma4_metal_free(Gemma4MetalSession *s);
+
+/* Prefill from scratch (resets the sequence). When dump_hidden is set,
+ * per-layer hidden states are recorded into the session dump. */
+int gemma4_metal_prefill(Gemma4MetalSession *s, const int32_t *tokens, uint32_t n_tokens,
+                         int dump_hidden);
+
+/* One greedy decode step: ingest token_in at the current position and
+ * return the argmax of the resulting logits. seq_len advances by one. */
+int gemma4_metal_decode_step(Gemma4MetalSession *s, int32_t token_in, int32_t *token_out);
+
+/* Last-position logits after a prefill, final softcap applied. */
+int gemma4_metal_last_logits(Gemma4MetalSession *s, float *out_logits);
+
+uint32_t gemma4_metal_seq_len(const Gemma4MetalSession *s);
+uint32_t gemma4_metal_num_layers(const Gemma4MetalSession *s);
+
+/* Host hidden-state dump from the last dump_hidden prefill, or NULL. */
+const float *gemma4_metal_hidden_dump(const Gemma4MetalSession *s);
+uint32_t gemma4_metal_hidden_dump_tokens(const Gemma4MetalSession *s);
+
+#endif /* GEMMA4_METAL_ENGINE_H */

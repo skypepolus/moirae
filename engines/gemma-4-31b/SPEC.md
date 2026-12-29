@@ -110,6 +110,31 @@ Q8_0 / Q4_K_M. Under Q4_K_M the tied `token_embd.weight` is Q6_K
   `kv_idx > q_idx - sliding_window` — exclusive lower bound, so a
   sliding query sees exactly 1024 keys. Encoded in
   `gemma4_attention_allowed()` and unit-tested at the boundary.
+## Step 2b landed (Q8_0 Metal engine)
+
+- `gemma4_map_weights_q8_0()` — same 832-tensor contract as the FP16
+  mapper, matrices as GGML Q8_0 (34 bytes per 32 values).
+- `kernels/q8_0/gemma4_gemm.metal` — the generic Qwen/Granite Q8_0
+  GEMM/GEMV/embed kernels carry over unchanged (every Gemma dimension
+  is divisible by 32); embed kernels take the `sqrt(hidden)` scale.
+- `kernels/common/gemma4_attention.metal` — Gemma-parameterized
+  RMSNorm, per-head q/k/v norms, RoPE (default and proportional with
+  NoPE tail), KV append, causal GQA with the pinned sliding window
+  and score scale 1.0, GELU-tanh MLP activation, residual/scale/softcap.
+  The GELU tanh argument is clamped to ±10: Metal's `tanh` returns
+  NaN for |x| ≈ 47 (found by parity debugging; CPU `tanhf` saturates).
+- `backend/metal_bridge_gemma4.m` + `backend/gemma4_engine.c` +
+  `backend/gemma4_metal_cli.c` — Q8_0-only Metal engine: chunked
+  prefill (2048-token chunks) and single-token greedy decode through
+  the same batched forward, per-layer KV caches (sliding layers keep
+  1024 rows, full layers keep up to the 8192 cap).
+- `tests/test_gemma4_q8_0_parity.py` (`make test_gemma4_q8_0`) —
+  prefill parity vs. the Step 2a FP16 CPU oracle (per-layer relative-L2
+  ≤3%; observed max 1.76%) and greedy decode agreement with the CPU
+  oracle's argmax chain. A full 60-layer Metal prefill runs in ~2.4 s.
+
+## Step 2a HF parity
+
 - HF parity passes. The reference dump
   (`tests/fixtures/gemma4_hf_oracle.npz`, 13 tokens) was captured with
   `ananke/tools/gemma4_export/capture_hf_oracle.py` on a torch 2.15 /

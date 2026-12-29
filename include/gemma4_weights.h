@@ -64,4 +64,8 @@ int gemma4_tensor_geometry(const char *name, uint64_t *num_elements,
  * ggml_type, element count, 16 KB page alignment, and in-bounds payload. */
 int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *model);
 
+/* Same contract as gemma4_map_weights(), but matrices must be Q8_0
+ * (GGML type 8, 34 bytes per 32 values) instead of FP16 (Step 2b). */
+int gemma4_map_weights_q8_0(void *weights_map, size_t map_size, Gemma4ModelWeights *model);
+
 #endif /* GEMMA4_WEIGHTS_H */

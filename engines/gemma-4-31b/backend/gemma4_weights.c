@@ -8,15 +8,21 @@
 
 #define GEMMA4_GGML_TYPE_F32 0u
 #define GEMMA4_GGML_TYPE_F16 1u
+#define GEMMA4_GGML_TYPE_Q8_0 8u
+#define GEMMA4_Q8_0_BLOCK_BYTES 34u /* half scale + 32 int8 weights */
 #define GEMMA4_EXPECTED_TENSORS 832u /* 2 + 50*14 + 10*13 */
 
-int gemma4_tensor_geometry(const char *name, uint64_t *num_elements,
-                           uint32_t *ggml_type, int *is_matrix) {
+/* Geometry with the matrix storage type as a parameter: FP16 (Step 2a
+ * oracle) and Q8_0 (Step 2b) share every shape; only the matrix
+ * ggml_type differs. Norms and layer_scalar are always FP32. */
+static int geometry_with_matrix_type(const char *name, uint32_t matrix_ggml_type,
+                                     uint64_t *num_elements, uint32_t *ggml_type,
+                                     int *is_matrix) {
     if (!name || !num_elements || !ggml_type || !is_matrix) return -1;
 
     if (strcmp(name, "token_embd.weight") == 0) {
         *num_elements = (uint64_t)GEMMA4_VOCAB * GEMMA4_HIDDEN;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
         return 0;
     }
@@ -50,20 +56,20 @@ int gemma4_tensor_geometry(const char *name, uint64_t *num_elements,
         *is_matrix = 0;
     } else if (strcmp(sub, "attn_q.weight") == 0) {
         *num_elements = (uint64_t)q_dim * GEMMA4_HIDDEN;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else if (strcmp(sub, "attn_k.weight") == 0) {
         *num_elements = (uint64_t)k_dim * GEMMA4_HIDDEN;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else if (strcmp(sub, "attn_v.weight") == 0) {
         if (GEMMA4_IS_FULL(layer)) return -1; /* full layers have no v_proj */
         *num_elements = (uint64_t)k_dim * GEMMA4_HIDDEN;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else if (strcmp(sub, "attn_output.weight") == 0) {
         *num_elements = (uint64_t)GEMMA4_HIDDEN * q_dim;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else if (strcmp(sub, "q_norm.weight") == 0 ||
                strcmp(sub, "k_norm.weight") == 0) {
@@ -73,16 +79,23 @@ int gemma4_tensor_geometry(const char *name, uint64_t *num_elements,
     } else if (strcmp(sub, "ffn_gate.weight") == 0 ||
                strcmp(sub, "ffn_up.weight") == 0) {
         *num_elements = (uint64_t)GEMMA4_MLP * GEMMA4_HIDDEN;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else if (strcmp(sub, "ffn_down.weight") == 0) {
         *num_elements = (uint64_t)GEMMA4_HIDDEN * GEMMA4_MLP;
-        *ggml_type = GEMMA4_GGML_TYPE_F16;
+        *ggml_type = matrix_ggml_type;
         *is_matrix = 1;
     } else {
         return -1;
     }
     return 0;
+}
+
+
+int gemma4_tensor_geometry(const char *name, uint64_t *num_elements,
+                           uint32_t *ggml_type, int *is_matrix) {
+    return geometry_with_matrix_type(name, GEMMA4_GGML_TYPE_F16,
+                                     num_elements, ggml_type, is_matrix);
 }
 
 static int tensor_is_set(const Gemma4Tensor *t) { return t->host_ptr != NULL; }
@@ -96,7 +109,8 @@ static void fill_tensor(Gemma4Tensor *dst, const AOTTensorEntry *e, void *weight
     dst->host_ptr = (uint8_t *)weights_map + e->offset;
 }
 
-int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *model) {
+static int map_weights_impl(void *weights_map, size_t map_size, Gemma4ModelWeights *model,
+                            uint32_t matrix_ggml_type) {
     if (!weights_map || !model) return -1;
     memset(model, 0, sizeof(*model));
 
@@ -136,23 +150,36 @@ int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *m
         uint64_t num_elements = 0;
         uint32_t expected_type = 0;
         int is_matrix = 0;
-        if (gemma4_tensor_geometry(e->name, &num_elements, &expected_type, &is_matrix) != 0) {
+        if (geometry_with_matrix_type(e->name, matrix_ggml_type, &num_elements,
+                                     &expected_type, &is_matrix) != 0) {
             fprintf(stderr, "[Gemma4 Weights] Fatal: Unknown or misplaced tensor %s.\n", e->name);
             return -1;
         }
         if (e->ggml_type != expected_type) {
             fprintf(stderr,
-                    "[Gemma4 Weights] Fatal: Tensor %s uses GGML type %u; the FP16 "
-                    "oracle backend requires type %u.\n",
+                    "[Gemma4 Weights] Fatal: Tensor %s uses GGML type %u; this backend "
+                    "requires type %u.\n",
                     e->name, e->ggml_type, expected_type);
             return -1;
         }
-        uint64_t elem_size = (expected_type == GEMMA4_GGML_TYPE_F32) ? 4u : 2u;
-        if (e->size_bytes != num_elements * elem_size) {
+        uint64_t expected_bytes;
+        if (expected_type == GEMMA4_GGML_TYPE_F32) {
+            expected_bytes = num_elements * 4u;
+        } else if (expected_type == GEMMA4_GGML_TYPE_Q8_0) {
+            if (num_elements % 32u != 0) {
+                fprintf(stderr, "[Gemma4 Weights] Fatal: Tensor %s has %llu elements, not a multiple of 32.\n",
+                        e->name, (unsigned long long)num_elements);
+                return -1;
+            }
+            expected_bytes = (num_elements / 32u) * GEMMA4_Q8_0_BLOCK_BYTES;
+        } else {
+            expected_bytes = num_elements * 2u;
+        }
+        if (e->size_bytes != expected_bytes) {
             fprintf(stderr,
                     "[Gemma4 Weights] Fatal: Tensor %s has %llu bytes, expected %llu (%llu elements).\n",
                     e->name, (unsigned long long)e->size_bytes,
-                    (unsigned long long)(num_elements * elem_size),
+                    (unsigned long long)expected_bytes,
                     (unsigned long long)num_elements);
             return -1;
         }
@@ -251,7 +278,15 @@ int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *m
     }
 
     model->lm_head = model->token_embd; /* tied embeddings */
-    printf("[Gemma4 Weights] Mapped %u FP16 tensors across %d layers (16 KB page-aligned).\n",
-           mapped_count, GEMMA4_LAYERS);
+    printf("[Gemma4 Weights] Mapped %u tensors (matrix type %u) across %d layers (16 KB page-aligned).\n",
+           mapped_count, matrix_ggml_type, GEMMA4_LAYERS);
     return 0;
+}
+
+int gemma4_map_weights(void *weights_map, size_t map_size, Gemma4ModelWeights *model) {
+    return map_weights_impl(weights_map, map_size, model, GEMMA4_GGML_TYPE_F16);
+}
+
+int gemma4_map_weights_q8_0(void *weights_map, size_t map_size, Gemma4ModelWeights *model) {
+    return map_weights_impl(weights_map, map_size, model, GEMMA4_GGML_TYPE_Q8_0);
 }

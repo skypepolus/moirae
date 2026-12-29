@@ -431,6 +431,31 @@ test_gemma4: gemma4_forward_test gemma4_weights_test gemma4_prefill_cli
 	$(PYTHON) tests/test_gemma4_config.py
 	$(PYTHON) tests/test_gemma4_hf_parity.py -v
 
+# ---- Gemma 4 31B Q8_0 Metal engine (Step 2b) ----
+GEMMA4_Q8_0_DIR = build/gemma-4-31b/q8_0
+GEMMA4_KERNEL_DIR = engines/gemma-4-31b/kernels
+GEMMA4_METAL_FLAGS = -O3 -I$(GEMMA4_KERNEL_DIR) -I./include
+
+$(GEMMA4_Q8_0_DIR):
+	mkdir -p $@
+
+$(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib: $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_types.metal $(GEMMA4_KERNEL_DIR)/q8_0/gemma4_gemm.metal | $(GEMMA4_Q8_0_DIR)
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_attention.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_gemm_common.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/q8_0/gemma4_gemm.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_gemm_q8_0.air
+	xcrun -sdk macosx metallib $(GEMMA4_Q8_0_DIR)/gemma4_attention.air $(GEMMA4_Q8_0_DIR)/gemma4_gemm_common.air $(GEMMA4_Q8_0_DIR)/gemma4_gemm_q8_0.air -o $@
+
+gemma4_metal_cli: $(GEMMA4_Q8_0_DIR)/gemma4_metal_cli
+
+$(GEMMA4_Q8_0_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
+
+# Metal Q8_0 prefill/decode parity against the Step 2a FP16 CPU oracle.
+# Skips cleanly without the Q8_0 AOT or the built metallib.
+.PHONY: gemma4_metal_cli test_gemma4_q8_0
+test_gemma4_q8_0: gemma4_prefill_cli gemma4_metal_cli
+	$(PYTHON) tests/test_gemma4_q8_0_parity.py -v
+
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
 	mkdir -p $@
