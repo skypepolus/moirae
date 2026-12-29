@@ -7,13 +7,6 @@ using namespace mpp::tensor_ops;
 using namespace metal;
 #include "common/granite_gemm_types.metal"
 
-struct block_q4_K {
-    half d;
-    half dmin;
-    uchar scales[12];
-    uchar qs[128];
-};
-
 struct block_q6_K {
     uchar ql[128];
     uchar qh[64];
@@ -121,6 +114,11 @@ kernel void qwen_gemv_q4_k_m(
     uint block_offset = lane / 16;
 
     if (type == 12) {
+        device const block_q4_K* row_weights =
+            (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
+#if defined(GRANITE_30B_KIVI8_G128)
+        lane_accum = q4_k_gemv_lane_words(row_weights, x, blocks_per_row, lane);
+#else
         // Each lane owns eight consecutive packed bytes of one group pair: 16
         // weights per step from two 4-byte loads, with the block's d/dmin read
         // once. The per-weight arithmetic is that of the prefill decoder. With
@@ -131,9 +129,6 @@ kernel void qwen_gemv_q4_k_m(
         uint element = (lane16 % 4) * 8;
         uint group = pair * 2;
         bool low = group < 4;
-#if defined(GRANITE_30B_KIVI8_G128)
-        uint shift = (pair & 1u) * 16;
-#else
         // The lane's two groups never change, so the bytes that hold their 6-bit
         // scales and minimums sit at fixed offsets: three 16-bit loads and masks
         // chosen once, instead of picking bytes out of the 12 by a variable index
@@ -143,38 +138,10 @@ kernel void qwen_gemv_q4_k_m(
         uint low_mask = low ? 63u : 15u;
         uint high_mask = low ? 0u : 0x30u;
         uint min_shift = low ? 0u : 4u;
-#endif
-        device const block_q4_K* row_weights =
-            (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
-#if defined(GRANITE_30B_KIVI8_G128)
-        #pragma unroll(4)
-        for (uint index = block_offset; index < blocks_per_row; index += 2) {
-#else
         for (uint b = 0; b < blocks_per_row; b += 2) {
             uint index = b + block_offset;
             if (index >= blocks_per_row) continue;
-#endif
             device const block_q4_K& block = row_weights[index];
-#if defined(GRANITE_30B_KIVI8_G128)
-            // A 144-byte block keeps its header 16-byte aligned. Unpack both
-            // scales and both minima as four packed bytes before widening.
-            uint4 header = *(device const uint4 *)&block;
-            float2 d_dmin = float2(as_type<half2>(header.x));
-            uint sm = ((header.y >> shift) & 0xffffu) | ((header.z >> shift) << 16);
-            uint h = header.w >> shift;
-            sm = low ? sm & 0x3f3f3f3fu :
-                ((sm >> 2) & 0x30303030u) | (h & 0x0f0fu) | ((h & 0xf0f0u) << 12);
-            float4 scales = d_dmin.xxyy * float4(as_type<uchar4>(sm));
-            uint2 packed = *(device const uint2 *)(block.qs + pair * 32 + element);
-            uint2 a = packed & 0x0f0f0f0fu;
-            // Keep the high nibbles in place and divide their shared scale once.
-            uint2 bq = packed & 0xf0f0f0f0u;
-            scales.y *= 0.0625f;
-            half4 w00 = half4(scales.x * float4(as_type<uchar4>(a.x)) - scales.z);
-            half4 w01 = half4(scales.x * float4(as_type<uchar4>(a.y)) - scales.z);
-            half4 w10 = half4(scales.y * float4(as_type<uchar4>(bq.x)) - scales.w);
-            half4 w11 = half4(scales.y * float4(as_type<uchar4>(bq.y)) - scales.w);
-#else
             float2 d_dmin = float2(*(device const packed_half2*)&block.d);
             uint lo = *(device const ushort*)(block.scales + low_offset);
             uint mid = *(device const ushort*)(block.scales + mid_offset);
@@ -190,13 +157,13 @@ kernel void qwen_gemv_q4_k_m(
             half4 w01 = half4(scale0 * float4(packed1 & 15u) - min0);
             half4 w10 = half4(scale1 * float4(packed0 >> 4u) - min1);
             half4 w11 = half4(scale1 * float4(packed1 >> 4u) - min1);
-#endif
             uint k = index * 256 + group * 32 + element;
             lane_accum += dot(float4(w00), float4(*(device const packed_half4*)(x + k))) +
                           dot(float4(w01), float4(*(device const packed_half4*)(x + k + 4))) +
                           dot(float4(w10), float4(*(device const packed_half4*)(x + k + 32))) +
                           dot(float4(w11), float4(*(device const packed_half4*)(x + k + 36)));
         }
+#endif
     } else {
         // Q6_K: each lane owns four consecutive positions of one half block,
         // which is 16 weights.

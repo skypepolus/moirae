@@ -11,7 +11,9 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / "build/muse-glimmer-1.5-30b/q4_k"
+KIVI = os.environ.get("MUSE_KIVI8_G128") == "1"
+PROFILE = "muse-glimmer-1.5-30b" + ("-kivi8-g128" if KIVI else "")
+BUILD = ROOT / "build" / PROFILE / "q4_k"
 MODELS = (
     Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
     / "bin"
@@ -58,6 +60,7 @@ class MuseCheckpointTests(unittest.TestCase):
             os.environ,
             HOME=str(self.home),
             MOIRAE_PATH=str(self.home / ".moirae"),
+            MOIRAE_KV_CACHE_LIMIT_BYTES="0",
             MOIRAE_MUSE_WEIGHTS=str(WEIGHTS),
             MOIRAE_MUSE_CHECKPOINT="1" if checkpoint else "0",
             MOIRAE_HISTORY_CHECKPOINT_TOKENS="32",
@@ -182,18 +185,26 @@ class MuseCheckpointTests(unittest.TestCase):
         self.assertGreater(ring_bytes, 0)
         self.assertNotIn("Resumed Muse K/V checkpoint", first_log)
 
-        with (directory / "attention.kv").open("r+b") as cache:
-            cache.write(b"\x00\x7c")  # poison a live sliding-ring key
+        cache_path = directory / "attention.kv"
+        if KIVI:
+            # A crash during an append must not invalidate the preceding marker.
+            with cache_path.open("ab") as cache:
+                cache.write(b"unfinished group")
+        else:
+            with cache_path.open("r+b") as cache:
+                cache.write(b"\x00\x7c")  # poison a live sliding-ring key
 
         _, second_log, _ = self.turn(
             identifier, QUESTIONS[1], crash=True,
             log_name="resume-2.log")
         self.assertIn(
             "Resumed Muse K/V checkpoint", second_log, second_log)
-        with marker.open("r+b") as stream:
-            stream.seek(48)
+        resumed = history(directory)
+        self.assertEqual(resumed, expected[:len(resumed)])
+        with (cache_path if KIVI else marker).open("r+b") as stream:
+            stream.seek(8 if KIVI else 48)
             byte = stream.read(1)
-            stream.seek(48)
+            stream.seek(-1, os.SEEK_CUR)
             stream.write(bytes([byte[0] ^ 1]))
 
         directory, fallback_log, fallback_wire = self.turn(
@@ -212,7 +223,8 @@ class MuseCheckpointTests(unittest.TestCase):
             identifier, True, "rollback.log")
         self.tool(
             "input_frontend", "--session-id", identifier,
-            "--prompt", QUESTIONS[0], checkpoint=True)
+            "--prompt", ("The next stop is Paris. " * 360 if KIVI else "") + QUESTIONS[0],
+            checkpoint=True)
         self.wait(
             lambda: log.read_text(errors="replace").count(
                 "Generation complete:") == 1,
@@ -220,6 +232,10 @@ class MuseCheckpointTests(unittest.TestCase):
         target = struct.unpack_from(
             "<Q", (directory / "context.meta").read_bytes(),
             END_OFFSET)[0]
+        with (directory / "mamba.state").open("rb") as stream:
+            original = stream.read(80)
+        if KIVI:
+            packed = (directory / "attention.kv").read_bytes()
 
         self.tool(
             "input_frontend", "--session-id", identifier,
@@ -230,6 +246,10 @@ class MuseCheckpointTests(unittest.TestCase):
                 "Generation complete:") == 2,
             backend, log, "the rejected reply")
         rejected = history(directory)[target:]
+        with (directory / "mamba.state").open("rb") as stream:
+            rejected_header = stream.read(80)
+        if KIVI:
+            self.assertGreater((directory / "attention.kv").stat().st_size, len(packed))
 
         self.tool(
             "shutdown", "--session-id", identifier,
@@ -241,9 +261,11 @@ class MuseCheckpointTests(unittest.TestCase):
         self.assertIsNone(
             backend.poll(), "rollback restarted the backend")
         with (directory / "mamba.state").open("rb") as stream:
-            self.assertEqual(
-                struct.unpack_from("<Q", stream.read(32), 24)[0],
-                target)
+            restored = stream.read(80)
+            self.assertEqual(struct.unpack_from("<Q", restored, 24)[0], target)
+            self.assertEqual(restored, original, "the restored ring fingerprint changed")
+        if KIVI:
+            self.assertEqual((directory / "attention.kv").read_bytes(), packed)
 
         self.tool(
             "input_frontend", "--session-id", identifier,
@@ -254,6 +276,8 @@ class MuseCheckpointTests(unittest.TestCase):
                 "Generation complete:") == 3,
             backend, log, "the corrected reply")
         self.assertEqual(history(directory)[target:], rejected)
+        with (directory / "mamba.state").open("rb") as stream:
+            self.assertEqual(stream.read(80), rejected_header)
         self.assertIn(
             "Rolled back the rejected turn",
             log.read_text(errors="replace"))
@@ -262,6 +286,35 @@ class MuseCheckpointTests(unittest.TestCase):
             checkpoint=True)
         self.assertEqual(backend.wait(timeout=600), 0)
         output.communicate(timeout=60)
+
+    @unittest.skipUnless(KIVI, "run make MUSE_KIVI8_G128=1 test_muse_checkpoint")
+    def test_packed_fork_restores_tails_and_resumes_without_replay(self):
+        from tests.benchmark_granite_kivi import clone_session
+
+        sid = self.tool("session_create", checkpoint=True).stdout.strip()
+        source, log, _ = self.turn(sid, "Depot 17 has green doors. " * 350 + QUESTIONS[0])
+        self.assertIn("Muse KIVI-8 G128", log)
+        before = history(source)
+        self.assertGreater(len(before), 2048)
+        self.assertNotEqual(len(before) % 128, 0)
+        expected_bytes = 8 + (2 * (len(before) // 128) - 1) * 13 * 2 * 16896
+        cache = source / "attention.kv"
+        self.assertEqual(cache.stat().st_size, expected_bytes)
+        original = cache.read_bytes()
+        clone = clone_session(source)
+        shutil.copyfile(source / "mamba.state", clone / "mamba.state")
+        resumed = "Resumed Muse K/V checkpoint at %d tokens" % len(before)
+        _, child_log, wire = self.turn(clone.name, QUESTIONS[1])
+        self.assertIn(resumed, child_log)
+        self.assertNotIn(b"\x0e", wire)
+        self.assertEqual(history(source), before)
+        self.assertEqual(cache.read_bytes(), original)
+        _, parent_log, _ = self.turn(sid, QUESTIONS[1])
+        self.assertIn(resumed, parent_log)
+        self.assertEqual(history(clone), history(source))
+        self.assertEqual((clone / "attention.kv").read_bytes(), cache.read_bytes())
+        with (clone / "mamba.state").open("rb") as child, (source / "mamba.state").open("rb") as parent:
+            self.assertEqual(child.read(80), parent.read(80))
 
 
 if __name__ == "__main__":

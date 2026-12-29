@@ -61,6 +61,80 @@ byte-for-byte with the generic Q4_K kernel and compares split and flash
 attention in separate buffers. The tiny forward tests use a NumPy reference;
 `make test_muse_oracle` checks the real model against Hugging Face captures.
 
+### Muse Glimmer 1.5 KIVI-8 G128
+
+Apple M5 Max, 128 GiB, 2026-12-28. Both profiles used the same Q4_K assets,
+greedy decoding, 2,048-token prefill chunks and 64 generated tokens. The 13
+global layers use 13 KiB per position in FP16 or 6,864 bytes per packed
+position including scales. Including fixed tails and local rings, capacity
+at 1,048,576 positions is 14,040,432,640 vs 7,280,918,528 bytes (-48.1%).
+
+| Prompt | Profile | Prefill (s) | Decode (tok/s) | Checkpoint (MiB) | RSS (MiB) | Footprint (MiB) | Thermal before/after |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 8,300 | FP16 | 38.67 | 29.04 | 184.24 | 15.03 | 541.03 | 0/0 |
+| 8,300 | KIVI | 38.44 | 28.92 | 134.09 | 15.17 | 541.08 | 0/0 |
+| 32,744 | KIVI | 179.72 | 22.08 | 294.13 | 15.28 | 541.09 | 0/0 |
+| 32,744 | FP16 | 158.39 | 26.49 | 494.51 | 15.22 | 541.13 | 0/2 |
+| 32,744 | FP16 | 159.58 | 25.70 | 494.51 | 15.25 | 541.17 | 0/2 |
+| 32,744 | KIVI | 158.06 | 27.00 | 294.13 | 15.34 | 541.13 | 2/2 |
+
+Fresh sessions per run, 45 seconds between profiles within a pair. The
+prompts contained 430 or 1,788 synthetic station records and a request for
+a report. `MOIRAE_HISTORY_CHECKPOINT_TOKENS=1048576` deferred the first
+save to shutdown. RSS (`ps`) and macOS `footprint` were sampled after
+decoding, before that save. Checkpoint size counts allocated filesystem
+blocks (`st_blocks * 512`) of `attention.kv` plus `mamba.state` after clean
+shutdown, excluding weights and history. The 32K checkpoint used **40.5%
+less disk**. Neither RSS nor footprint fell measurably. Decode order reversed
+between the 32K pairs; this initial comparison did not establish a speedup
+over FP16.
+
+Both profiles generated the same 64 initial token IDs in each pair. After
+restarting before each follow-up, both retrieved the early, middle and late
+parcel numbers and produced a valid ATEM call with a fourth number. The
+seven installed Muse oracle cases passed the normal criteria (six exact,
+one long-prompt near-tie after 111 matching tokens, margin 0.031). This
+is lossy compression. `make test_muse_kivi` exercises the last slot with
+synthetic attention, not a million-token full-model quality or speed run.
+
+#### Muse KIVI single-token decode
+
+Apple M5 Max, Metal 4, 2026-12-29. These are median **backend decode**
+rates before and after tuning the same KIVI profile, not a comparison with
+FP16. They exclude startup, checkpoint restore and prefill.
+
+| Tokens before decode | Pairs | Original KIVI (tok/s) | Tuned KIVI (tok/s) | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,347 | 4 | 29.561 | 30.691 | +3.82% |
+| 32,793 | 8 | 27.618 | 28.682 | +3.85% |
+
+The original backend saved a session after reading 430 or 1,788 station
+records. Each run resumed a fresh APFS clone at 8,310 or 32,756 tokens,
+prefilled only a 37-token request for a report, then generated 96 greedy
+tokens. The tuned build was faster in all 12 pairs. Token histories matched
+byte for byte across all runs at each length.
+
+The order reversed each pair, with 45 seconds of cooling after priming and
+eight seconds between runs. Thermal pressure was 0 before and after every
+timed run except the first 32K baseline (1/1). The table includes that run
+and a second four-pair 32K block from the same checkpoint without another
+long prefill. That block alone measured +3.92%. These are short bursts,
+not sustained rates.
+
+The Q4_K matrix-vector kernel now unpacks scales, minima and codes with
+word operations. Across all 417 real projections and seven input vectors,
+all 23,964,864 FP16 outputs matched the original bit for bit on each of
+the Metal 4 and legacy paths. Local attention uses eight query heads per
+workgroup instead of 16. Packed global attention keeps 16 but can use 256
+ranges for a single token. At 32,769 positions this gives 129 ranges rather
+than 65 after rounding to 256-position tiles. Multi-token splits still use
+at most 128 ranges, so the existing partials buffer and K/V reservation
+are unchanged.
+
+In a separate prototype with 330,220 synthetic history positions, the 13
+global attention layers alone took 32.133 ms before the range change and
+29.572 ms after. This was not a full-model decode measurement at 330K.
+
 ### RWKV-7 1.5B recurrent Metal decoder
 
 The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with

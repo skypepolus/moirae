@@ -155,6 +155,7 @@ all five native greedy oracle cases.
 | Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
+| Muse Glimmer 1.5 30B KIVI-8 G128 | packed global K/V, FP16 sliding attention; same multimodal assets | `muse-glimmer` | `muse_kivi8_g128_q4_k` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -178,7 +179,7 @@ Run
 `make test_muse_forward` for split-K/flash attention and prompt-scoped visual
 feature lifetime.
 
-The backend retains FP16 K/V for both cache classes: the 13 global layers
+The ordinary backend retains FP16 K/V for both cache classes: the 13 global layers
 grow to 1M positions and the 39 local layers remain 2,048-position rings.
 The GGUF interleaves Q/K projection rows within a head. Local text attention
 rotates adjacent pairs; global attention does not rotate. The vision tower
@@ -186,7 +187,7 @@ restores split halves before the shared vision RoPE and packs each 2x2 merge
 in channel-major order. Update the backend, both Metal libraries and the
 [Ananke projector](../ananke/README.md) together.
 
-Muse restarts from a persistent checkpoint by default. The 13 global K/V
+Muse restarts from a persistent checkpoint by default. In the ordinary profile the 13 global K/V
 blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
 names the covered history and holds an immutable snapshot of the 39
 2,048-position sliding rings. The latter is important because a later turn
@@ -217,7 +218,7 @@ headroom that remains.
 installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
 `~/.moirae`). It uses temporary sessions and the [captured HF
 references](tests/fixtures/muse/), not a second copy of the model. Run
-`make muse_all` afterwards to restore normal sampling.
+`make muse_all` afterwards to restore normal sampling in the ordinary profile.
 
 - The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
   EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
@@ -237,6 +238,47 @@ references](tests/fixtures/muse/), not a second copy of the model. Run
   BF16 model. Generation used eager attention, FP16 text and KV, FP32 vision,
   cached argmax and no dynamic date. The video uses source frames 0, 15, 31
   and 47 at 24 fps.
+
+#### Muse KIVI-8 G128
+
+`make muse_kivi8_g128_q4_k` builds the experimental profile under
+`build/muse-glimmer-1.5-30b-kivi8-g128/q4_k/`. The gateway ID is
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k`. It has its own session tools, backend
+and Metal libraries but reads the ordinary Muse Q4_K text, vocabulary and
+vision assets. No additional model conversion is needed. Both profiles keep
+1,048,576 active positions and compact managed conversations at 524,288.
+Use the same profile for a session and its forks.
+
+Only the 13 global layers use KIVI. Keys are quantized after per-head
+normalization, one channel over 128 positions at a time. Values are quantized
+per position across each head's 128 channels. Incomplete key groups and the
+newest 128 values stay FP16. Split and flash attention read packed history
+directly, retaining Muse's scaling and sigmoid output gate. Each incoming
+chunk attends to its own FP16 rows before packing, so earlier chunks can be
+quantized without staging the full prompt. The 39 local layers keep their
+FP16 sliding windows and rotary positions.
+
+Each KV head still serves 16 query heads. For single-token decode, this
+profile splits those queries into two groups of eight in local layers.
+Global layers keep all 16 together and split the history into up to 256
+ranges instead of 128. Both use the existing scratch buffer. The Q4_K
+matrix-vector kernel unpacks weights a word at a time. The default
+FP16-cache profile and both checkpoint formats are unchanged.
+
+The full K/V reservation falls from **13.08 to 6.78 GiB**, including the
+78 MiB local rings. This is not an RSS estimate. The compact checkpoint is
+separate from the live GPU buffer. `attention.kv` starts with `MUSKV801` and
+stores only sealed blocks. `mamba.state` covers the packed prefix, the token
+history and a snapshot of all mutable rings and the partial V block. A restart
+verifies that prefix, ignoring any unfinished append beyond the marker. The
+format is not interchangeable with ordinary Muse. See [measurements and
+limitations](PERFORMANCE.md#muse-glimmer-15-kivi-8-g128).
+
+```sh
+make test_muse_kivi                         # both Metal paths, no model assets
+make MUSE_KIVI8_G128=1 test_muse_checkpoint test_muse_oracle
+make muse_kivi8_g128_q4_k                  # restore normal sampling after greedy tests
+```
 
 Reference coverage differs by model and is documented in each section.
 `make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
@@ -1328,7 +1370,9 @@ For a prompt a coordinator may reject after generation (currently client-owned
 tool output), the Qwen and Muse input frontends also accept
 `--rollback-checkpoint`. The backend copies the state needed to restore the
 pre-prompt position: about 150 MB of Qwen recurrent state, cursor and sampler
-state, or 78 MB of Muse sliding-attention rings and sampler state. The model's
+state, or up to 78 MiB of Muse sliding-attention rings and sampler state.
+Muse KIVI also snapshots the two global tails and partial packed V blocks
+(up to another 2.05 MiB) and the incremental checkpoint digest. The model's
 `*_shutdown --session-id ID --rollback-to OFFSET` tool sends a rollback
 datagram: the backend restores the in-process checkpoint, truncates generated
 history to `OFFSET`, and stays active. Muse also rewrites a later persisted

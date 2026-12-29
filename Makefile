@@ -773,11 +773,18 @@ muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
 # Muse Glimmer 1.5's multimodal backend, frontends and session tools. They
 # consume the streamed AOT weights/vocabulary and use the ordinary qwen session
 # history ABI.
-MUSE_DIR = build/muse-glimmer-1.5-30b/q4_k
+MUSE_MODEL = muse-glimmer-1.5-30b
+MUSE_KIVI_MODEL = muse-glimmer-1.5-30b-kivi8-g128
+ifeq ($(MUSE_KIVI8_G128),1)
+MUSE_MODEL = $(MUSE_KIVI_MODEL)
+MUSE_CACHE_FLAGS = -DMUSE_KIVI -DMOIRAE_SESSION_LINK_SIZE=\"30b-kivi8-g128\"
+MUSE_CACHE_DEPS = include/kivi_g128.h $(MUSE_SRC)/kernels/muse_kivi.metal
+endif
+MUSE_DIR = build/$(MUSE_MODEL)/q4_k
 MUSE_SRC = engines/muse-glimmer
 MUSE_GRANITE_SRC = engines/granite-4.2
 MUSE_GRANITE_KERNEL_DIR = $(MUSE_GRANITE_SRC)/kernels
-MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"muse-glimmer-1.5-30b\" \
+MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"$(MUSE_MODEL)\" $(MUSE_CACHE_FLAGS) \
 	-DMOIRAE_MODEL_AOT_ROOT=\"muse-glimmer-1.5-30b\" \
 	-DMOIRAE_ROLLBACK_CHECKPOINT \
 	-DMOIRAE_CONTEXT_LIMIT=1048576u \
@@ -794,13 +801,13 @@ MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
 	$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c \
 	$(SRC_SHARED)/kv_cache_limit.c
-MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
+MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h $(MUSE_CACHE_DEPS) \
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
 	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
-	include/moirae_sampler.h include/moirae_generation_limit.h \
+	include/moirae_sampler.h include/moirae_generation_limit.h include/moirae_memory.h \
 	include/shm_ipc_protocol.h include/mamba_checkpoint.h include/kv_cache_limit.h
-MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B
+MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B $(MUSE_CACHE_FLAGS)
 MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_MUSE_WEIGHTS\"
 MUSE_TINY_DIR = build/muse_tiny/fp16
@@ -857,6 +864,7 @@ muse_frontends: $(foreach tool,$(MUSE_TOOLS),$(MUSE_DIR)/$(tool))
 .PHONY: muse_frontends
 
 $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -873,6 +881,7 @@ $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -899,6 +908,10 @@ $(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
 muse_backend: $(MUSE_DIR)/muse_glimmer_backend
 muse_all: muse_frontends muse_backend
 .PHONY: muse_backend muse_all
+
+.PHONY: muse_kivi8_g128_q4_k
+muse_kivi8_g128_q4_k: $(SAMPLING_STAMP)
+	$(MAKE) muse_all MUSE_KIVI8_G128=1 SAMPLING="$(SAMPLING)"
 
 test_muse_frontends: muse_frontends
 	$(PYTHON) tests/test_muse_frontends.py
@@ -930,6 +943,7 @@ $(MUSE_TINY_DIR):
 	mkdir -p $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -943,6 +957,7 @@ $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_TINY_DIR)/granite_gemm.air $(MUSE_TINY_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -982,6 +997,7 @@ build/muse_tiny/test_muse_weight_map: tests/test_muse_weight_map.c \
 		$(LDFLAGS) -o $@
 
 $(MUSE_DIR)/test_muse_full_kernels: tests/test_muse_full_kernels.c \
+		include/muse_config.h include/qwen_model_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
 		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
 		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
@@ -1017,15 +1033,21 @@ test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 	$(MUSE_DIR)/test_muse_full_kernels
 	build/test_muse_images
 
+.PHONY: test_muse_kivi
+test_muse_kivi:
+	$(MAKE) build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels MUSE_KIVI8_G128=1
+	build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+	MOIRAE_QWEN_DISABLE_METAL4=1 build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+
 .PHONY: test_muse_oracle
 test_muse_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
-	$(PYTHON) tests/test_greedy_oracle.py --engine muse-glimmer-1.5-30b --precision q4_k
+	$(PYTHON) tests/test_greedy_oracle.py --engine $(MUSE_MODEL) --precision q4_k
 
 .PHONY: test_muse_checkpoint
 test_muse_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_checkpoint: muse_all
-	$(PYTHON) -m unittest tests.test_muse_checkpoint
+	MUSE_KIVI8_G128=$(MUSE_KIVI8_G128) $(PYTHON) -m unittest tests.test_muse_checkpoint
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
@@ -1219,7 +1241,7 @@ GRANITE_30B_512K_FLAGS = \
 granite_30b_512k_EXTRA_BACKEND = $(SRC_GRANITE)/backend/granite_checkpoint.c $(SRC_SHARED)/kv_cache_limit.c
 granite_30b_512k_BACKEND_DEPS = include/granite_checkpoint.h include/mamba_checkpoint.h include/kv_cache_limit.h
 $(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,,$(GRANITE_30B_512K_ACTIVE_CONTEXT))))
-granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
+granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h include/kivi_g128.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
 granite_30b_512k_kivi8_g128_BACKEND_DEPS = $(granite_30b_512k_BACKEND_DEPS) Makefile
 granite_30b_512k_kivi8_g128_EXTRA_BACKEND = $(granite_30b_512k_EXTRA_BACKEND) $(SRC_GRANITE)/backend/granite_kivi.c
 $(eval $(call DENSE_RULES,granite_30b_512k_kivi8_g128,GRANITE_30B_KIVI8_G128,build/granite-4.2/30b-512k-kivi8-g128,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,-kivi8-g128,$(GRANITE_30B_512K_CONTEXT))))
@@ -1933,7 +1955,7 @@ clean:
 	rm -rf $(RWKV7_BUILD_DIR)
 	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
 		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
-	rm -rf build/muse-glimmer-1.5-30b build/muse_tiny
+	rm -rf build/muse-glimmer-1.5-30b build/muse-glimmer-1.5-30b-kivi8-g128 build/muse_tiny
 	rm -f build/bpe_tokenize_cli build/muse_tokenizer_cli build/test_sampler build/test_generation_limit \
 		build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

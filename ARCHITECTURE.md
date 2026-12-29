@@ -214,8 +214,14 @@ A Qwen3.5/3.8 backend resumes instead: it keeps the KV cache in `attention.kv` a
 For coordinator-validated client turns, Qwen and Muse inputs marked
 `--rollback-checkpoint` ask the backend to hold one in-process pre-prompt
 checkpoint. Qwen copies its recurrent state, cursor and sampler; Muse copies its
-sliding-attention rings and sampler. Global attention rows are append-only and
-are reused by restoring the pre-prompt position. If validation rejects the
+sliding-attention rings and sampler. Muse KIVI also copies the global FP16
+tails, the still-growing packed V block and the incremental digest state.
+Sealed global groups are append-only: at the end of group `g`, the compact
+`MUSKV801` stream gains `K[g]` and, for `g > 0`, `V[g-1]` for each global
+layer. The backend syncs these bytes before publishing `mamba.state`. Restarts
+read only the sealed prefix named by the marker, verifying its digest without
+including the session ID. Rollback across a save trims the rejected suffix.
+If validation rejects the
 reply, `UDS_CMD_ROLLBACK` restores that state, truncates `end_offset`, and
 continues on the same backend; a replay is then only the new turn plus the
 correction. A visual prompt invalidates the shortcut because its image state is
