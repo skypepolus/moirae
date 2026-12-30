@@ -25,6 +25,9 @@
 #include "qwen3_5_weights.h"
 #include "mamba_checkpoint.h"
 #include "kv_cache_limit.h"
+#ifdef Q35_KIVI
+#include "qwen3_5_kivi.h"
+#endif
 /* Sampling defaults of the model's generation_config.json (thinking mode). Override with -D; temperature 0 is greedy. */
 #ifndef MOIRAE_TEMPERATURE
 #ifdef QWEN35_DEFAULT_TEMPERATURE
@@ -84,6 +87,14 @@ void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 static MoiraeSampler sampler;
 
 typedef struct {
+    CC_SHA256_CTX model;
+#ifdef Q35_KIVI
+    CC_SHA256_CTX packed;
+    uint32_t groups;
+#endif
+} CheckpointHash;
+
+typedef struct {
     int valid;
     uint64_t history_end;
     uint64_t scanned_end;
@@ -95,6 +106,11 @@ typedef struct {
     void* conv;
     size_t delta_bytes;
     size_t conv_bytes;
+#ifdef Q35_KIVI
+    void* tails;
+    size_t tail_bytes;
+    CheckpointHash hash;
+#endif
 } TurnCheckpoint;
 
 static TurnCheckpoint turn_checkpoint;
@@ -145,7 +161,9 @@ static uint64_t checkpoint_threshold(void) {
 /* What a state belongs to: the model, precision and weights (without reading them all), the context limit, and the
  * history the state has absorbed, so that a state is used only with that history. `base` holds everything but the
  * history, which is added for each `covers_end`. */
-static void checkpoint_base(CC_SHA256_CTX* hash, const void* map, size_t size, const char* precision) {
+static void checkpoint_base(CheckpointHash* base, const void* map, size_t size, const char* precision) {
+    memset(base, 0, sizeof *base);
+    CC_SHA256_CTX* hash = &base->model;
     CC_SHA256_Init(hash);
     CC_SHA256_Update(hash, MOIRAE_MODEL_ID, sizeof(MOIRAE_MODEL_ID));
     CC_SHA256_Update(hash, precision, (CC_LONG)strlen(precision) + 1);
@@ -164,9 +182,18 @@ static void checkpoint_base(CC_SHA256_CTX* hash, const void* map, size_t size, c
                              (CC_LONG)(size - offsets[i] < sample ? size - offsets[i] : sample));
 }
 
-static void checkpoint_fingerprint(const CC_SHA256_CTX* base, const uint32_t* tokens, uint64_t start,
-                                   uint64_t covers_end, uint8_t out[MAMBA_CHECKPOINT_FINGERPRINT_SIZE]) {
-    CC_SHA256_CTX hash = *base;
+static void checkpoint_fingerprint(const CheckpointHash* base, const uint32_t* tokens, uint64_t start,
+                                   uint64_t covers_end, const Q35Forward* f, const void* tails, size_t tail_bytes,
+                                   uint8_t out[MAMBA_CHECKPOINT_FINGERPRINT_SIZE]) {
+    CC_SHA256_CTX hash = base->model;
+#ifdef Q35_KIVI
+    if (base->groups) hash = base->packed;
+    CC_SHA256_Update(&hash, q35_delta_state(f), (CC_LONG)q35_delta_state_bytes());
+    CC_SHA256_Update(&hash, q35_conv_state(f), (CC_LONG)q35_conv_state_bytes());
+    if (tail_bytes) CC_SHA256_Update(&hash, tails, (CC_LONG)tail_bytes);
+#else
+    (void)f; (void)tails; (void)tail_bytes;
+#endif
     CC_SHA256_Update(&hash, &start, sizeof(start));
     CC_SHA256_Update(&hash, &covers_end, sizeof(covers_end));
     CC_SHA256_Update(&hash, tokens + start, (CC_LONG)((covers_end - start) * sizeof(uint32_t)));
@@ -199,19 +226,21 @@ static int read_all(int descriptor, void* data, size_t size) {
 
 /* Replaces <session>/mamba.state atomically, so a reader sees a whole checkpoint or the old one. */
 static int checkpoint_save(uint64_t id, uint64_t covers_end, const uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE],
-                           const void* delta, size_t delta_bytes, const void* conv, size_t conv_bytes) {
+                           const void* delta, size_t delta_bytes, const void* conv, size_t conv_bytes,
+                           const void* tails, size_t tail_bytes) {
     char path[4096], temporary[4112];
     if (mamba_checkpoint_path(id, path, sizeof(path)) != 0 ||
         snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", path, (long)getpid()) >= (int)sizeof(temporary)) return -1;
     MambaCheckpointHeader header = {.version = MAMBA_CHECKPOINT_VERSION, .header_size = sizeof(header), .epoch = 0,
                                     .flags = MAMBA_CHECKPOINT_HAS_KV, .covers_end = covers_end,
-                                    .ssm_bytes = delta_bytes, .conv_bytes = conv_bytes};
+                                    .ssm_bytes = delta_bytes + tail_bytes, .conv_bytes = conv_bytes};
     memcpy(header.magic, "MAMBAST1", 8);
     memcpy(header.fingerprint, fingerprint, sizeof(header.fingerprint));
     int descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (descriptor < 0) return -1;
     int result = write_all(descriptor, &header, sizeof(header)) || write_all(descriptor, delta, delta_bytes) ||
-                 write_all(descriptor, conv, conv_bytes) || fsync(descriptor);
+                 write_all(descriptor, conv, conv_bytes) || write_all(descriptor, tails, tail_bytes) ||
+                 fsync(descriptor);
     if (close(descriptor) != 0) result = -1;
     if (result == 0 && rename(temporary, path) != 0) result = -1;
     if (result != 0) unlink(temporary);
@@ -220,20 +249,66 @@ static int checkpoint_save(uint64_t id, uint64_t covers_end, const uint8_t finge
 
 /* Loads the state a checkpoint holds. Returns 0, or -1 with the buffers possibly half written. */
 static int checkpoint_load(uint64_t id, const MambaCheckpointHeader* header, void* delta, size_t delta_bytes,
-                           void* conv, size_t conv_bytes) {
+                           void* conv, size_t conv_bytes, void* tails, size_t tail_bytes) {
     char path[4096];
     if (mamba_checkpoint_path(id, path, sizeof(path)) != 0) return -1;
     int descriptor = open(path, O_RDONLY);
     if (descriptor < 0) return -1;
     struct stat info;
-    int result = fstat(descriptor, &info) || (size_t)info.st_size != sizeof(*header) + delta_bytes + conv_bytes ||
-                 header->ssm_bytes != delta_bytes || header->conv_bytes != conv_bytes ||
+    int result = fstat(descriptor, &info) || (size_t)info.st_size != sizeof(*header) + delta_bytes + conv_bytes + tail_bytes ||
+                 header->ssm_bytes != delta_bytes + tail_bytes || header->conv_bytes != conv_bytes ||
                  lseek(descriptor, (off_t)sizeof(*header), SEEK_SET) < 0 ||
-                 read_all(descriptor, delta, delta_bytes) || read_all(descriptor, conv, conv_bytes);
+                 read_all(descriptor, delta, delta_bytes) || read_all(descriptor, conv, conv_bytes) ||
+                 read_all(descriptor, tails, tail_bytes);
     close(descriptor);
     return result ? -1 : 0;
 }
 
+#ifdef Q35_KIVI
+/* Only sealed K[g] and V[g-1] groups enter the compact file. The mutable
+ * tails and partial V group belong to the atomically published state marker. */
+static int packed_io(CheckpointHash* state, const char* path, void* kv, uint32_t rows, int saving) {
+    static const char magic[8] = "Q35KV801";
+    const uint32_t groups = rows / KIVI_GROUP;
+    if (state->groups > groups) return -1;
+    int flags = saving ? O_WRONLY : O_RDONLY;
+    if (saving && !state->groups) flags |= O_CREAT;
+    int fd = open(path, flags, 0600);
+    if (fd < 0) return -1;
+    int failed = 0;
+    if (!state->groups) {
+        char header[sizeof magic];
+        failed = saving ? write_all(fd, magic, sizeof magic)
+                        : read_all(fd, header, sizeof header) || memcmp(header, magic, sizeof magic);
+        state->packed = state->model;
+    } else {
+        off_t offset = sizeof magic + (2ull * state->groups - 1) *
+            Q35_ATTENTION_LAYERS * Q35_KIVI_GROUP_BYTES;
+        struct stat info;
+        failed = fstat(fd, &info) || info.st_size < offset || lseek(fd, offset, SEEK_SET) != offset;
+    }
+    for (uint32_t group = state->groups; !failed && group < groups; ++group) {
+        for (uint32_t layer = 0; !failed && layer < Q35_ATTENTION_LAYERS; ++layer) {
+            for (uint32_t value = 0; value < (group ? 2u : 1u); ++value) {
+                size_t offset = q35_kivi_offset(layer, value, MOIRAE_CONTEXT_LIMIT) + Q35_KIVI_TAIL_BYTES +
+                    (group - value) * Q35_KIVI_GROUP_BYTES;
+                void* block = (uint8_t*)kv + offset;
+                failed = saving ? write_all(fd, block, Q35_KIVI_GROUP_BYTES)
+                                : read_all(fd, block, Q35_KIVI_GROUP_BYTES);
+                if (failed) break;
+                CC_SHA256_Update(&state->packed, block, Q35_KIVI_GROUP_BYTES);
+            }
+        }
+    }
+    if (!failed && saving) {
+        off_t end = lseek(fd, 0, SEEK_CUR);
+        failed = end < 0 || ftruncate(fd, end) || fsync(fd);
+    }
+    if (close(fd)) failed = 1;
+    if (!failed) state->groups = groups;
+    return failed ? -1 : 0;
+}
+#else
 /*
  * Writes the rows [from_row, to_row) of every key and value block of the KV cache to the file that is mapped, with
  * write calls and then fsync. msync is not enough: the GPU wrote these pages and the kernel does not see them as
@@ -279,26 +354,50 @@ static void release_unused_cache(const char* kv_file, uint64_t valid_rows) {
         fflush(stdout);
     }
 }
+#endif
 
 /* Writes a checkpoint of the state after `covers_end` tokens of the history. The cache rows since the last checkpoint
  * (`from_row` on) reach the disk before the state that names them. Returns 0, or -1 (and the history is kept: a
  * restart replays it). */
-static int checkpoint_now(Q35Forward* f, void* kv, const char* kv_file, uint64_t id, const CC_SHA256_CTX* base,
+static int checkpoint_now(Q35Forward* f, void* kv, const char* kv_file, uint64_t id, CheckpointHash* base,
                           const uint32_t* tokens, uint64_t start, uint64_t from_end, uint64_t covers_end) {
     double began = get_time_sec();
     metal_commit_and_wait();
     uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+    CheckpointHash next = *base;
+    void* tails = NULL;
+    size_t tail_bytes = 0;
+#ifdef Q35_KIVI
+    const uint32_t rows = (uint32_t)(covers_end - start);
+    (void)from_end;
+    tail_bytes = q35_kivi_snapshot_bytes(rows);
+    tails = malloc(tail_bytes);
+    if (!tails) {
+        fprintf(stderr, "[Backend] Cannot allocate the Qwen KIVI checkpoint tails.\n");
+        return -1;
+    }
+    q35_kivi_snapshot(tails, kv, MOIRAE_CONTEXT_LIMIT, rows);
+    if (packed_io(&next, kv_file, kv, rows, 1)) {
+        fprintf(stderr, "[Backend] Cannot write the Qwen KIVI checkpoint; restarts will replay.\n");
+        free(tails);
+        return -1;
+    }
+#else
     if (kv_flush_rows(kv_file, kv, from_end - start, covers_end - start) != 0) {
         perror("[Backend] Cannot write the KV cache to disk; the history is kept and a restart replays it");
         return -1;
     }
     release_unused_cache(kv_file, covers_end - start);
-    checkpoint_fingerprint(base, tokens, start, covers_end, fingerprint);
+#endif
+    checkpoint_fingerprint(&next, tokens, start, covers_end, f, tails, tail_bytes, fingerprint);
     if (checkpoint_save(id, covers_end, fingerprint, q35_delta_state(f), q35_delta_state_bytes(), q35_conv_state(f),
-                        q35_conv_state_bytes()) != 0) {
+                        q35_conv_state_bytes(), tails, tail_bytes) != 0) {
         fprintf(stderr, "[Backend] Cannot save the recurrent state; the history is kept and a restart replays it.\n");
+        free(tails);
         return -1;
     }
+    free(tails);
+    *base = next;
     printf("[Backend] Saved a checkpoint covering %llu tokens in %.3f s.\n", (unsigned long long)covers_end,
            get_time_sec() - began);
     fflush(stdout);
@@ -306,9 +405,43 @@ static int checkpoint_now(Q35Forward* f, void* kv, const char* kv_file, uint64_t
     return 0;
 }
 
+static int restore_checkpoint(
+    Q35Forward* f, void* kv, const char* kv_file, uint64_t id, CheckpointHash* base,
+    const uint32_t* tokens, uint64_t start, const MambaCheckpointHeader* header) {
+    CheckpointHash loaded = *base;
+    void* tails = NULL;
+    size_t tail_bytes = 0;
+#ifdef Q35_KIVI
+    const uint32_t rows = (uint32_t)(header->covers_end - start);
+    tail_bytes = q35_kivi_snapshot_bytes(rows);
+    tails = malloc(tail_bytes);
+    if (!tails) return -1;
+    if (packed_io(&loaded, kv_file, kv, rows, 0)) {
+        free(tails);
+        return -1;
+    }
+#else
+    (void)kv; (void)kv_file;
+#endif
+    int failed = checkpoint_load(id, header, q35_delta_state(f), q35_delta_state_bytes(),
+                                 q35_conv_state(f), q35_conv_state_bytes(), tails, tail_bytes);
+    if (!failed) {
+        uint8_t expected[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+        checkpoint_fingerprint(&loaded, tokens, start, header->covers_end, f, tails, tail_bytes, expected);
+        failed = memcmp(expected, header->fingerprint, sizeof expected) != 0;
+    }
+#ifdef Q35_KIVI
+    if (!failed) q35_kivi_restore(kv, tails, MOIRAE_CONTEXT_LIMIT, rows);
+#endif
+    free(tails);
+    if (!failed) *base = loaded;
+    return failed ? -1 : 0;
+}
+
 static int turn_checkpoint_now(Q35Forward* f, const Q35Images* images,
                                uint64_t history_end, uint64_t scanned_end,
-                               uint32_t sequence_len, const Q35Cursor* cursor) {
+                               uint32_t sequence_len, const Q35Cursor* cursor,
+                               const void* kv, const CheckpointHash* hash) {
     metal_commit_and_wait();
     size_t delta_bytes = q35_delta_state_bytes();
     size_t conv_bytes = q35_conv_state_bytes();
@@ -326,6 +459,19 @@ static int turn_checkpoint_now(Q35Forward* f, const Q35Images* images,
     }
     memcpy(turn_checkpoint.delta, q35_delta_state(f), delta_bytes);
     memcpy(turn_checkpoint.conv, q35_conv_state(f), conv_bytes);
+#ifdef Q35_KIVI
+    const size_t tail_bytes = q35_kivi_snapshot_bytes(sequence_len);
+    if (tail_bytes > turn_checkpoint.tail_bytes) {
+        void* replacement = realloc(turn_checkpoint.tails, tail_bytes);
+        if (!replacement) return -1;
+        turn_checkpoint.tails = replacement;
+    }
+    turn_checkpoint.tail_bytes = tail_bytes;
+    q35_kivi_snapshot(turn_checkpoint.tails, kv, MOIRAE_CONTEXT_LIMIT, sequence_len);
+    turn_checkpoint.hash = *hash;
+#else
+    (void)kv; (void)hash;
+#endif
     turn_checkpoint.history_end = history_end;
     turn_checkpoint.scanned_end = scanned_end;
     turn_checkpoint.sequence_len = sequence_len;
@@ -340,7 +486,7 @@ static int rollback_turn(QwenSession* live, Q35Forward* f, Q35Images* images,
                          uint64_t target, uint64_t context_start,
                          uint64_t* processed_history_end, uint64_t* scanned_end,
                          uint32_t* sequence_len, Q35Cursor* cursor,
-                         uint64_t* saved_end, int* checkpoint_kept) {
+                         uint64_t* saved_end, int* checkpoint_kept, void* kv, CheckpointHash* hash) {
     if (!turn_checkpoint.valid || target != turn_checkpoint.history_end ||
         q35_images_count(images) != turn_checkpoint.image_count) {
         fprintf(stderr, "[Backend] The pre-prompt rollback checkpoint is unavailable.\n");
@@ -371,6 +517,12 @@ static int rollback_turn(QwenSession* live, Q35Forward* f, Q35Images* images,
         metal_commit_and_wait();
         memcpy(q35_delta_state(f), turn_checkpoint.delta, turn_checkpoint.delta_bytes);
         memcpy(q35_conv_state(f), turn_checkpoint.conv, turn_checkpoint.conv_bytes);
+#ifdef Q35_KIVI
+        q35_kivi_restore(kv, turn_checkpoint.tails, MOIRAE_CONTEXT_LIMIT, turn_checkpoint.sequence_len);
+        *hash = turn_checkpoint.hash;
+#else
+        (void)kv; (void)hash;
+#endif
         memset(live->tokens + target, 0,
                (size_t)(end - target) * sizeof(*live->tokens));
         atomic_store_explicit(&live->metadata->end_offset, target, memory_order_release);
@@ -388,6 +540,9 @@ static int rollback_turn(QwenSession* live, Q35Forward* f, Q35Images* images,
             }
             *saved_end = context_start;
             *checkpoint_kept = 0;
+#ifdef Q35_KIVI
+            hash->groups = 0;
+#endif
         }
     }
     if (ok) {
@@ -554,7 +709,16 @@ int main(int argc, char** argv) {
             strlen(session_kv) < sizeof(kv_path)) {
             snprintf(kv_path, sizeof(kv_path), "%s", session_kv);
             if (qwen_session_set_backend_info(&session, (uint32_t)getpid(), kv_path) != 0) return 1;
+#ifdef Q35_KIVI
+            shm_kv_ptr = moirae_reserve(kv_pool_size);
+            if (!shm_kv_ptr) {
+                perror("[Backend] Cannot reserve Qwen KIVI cache");
+                return 1;
+            }
+            kv_reused = 1;
+#else
             shm_kv_ptr = map_persistent_kv_cache(kv_path, kv_pool_size, &kv_reused);
+#endif
             kv_persistent = shm_kv_ptr != NULL;
         } else {
             fprintf(stderr, "[Backend] The session path is too long to keep the cache there; restarts will replay the history.\n");
@@ -578,6 +742,9 @@ int main(int argc, char** argv) {
     }
     printf("[Backend] Bound %.2f GB KV cache of %d attention layers to Metal.\n",
            (double)kv_pool_size / (1024 * 1024 * 1024), Q35_ATTENTION_LAYERS);
+#ifdef Q35_KIVI
+    printf("[Backend] Qwen KIVI-8 G128: %zu bytes including FP16 tails; DeltaNet remains FP32.\n", kv_pool_size);
+#endif
 
     // 5. Activation buffers and the recurrent state of the Gated DeltaNet layers
     Q35Forward* forward = q35_create(&model_weights, weights_buffer, kv_buffer, MOIRAE_CONTEXT_LIMIT);
@@ -610,7 +777,7 @@ int main(int argc, char** argv) {
 
     /* Resume from a checkpoint instead of reading the whole history again: its state and the cache beside it, if
      * they belong to this history. */
-    CC_SHA256_CTX checkpoint_hash;
+    CheckpointHash checkpoint_hash;
     checkpoint_base(&checkpoint_hash, weights_map, weights_size, qwen_weight_format);
     uint64_t saved_end = 0;
     if (kv_persistent && kv_reused) {
@@ -620,21 +787,25 @@ int main(int argc, char** argv) {
         int usable = found && (saved.flags & MAMBA_CHECKPOINT_HAS_KV) && saved.epoch == 0 &&
                      saved.covers_end > context_start_offset && saved.covers_end <= end &&
                      saved.covers_end - context_start_offset < session.metadata->context_limit &&
-                     saved.ssm_bytes == q35_delta_state_bytes() && saved.conv_bytes == q35_conv_state_bytes();
-        uint8_t expected[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
+                     saved.conv_bytes == q35_conv_state_bytes();
         if (usable) {
-            checkpoint_fingerprint(&checkpoint_hash, session.tokens, context_start_offset, saved.covers_end, expected);
-            usable = memcmp(saved.fingerprint, expected, sizeof(expected)) == 0;
+            size_t state_bytes = q35_delta_state_bytes();
+#ifdef Q35_KIVI
+            state_bytes += q35_kivi_snapshot_bytes((uint32_t)(saved.covers_end - context_start_offset));
+#endif
+            usable = saved.ssm_bytes == state_bytes;
         }
         if (usable) {
-            if (checkpoint_load(active_session_id, &saved, q35_delta_state(forward), q35_delta_state_bytes(),
-                                q35_conv_state(forward), q35_conv_state_bytes()) == 0) {
+            if (restore_checkpoint(forward, shm_kv_ptr, kv_path, active_session_id, &checkpoint_hash,
+                                   session.tokens, context_start_offset, &saved) == 0) {
                 processed_history_end = saved.covers_end;
                 current_seq_len = (uint32_t)(saved.covers_end - context_start_offset);
                 scanned_end = saved.covers_end;
                 saved_end = saved.covers_end;
                 checkpoint_kept = 1;
+#ifndef Q35_KIVI
                 release_unused_cache(kv_path, saved.covers_end - context_start_offset);
+#endif
                 /* No pictures before this point, so the positions are plain: walk the cursor to where the state ends. */
                 for (uint64_t at = context_start_offset; at < saved.covers_end;) {
                     uint64_t count = saved.covers_end - at < Q35_MAX_TOKENS ? saved.covers_end - at : Q35_MAX_TOKENS;
@@ -685,7 +856,7 @@ int main(int argc, char** argv) {
         if (frame.cmd == UDS_CMD_ROLLBACK) {
             if (rollback_turn(&session, forward, images, frame.history_offset, context_start_offset,
                               &processed_history_end, &scanned_end, &current_seq_len, &cursor,
-                              &saved_end, &checkpoint_kept) != 0) {
+                              &saved_end, &checkpoint_kept, shm_kv_ptr, &checkpoint_hash) != 0) {
                 atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR,
                                       memory_order_release);
             }
@@ -753,7 +924,7 @@ int main(int argc, char** argv) {
 
         if (frame.cmd == UDS_CMD_SUBMIT_ROLLBACK &&
             turn_checkpoint_now(forward, images, processed_history_end, scanned_end,
-                                current_seq_len, &cursor) != 0) {
+                                current_seq_len, &cursor, shm_kv_ptr, &checkpoint_hash) != 0) {
             turn_checkpoint.valid = 0;
             fprintf(stderr, "[Backend] Could not keep a pre-prompt rollback checkpoint; a rejected turn will replay.\n");
         }
@@ -994,6 +1165,9 @@ backend_cleanup:
     metal_commit_and_wait();
     free(turn_checkpoint.delta);
     free(turn_checkpoint.conv);
+#ifdef Q35_KIVI
+    free(turn_checkpoint.tails);
+#endif
     /* Stopping keeps what a restart would otherwise read again, if that is worth a pass over the state. */
     if (kv_persistent && exit_status == 0 && cursor.count == 0 &&
         atomic_load_explicit(&session.metadata->status, memory_order_acquire) == QWEN_SESSION_READY &&

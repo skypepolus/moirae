@@ -7,6 +7,10 @@
 #include "metal_bridge.h"
 #include "qwen3_5_config.h"
 #include "qwen_model_config.h"
+#ifdef Q35_KIVI
+#include "qwen3_5_kivi.h"
+_Static_assert(Q35_HEAD_DIM == 256 && Q35_HEADS / Q35_KV_HEADS == 6, "Qwen KIVI attention uses 6 x 256 heads");
+#endif
 
 /* Mirrors the parameter structs of engines/qwen3.5/kernels/qwen3_5.metal. */
 typedef struct { uint32_t channels, taps, tokens; } ConvParams;
@@ -44,6 +48,7 @@ struct Q35Forward {
 /* A few tokens (decoding) are attended in key ranges of their own: q35_attention_split. */
 #define SPLIT_MAX_TOKENS 8
 #define SPLIT_MAX_RANGES 128
+#define SPLIT_KIVI_DECODE_RANGES 256
 #define SPLIT_FEW_RANGES 16u /* while a range is shorter than a tile */
 #define SPLIT_MIN_RANGE 16u
 #define SPLIT_TILE 256u      /* the positions a threadgroup of the kernel takes at a time */
@@ -51,11 +56,18 @@ _Static_assert(SPLIT_MAX_RANGES <= 256 && Q35_HEAD_DIM <= 256,
                "q35_attention_merge gives a thread of its 256 to a range and q35_attention_split one to a dimension");
 /* Threadgroups a head takes in q35_attention_flash_<head size> (the DSPLIT of its instance in the kernel file). */
 #define FLASH_DSPLIT (Q35_HEAD_DIM == 256 ? 2u : 1u)
+_Static_assert(SPLIT_KIVI_DECODE_RANGES <= 256 &&
+               SPLIT_KIVI_DECODE_RANGES <= SPLIT_MAX_TOKENS * SPLIT_MAX_RANGES,
+               "single-token KIVI splits must fit the merge and existing partials buffer");
 #define CONV_STATE_BYTES ((size_t)Q35_CONV_CHANNELS * (Q35_CONV_TAPS - 1) * 4)
 #define DELTA_STATE_BYTES ((size_t)Q35_V_HEADS * Q35_V_DIM * Q35_K_DIM * 4)
 
 size_t q35_kv_bytes(uint32_t context) {
+#ifdef Q35_KIVI
+    return Q35_ATTENTION_LAYERS * 2 * q35_kivi_plane_bytes(context);
+#else
     return (size_t)Q35_ATTENTION_LAYERS * 2 * context * Q35_KV_WIDTH * HALF;
+#endif
 }
 
 static void *activation(size_t values_per_row, size_t width) {
@@ -219,7 +231,11 @@ static void gated_delta_net(Q35Forward *f, uint32_t layer, uint32_t tokens) {
 
 static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint32_t kv_start) {
     const Q35Layer *w = &f->w->layers[layer];
+#ifdef Q35_KIVI
+    const uint64_t slot_bytes = q35_kivi_plane_bytes(f->context);
+#else
     const uint64_t slot_bytes = (uint64_t)f->context * Q35_KV_WIDTH * HALF;
+#endif
     const uint64_t keys = (uint64_t)Q35_ATTENTION_SLOT(layer) * 2 * slot_bytes, values = keys + slot_bytes;
     project(f, f->q_raw, f->norm, &w->q, tokens, Q35_Q_WIDTH, Q35_HIDDEN);
     project(f, f->gate, f->norm, &w->gate, tokens, Q35_Q_WIDTH, Q35_HIDDEN);
@@ -233,8 +249,15 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         Q35_ROPE_YARN ? Q35_YARN_FACTOR : 1.0f,
         Q35_YARN_LOW, Q35_YARN_HIGH, Q35_YARN_MSCALE
     };
+#ifdef Q35_KIVI
+    // YaRN uses the immutable position buffer; packed cache input starts at scratch row zero.
+    prep.first_position = 0;
+    const MetalBinding prepared_keys = {f->k_raw, 0}, prepared_values = {f->v_raw, 0};
+#else
+    const MetalBinding prepared_keys = {f->kv, keys}, prepared_values = {f->kv, values};
+#endif
     custom("q35_attn_prep",
-           (MetalBinding[]){{f->q, 0}, {f->q_raw, 0}, {f->k_raw, 0}, {f->v_raw, 0}, {f->kv, keys}, {f->kv, values},
+           (MetalBinding[]){{f->q, 0}, {f->q_raw, 0}, {f->k_raw, 0}, {f->v_raw, 0}, prepared_keys, prepared_values,
                             {f->weights, w->q_norm.offset}, {f->weights, w->k_norm.offset}, {f->positions, 0}},
            9, &prep, sizeof prep, tokens, Q35_HEADS + 2 * Q35_KV_HEADS, 32);
     metal_barrier();
@@ -243,34 +266,66 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     if (tokens <= SPLIT_MAX_TOKENS) {
         /* SPLIT_FEW_RANGES ranges while they are shorter than a tile (at 1.6K and 6K positions 64 or 128 ranges
          * cost 0.3 to 0.5 ms a token more than 16 to 24), then ranges of whole tiles, with as few tiles each
-         * as SPLIT_MAX_RANGES ranges allow. */
+         * as the partials budget allows. */
+        uint32_t ranges = SPLIT_MAX_RANGES;
+#ifdef Q35_KIVI
+        if (tokens == 1) ranges = SPLIT_KIVI_DECODE_RANGES;
+#endif
         uint32_t chunk = ((length + SPLIT_FEW_RANGES - 1) / SPLIT_FEW_RANGES + 7) / 8 * 8;
         if (chunk < SPLIT_MIN_RANGE) chunk = SPLIT_MIN_RANGE;
         if (chunk > SPLIT_TILE) {
-            const uint32_t most = SPLIT_TILE * SPLIT_MAX_RANGES;
+            const uint32_t most = SPLIT_TILE * ranges;
             chunk = SPLIT_TILE * ((length + most - 1) / most);
         }
         SplitParams split = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens, (length + chunk - 1) / chunk,
                              chunk};
         const uint32_t groups[3] = {split.splits, Q35_KV_HEADS, tokens}, threads[3] = {256, 1, 1};
+#ifdef Q35_KIVI
+        metal_dispatch_custom("q35_kivi_split",
+                              (MetalBinding[]){{f->partials, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values},
+                                               {f->k_raw, 0}, {f->v_raw, 0}},
+                              6, &split, sizeof split, groups, threads);
+#else
         char name[48];
         snprintf(name, sizeof name, "q35_attention_split_%u_%u", Q35_HEADS / Q35_KV_HEADS, Q35_HEAD_DIM / 32);
         metal_dispatch_custom(name, (MetalBinding[]){{f->partials, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}}, 4,
                               &split, sizeof split, groups, threads);
+#endif
         metal_barrier();
         custom("q35_attention_merge", (MetalBinding[]){{f->attn_out, 0}, {f->partials, 0}, {f->gate, 0}}, 3, &split,
                sizeof split, tokens, Q35_HEADS, 256);
     } else {
         /* A batch (prefill): 32 queries of a head to a threadgroup of four SIMD groups, on the matrix units. */
         AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
+#ifdef Q35_KIVI
+        const uint32_t groups[3] = {(tokens + 31) / 32, Q35_HEADS * FLASH_DSPLIT, 1}, threads[3] = {128, 1, 1};
+        metal_dispatch_custom("q35_kivi_flash",
+                              (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values},
+                                               {f->gate, 0}, {f->k_raw, 0}, {f->v_raw, 0}},
+                              7, &attention, sizeof attention, groups, threads);
+#else
         char name[48];
         snprintf(name, sizeof name, "q35_attention_flash_%u", Q35_HEAD_DIM);
         const uint32_t groups[3] = {(tokens + 31) / 32, Q35_HEADS * FLASH_DSPLIT, 1}, threads[3] = {128, 1, 1};
         metal_dispatch_custom(name,
                               (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values}, {f->gate, 0}},
                               5, &attention, sizeof attention, groups, threads);
+#endif
     }
     metal_barrier();
+#ifdef Q35_KIVI
+    const uint32_t completed = length / KIVI_GROUP - kv_start / KIVI_GROUP;
+    const uint32_t append[] = {Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
+    if (completed) {
+        custom("q35_kivi_pack_keys", (MetalBinding[]){{f->kv, keys}, {f->k_raw, 0}},
+               2, append, sizeof append, Q35_KV_WIDTH, completed, 32);
+        metal_barrier();
+    }
+    custom("q35_kivi_append",
+           (MetalBinding[]){{f->kv, keys}, {f->kv, values}, {f->k_raw, 0}, {f->v_raw, 0}},
+           4, append, sizeof append, tokens, Q35_KV_WIDTH / KIVI_GROUP, 32);
+    metal_barrier();
+#endif
     project(f, f->mix, f->attn_out, &w->output, tokens, Q35_HIDDEN, Q35_Q_WIDTH);
 }
 

@@ -15,6 +15,7 @@ from the moirae directory:
 from __future__ import annotations
 
 import os
+import ctypes
 from pathlib import Path
 import re
 import shutil
@@ -26,7 +27,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae") / "bin"
-ENGINE = dict(build="qwen3.8-27b", prefix="qwen3_5", weights="qwen3.8-27b")
+KIVI = os.environ.get("QWEN35_TEST_KIVI") == "1"
+ENGINE = dict(build="qwen3.8-27b-512k-kivi8-g128" if KIVI else "qwen3.8-27b",
+              prefix="qwen3_5", weights="qwen3.8-27b")
 # Later turns depend on earlier ones, so a state or cache that lost its past answers differently.
 QUESTIONS = ["My name is Ada and my favorite color is green.", "I live in Paris.", "What is my name?",
              "Where do I live?", "What is my favorite color?", "Say my name and my city."]
@@ -97,9 +100,7 @@ class Qwen35CheckpointTests(unittest.TestCase):
             [str(self.build(engine) / (engine["prefix"] + "_output_frontend")), "--session-id", identifier,
              "--no-color"], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: output.poll() is None and output.kill())
-        deadline = time.monotonic() + 60
-        while not (directory / "output.sock").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        wait_until(lambda: (directory / "output.sock").exists(), output, "the output socket", seconds=60)
         flags = [] if crash else ["--shutdown-on-complete"]
         with open(log, "wb") as handle:
             backend = subprocess.Popen([str(self.backend(engine)), "--session-id", identifier, *flags], cwd=ROOT,
@@ -142,6 +143,7 @@ class Qwen35CheckpointTests(unittest.TestCase):
             [str(self.build(engine) / (engine["prefix"] + "_output_frontend")), "--session-id", identifier,
              "--no-color"], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: output.poll() is None and output.kill())
+        wait_until(lambda: (directory / "output.sock").exists(), output, "the output socket", seconds=60)
         log = self.home / ("%s-persistent.log" % engine["prefix"])
         with open(log, "wb") as handle:
             backend = subprocess.Popen([str(self.backend(engine)), "--session-id", identifier], cwd=ROOT, env=env,
@@ -197,7 +199,13 @@ class Qwen35CheckpointTests(unittest.TestCase):
                 # pages that only the GPU touched (the file was left empty), so the backend writes the rows itself.
                 covers = struct.unpack_from("<Q", (directory / "mamba.state").read_bytes(), 24)[0]
                 written = (directory / "attention.kv").stat().st_blocks * 512
-                self.assertGreaterEqual(written, 0.9 * 32 * covers * 2048, (covers, written))
+                if KIVI:
+                    groups = covers // 128
+                    expected_bytes = 8 + (2 * groups - 1) * 16 * 8 * 16896 if groups else 8
+                    self.assertEqual((directory / "attention.kv").stat().st_size, expected_bytes)
+                    self.assertGreaterEqual(written, expected_bytes)
+                else:
+                    self.assertGreaterEqual(written, 0.9 * 32 * covers * 2048, (covers, written))
                 resumed = [log for log in logs if "Resumed from a saved state" in log]
                 self.assertGreaterEqual(len(resumed), 3, logs)
                 for log in logs:
@@ -218,6 +226,7 @@ class Qwen35CheckpointTests(unittest.TestCase):
              identifier, "--no-color"],
             cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: output.poll() is None and output.kill())
+        wait_until(lambda: (directory / "output.sock").exists(), output, "the output socket", seconds=60)
         log = self.home / "qwen-rollback.log"
         with open(log, "wb") as handle:
             backend = subprocess.Popen(
@@ -227,17 +236,26 @@ class Qwen35CheckpointTests(unittest.TestCase):
             text = lambda: log.read_text(errors="replace")  # noqa: E731
             wait_until(lambda: "Active. Listening" in text(), backend,
                        "the backend to be ready", detail=text)
+            prime = "My name is Ada."
+            if KIVI:
+                prime += " Remember my name." * 40
             self.tool(engine, "input_frontend", "--session-id", identifier,
-                      "--prompt", "My name is Ada.")
+                      "--prompt", prime)
             wait_until(lambda: text().count("Generation complete") == 1,
                        backend, "the priming reply", detail=text)
             target = struct.unpack_from("<Q", (directory / "context.meta").read_bytes(), END_OFFSET)[0]
             question = "Repeat my name."
+            if KIVI:
+                self.assertGreater(target, 128)
+                self.assertNotEqual(target % 128, 0)
+                question = "Use only the name from my first message. " * 20 + question
             self.tool(engine, "input_frontend", "--session-id", identifier,
                       "--rollback-checkpoint", "--prompt", question)
             wait_until(lambda: text().count("Generation complete") == 2,
                        backend, "the rejected reply", detail=text)
             first = self.history(directory)[target:]
+            if KIVI:
+                self.assertGreater(len(first), 128)
 
             self.tool(engine, "shutdown", "--session-id", identifier,
                       "--rollback-to", str(target))
@@ -254,6 +272,45 @@ class Qwen35CheckpointTests(unittest.TestCase):
             self.assertIn("Rolled back the rejected turn", text())
             self.tool(engine, "shutdown", "--session-id", identifier)
             self.assertEqual(backend.wait(timeout=120), 0, text())
+
+    @unittest.skipUnless(KIVI, "Qwen KIVI profile only")
+    def test_kivi_cold_cow_fork_and_corrupt_cache_replay(self):
+        engine = ENGINE
+        if not self.backend(engine).exists() or not self.weights(engine).exists():
+            self.skipTest("needs Qwen KIVI binaries and Q4_K_M weights")
+        parent = self.tool(engine, "session_create").stdout.strip()
+        child = self.tool(engine, "session_create").stdout.strip()
+        root = self.home / ".moirae" / "session"
+        source, target = root / parent, root / child
+        self.turn(engine, parent, source, "My code word is cobalt. " + "Remember the code word. " * 30,
+                  1, False, self.home / "fork-prime.log")
+        original = (source / "attention.kv").read_bytes()
+        clone = ctypes.CDLL(None, use_errno=True).clonefile
+        clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+        clone.restype = ctypes.c_int
+        for name in ("history.tokens", "context.meta", "attention.kv", "mamba.state"):
+            (target / name).unlink(missing_ok=True)
+            self.assertEqual(clone(os.fsencode(source / name), os.fsencode(target / name), 0), 0,
+                             os.strerror(ctypes.get_errno()))
+        with (target / "context.meta").open("r+b") as metadata:
+            metadata.seek(16)
+            metadata.write(struct.pack("<Q", int(child, 16)))
+        query = "What is my code word?"
+        child_log = self.home / "fork-child.log"
+        self.turn(engine, child, target, query, 1, False, child_log)
+        self.assertIn("Resumed from a saved state", child_log.read_text())
+        self.assertEqual((source / "attention.kv").read_bytes(), original)
+        self.turn(engine, parent, source, query, 1, False, self.home / "fork-parent.log")
+        self.assertEqual(self.history(target), self.history(source))
+        with (target / "attention.kv").open("r+b") as cache:
+            cache.seek(32)
+            byte = cache.read(1)
+            cache.seek(32)
+            cache.write(bytes([byte[0] ^ 1]))
+        corrupt_log = self.home / "fork-corrupt.log"
+        self.turn(engine, child, target, "Repeat it.", 1, False, corrupt_log)
+        self.assertNotIn("Resumed from a saved state", corrupt_log.read_text())
+        self.assertIn("the history is read again", corrupt_log.read_text())
 
 
 if __name__ == "__main__":

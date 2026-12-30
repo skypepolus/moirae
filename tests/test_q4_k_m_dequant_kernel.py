@@ -74,9 +74,9 @@ class DequantKernelTests(unittest.TestCase):
         root = Path(cls.directory.name)
         kernels = ROOT / "engines/granite-4.2/kernels"
 
-        def compile_library(name, model):
+        def compile_library(name, *models):
             subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-O3", "-I" + str(kernels),
-                            "-I" + str(ROOT / "include"), "-D" + model, "-c",
+                            "-I" + str(ROOT / "include"), *("-D" + model for model in models), "-c",
                             str(kernels / "q4_k_m/granite_gemm.metal"), "-o", str(root / "k.air")], check=True)
             subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k.air"),
                             "-o", str(root / (name + ".metallib"))], check=True)
@@ -89,6 +89,7 @@ class DequantKernelTests(unittest.TestCase):
         except (OSError, subprocess.CalledProcessError) as error:
             raise unittest.SkipTest("the Metal toolchain is not available: %s" % error)
         compile_library("kivi", "GRANITE_30B_KIVI8_G128")
+        compile_library("qwen_kivi", "GRANITE_8B", "Q35_KIVI")
 
     @classmethod
     def tearDownClass(cls):
@@ -148,7 +149,9 @@ class DequantKernelTests(unittest.TestCase):
         expected = (weights * x.astype(np.float64)).sum(axis=1)
         ordinary = self.gemv(blocks, x, rows, k, weight_type, "k.metallib")
         np.testing.assert_allclose(ordinary, expected, rtol=2e-3, atol=0.05)
-        np.testing.assert_array_equal(self.gemv(blocks, x, rows, k, weight_type, "kivi.metallib"), ordinary)
+        for library in ("kivi.metallib", "qwen_kivi.metallib"):
+            with self.subTest(library=library):
+                np.testing.assert_array_equal(self.gemv(blocks, x, rows, k, weight_type, library), ordinary)
 
     def test_the_decode_product_reads_every_q4_k_scale_and_minimum(self):
         # Random scale bytes use both layouts of the 6-bit fields (groups 0-3 and 4-7); 37 rows leave a

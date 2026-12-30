@@ -10,7 +10,7 @@ struct block_q4_K {
     uchar qs[128];
 };
 
-#if defined(GRANITE_30B_KIVI8_G128) || defined(MUSE_KIVI)
+#if defined(GRANITE_30B_KIVI8_G128) || defined(MUSE_KIVI) || defined(Q35_KIVI)
 /* A 144-byte Q4_K block keeps its header 16-byte aligned. Unpack the
  * lane's two scales and minima as four packed bytes before widening. */
 static inline float q4_k_gemv_lane_words(

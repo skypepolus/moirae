@@ -962,10 +962,13 @@ test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
 
 # Compares the C BPE tokenizer with the reference `tokenizers` library for every
 # ~/.moirae/models/*/tokenizer.json (pass others with --tokenizer).
-test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h | prep
+build/bpe_tokenize_cli: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h \
+		$(SRC_SHARED)/shm_utils.c include/moirae_bpe.h include/shm_ipc_protocol.h include/qwen_model_config.h | prep
 	mkdir -p build
 	$(CC) $(CFLAGS) -DMOIRAE_CONTEXT_LIMIT=131072u tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c \
 		-o build/bpe_tokenize_cli
+
+test_bpe_tokenizer: build/bpe_tokenize_cli
 	python3 tests/test_bpe_tokenizer.py
 
 muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
@@ -1531,24 +1534,28 @@ $(eval $(call DENSE_RULES,devstral_123b,GRANITE_DEVSTRAL_123B,build/devstral-2-1
 # the library must hold every kernel the bridge loads; this engine never calls them.
 SRC_QWEN35 = engines/qwen3.5
 QWEN35_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5.metal
+QWEN35_KIVI_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5_kivi.metal include/kivi_g128.h
 QWEN35_VISION_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5_vision.metal
 QWEN35_BACKEND = $(SRC_QWEN35)/backend/qwen3_5_weights.c $(SRC_QWEN35)/backend/qwen3_5_forward.c \
+	$(SRC_QWEN35)/backend/qwen3_5_kivi.c \
 	$(SRC_QWEN35)/backend/qwen3_5_vision.c $(SRC_QWEN35)/backend/qwen3_5_positions.c \
 	$(SRC_QWEN35)/backend/qwen3_5_images.c \
 	$(SRC_GRANITE)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c
 QWEN35_HEADERS = include/qwen3_5_config.h include/qwen3_5_weights.h include/qwen3_5_forward.h include/qwen3_5_vision.h \
-	include/qwen3_5_positions.h include/qwen3_5_images.h include/qwen3_5_image.h include/metal_bridge.h
+	include/qwen3_5_positions.h include/qwen3_5_images.h include/qwen3_5_image.h include/metal_bridge.h \
+	include/qwen3_5_kivi.h include/kivi_g128.h
 
 # $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m), $(4) build directory
 define QWEN35_PRECISION_RULES
 $(1)_$(3) = $(4)/$(3)
-$(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B
+$(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B \
+	$$(if $$(filter 1,$$(QWEN35_KIVI8_G128)),-DQ35_KIVI)
 $$($(1)_$(3)):
 	mkdir -p $$@
 
-$$($(1)_$(3))/qwen3_5_kernels.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+$$($(1)_$(3))/qwen3_5_kernels.metallib: Makefile $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
-		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_KIVI_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention.air
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common.air
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm.air
@@ -1557,9 +1564,9 @@ $$($(1)_$(3))/qwen3_5_kernels.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_at
 	xcrun -sdk macosx metallib $$($(1)_$(3))/granite_attention.air $$($(1)_$(3))/granite_gemm_common.air \
 		$$($(1)_$(3))/granite_gemm.air $$($(1)_$(3))/qwen3_5.air $$($(1)_$(3))/qwen3_5_vision.air -o $$@
 
-$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: Makefile $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
-		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_KIVI_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm_metal4.air
@@ -1691,9 +1698,11 @@ QWEN35_27B_YARN_FLAGS = $(if $(filter 1,$(QWEN35_27B_YARN)),-DQ35_ROPE_YARN=1 \
 QWEN35_27B_TEMPERATURE ?= 1.0
 # The input frontend's own prompt layout: 1 is Qwen3.8's, 2 Qwen3.5's (moirae_chat_templates.h).
 QWEN35_27B_TEMPLATE ?= 1
+QWEN35_KIVI8_G128 ?= 0
 QWEN35_27B_DIR = build/qwen3.8-27b
 QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" \
 	-DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_AOT_ROOT)\" $(QWEN35_27B_YARN_FLAGS) \
+	$(if $(filter 1,$(QWEN35_KIVI8_G128)),-DQ35_KIVI) \
 	-DQWEN35_DEFAULT_TEMPERATURE=$(QWEN35_27B_TEMPERATURE) \
 	-DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
 	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
@@ -1781,6 +1790,27 @@ QWEN35_512K = QWEN35_27B_MODEL=qwen3.8-27b-512k \
 .PHONY: qwen3_5_512k_q4_k_m
 qwen3_5_512k_q4_k_m:
 	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K)
+
+QWEN35_512K_KIVI = $(filter-out QWEN35_27B_MODEL=% QWEN35_27B_DIR=%,$(QWEN35_512K)) \
+	QWEN35_27B_MODEL=qwen3.8-27b-512k-kivi8-g128 \
+	QWEN35_27B_DIR=build/qwen3.8-27b-512k-kivi8-g128 QWEN35_KIVI8_G128=1
+.PHONY: qwen3_5_512k_kivi8_g128_q4_k_m
+qwen3_5_512k_kivi8_g128_q4_k_m:
+	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K_KIVI) SAMPLING="$(SAMPLING)"
+
+build/test_qwen3_5_kivi: tests/test_qwen3_5_kivi.c $(SRC_QWEN35)/backend/qwen3_5_kivi.c \
+		include/qwen3_5_kivi.h include/kivi_g128.h include/qwen3_5_config.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQWEN35_27B tests/test_qwen3_5_kivi.c $(SRC_QWEN35)/backend/qwen3_5_kivi.c -o $@
+
+.PHONY: test_qwen3_5_kivi test_qwen3_5_kivi_checkpoint
+test_qwen3_5_kivi: build/test_qwen3_5_kivi
+	build/test_qwen3_5_kivi
+	$(PYTHON) -m unittest tests.test_qwen3_5_kernels
+
+test_qwen3_5_kivi_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen3_5_kivi_checkpoint: qwen3_5_512k_kivi8_g128_q4_k_m
+	QWEN35_TEST_KIVI=1 $(PYTHON) -m unittest tests.test_qwen3_5_checkpoint
 
 granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m
 
@@ -2158,8 +2188,9 @@ clean:
 	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -rf $(RWKV7_BUILD_DIR)
-	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
-		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
+	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.8-27b-512k-kivi8-g128 \
+		build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
+		build/test_qwen3_5_video_decode build/test_qwen3_5_positions build/test_qwen3_5_kivi
 	rm -rf build/muse-glimmer-1.5-30b build/muse-glimmer-1.5-30b-kivi8-g128 build/muse_tiny
 	rm -f build/bpe_tokenize_cli build/muse_tokenizer_cli build/test_sampler build/test_generation_limit \
 		build/moirae_quantize $(SAMPLING_STAMP)

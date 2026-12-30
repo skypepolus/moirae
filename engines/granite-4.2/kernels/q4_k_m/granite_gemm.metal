@@ -116,7 +116,7 @@ kernel void qwen_gemv_q4_k_m(
     if (type == 12) {
         device const block_q4_K* row_weights =
             (device const block_q4_K*)(W + ulong(row) * blocks_per_row * 144);
-#if defined(GRANITE_30B_KIVI8_G128)
+#if defined(GRANITE_30B_KIVI8_G128) || defined(Q35_KIVI)
         lane_accum = q4_k_gemv_lane_words(row_weights, x, blocks_per_row, lane);
 #else
         // Each lane owns eight consecutive packed bytes of one group pair: 16

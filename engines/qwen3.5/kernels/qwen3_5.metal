@@ -2,6 +2,8 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+#include "qwen3_5_kivi.metal"
+
 /*
  * Kernels of the Qwen3.5 hybrid engine (Qwen3.8): Gated DeltaNet and gated full attention. The GEMMs, the
  * RMSNorm, SwiGLU and the residual add are the dense engine's. Every kernel takes its sizes in a constant
@@ -450,9 +452,10 @@ static inline float lane_dot(const LaneValues<PL> a, const LaneValues<PL> b) {
  * 485 GB/s over 512K positions. An online softmax in every lane for every position (two exponentials and the
  * rescaling of eight accumulators for each head) read 258 GB/s.
  */
-template <uint G, uint PL>
+template <uint G, uint PL, bool Packed = false>
 static inline void attention_split_body(device float *partials, device const half *q, device const half *k_cache,
-                                        device const half *v_cache, constant SplitParams &p, uint3 group, uint tid,
+                                        device const half *v_cache, device const half *new_keys,
+                                        device const half *new_values, constant SplitParams &p, uint3 group, uint tid,
                                         uint lane, uint sg, threadgroup float *weight, threadgroup float *shared) {
     const uint split = group.x, kv = group.y, token = group.z;
     const uint last = p.first_position + token;
@@ -470,14 +473,46 @@ static inline void attention_split_body(device float *partials, device const hal
         const uint count = min(end - tile, 256u);
         {
             LaneValues<PL> query[G];
+            half4 key_step[(PL + 3) / 4] = {}, key_minimum[(PL + 3) / 4] = {};
+            uint loaded_group = ~0u;
             float top[G];
             for (uint h = 0; h < G; h++) {
                 query[h] = lane_values<PL>(q + ((ulong)token * p.heads + kv * G + h) * p.head_dim + lane * PL, scale);
                 top[h] = SPLIT_NONE;
             }
             for (uint at = sg; at < count; at += 8) {
-                const LaneValues<PL> key =
-                    lane_values<PL>(k_cache + ((ulong)(tile + at) * p.kv_heads + kv) * p.head_dim + lane * PL, 1.0f);
+                LaneValues<PL> key;
+                const uint position = tile + at;
+                if (Packed && position < p.first_position / KIVI_GROUP * KIVI_GROUP) {
+                    const uint dimension = kv * p.head_dim + lane * PL;
+                    device const KiviBlock *blocks =
+                        (device const KiviBlock *)(k_cache + KIVI_GROUP * stride);
+                    device const KiviBlock &block = blocks[
+                        position / KIVI_GROUP * (stride / KIVI_GROUP) + dimension / KIVI_GROUP];
+                    const uint d = dimension % KIVI_GROUP;
+                    if (loaded_group != position / KIVI_GROUP) {
+                        for (uint i = 0; i < PL / 4; ++i) {
+                            const half4 a = *(device const half4 *)(block.affine + d + i * 4);
+                            const half4 b = *(device const half4 *)(block.affine + d + i * 4 + 2);
+                            key_step[i] = half4(a.xz, b.xz);
+                            key_minimum[i] = half4(a.yw, b.yw);
+                        }
+                        loaded_group = position / KIVI_GROUP;
+                    }
+                    for (uint i = 0; i < PL / 4; ++i) {
+                        const half4 codes = half4(*(device const uchar4 *)(
+                            block.codes[position % KIVI_GROUP] + d + i * 4));
+                        key.four[i] = float4(fma(codes, key_step[i], key_minimum[i]));
+                    }
+                } else if (Packed) {
+                    for (uint i = 0; i < PL / 4; ++i)
+                        key.four[i] = float4(q35_kivi_read4<true>(
+                            k_cache, new_keys, p.first_position, tile + at, stride,
+                            kv * p.head_dim + lane * PL + i * 4));
+                } else {
+                    key = lane_values<PL>(
+                        k_cache + ((ulong)(tile + at) * p.kv_heads + kv) * p.head_dim + lane * PL, 1.0f);
+                }
                 for (uint h = 0; h < G; h++) {
                     const float s = simd_sum(lane_dot<PL>(query[h], key));
                     top[h] = max(top[h], s);
@@ -506,18 +541,52 @@ static inline void attention_split_body(device float *partials, device const hal
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
-            device const half *value = v_cache + ((ulong)tile * p.kv_heads + kv) * p.head_dim + tid;
-            uint i = 0;
-            for (; i + 4 <= count; i += 4) {
-                const float4 v4 = float4(float(value[(ulong)i * stride]), float(value[(ulong)(i + 1) * stride]),
-                                         float(value[(ulong)(i + 2) * stride]), float(value[(ulong)(i + 3) * stride]));
-                for (uint h = 0; h < G; h++) {
-                    acc[h] += dot(v4, float4(*(threadgroup const packed_float4 *)(weight + h * 256 + i)));
+            if (Packed && count == 256 && tile % KIVI_GROUP == 0 &&
+                tile + count + KIVI_GROUP <= p.first_position) {
+                const uint dimension = kv * p.head_dim + tid, d = dimension % KIVI_GROUP;
+                device const KiviBlock *blocks =
+                    (device const KiviBlock *)(v_cache + KIVI_GROUP * stride);
+                for (uint part = 0; part < count; part += KIVI_GROUP) {
+                    device const KiviBlock &block = blocks[
+                        (tile + part) / KIVI_GROUP * (stride / KIVI_GROUP) + dimension / KIVI_GROUP];
+                    #pragma unroll(4)
+                    for (uint i = 0; i < KIVI_GROUP; i += 4) {
+                        const half4 a = *(device const half4 *)(block.affine + i);
+                        const half4 b = *(device const half4 *)(block.affine + i + 2);
+                        const half4 codes = half4(block.codes[i][d], block.codes[i + 1][d],
+                                                  block.codes[i + 2][d], block.codes[i + 3][d]);
+                        const float4 v4 = float4(fma(codes, half4(a.xz, b.xz), half4(a.yw, b.yw)));
+                        #pragma unroll
+                        for (uint h = 0; h < G; ++h)
+                            acc[h] += dot(v4, float4(*(threadgroup const packed_float4 *)(
+                                weight + h * 256 + part + i)));
+                    }
                 }
-            }
-            for (; i < count; i++) {
-                const float v = float(value[(ulong)i * stride]);
-                for (uint h = 0; h < G; h++) acc[h] += v * weight[h * 256 + i];
+            } else {
+                device const half *value = v_cache + ((ulong)tile * p.kv_heads + kv) * p.head_dim + tid;
+                uint i = 0;
+                for (; i + 4 <= count; i += 4) {
+                    float4 v4;
+                    if (Packed) {
+                        v4 = float4(
+                            q35_kivi_value(v_cache, new_values, p.first_position, tile + i, stride, kv * p.head_dim + tid),
+                            q35_kivi_value(v_cache, new_values, p.first_position, tile + i + 1, stride, kv * p.head_dim + tid),
+                            q35_kivi_value(v_cache, new_values, p.first_position, tile + i + 2, stride, kv * p.head_dim + tid),
+                            q35_kivi_value(v_cache, new_values, p.first_position, tile + i + 3, stride, kv * p.head_dim + tid));
+                    } else {
+                        v4 = float4(float(value[(ulong)i * stride]), float(value[(ulong)(i + 1) * stride]),
+                                    float(value[(ulong)(i + 2) * stride]), float(value[(ulong)(i + 3) * stride]));
+                    }
+                    for (uint h = 0; h < G; h++) {
+                        acc[h] += dot(v4, float4(*(threadgroup const packed_float4 *)(weight + h * 256 + i)));
+                    }
+                }
+                for (; i < count; i++) {
+                    const float v = Packed ? q35_kivi_value(
+                        v_cache, new_values, p.first_position, tile + i, stride, kv * p.head_dim + tid)
+                        : float(value[(ulong)i * stride]);
+                    for (uint h = 0; h < G; h++) acc[h] += v * weight[h * 256 + i];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup); /* the next tile writes its scores */
@@ -549,12 +618,24 @@ static inline void attention_split_body(device float *partials, device const hal
         uint3 local [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                \
         uint sg [[simdgroup_index_in_threadgroup]]) {                                                            \
         threadgroup float weight[G * 256], shared[8 * G];                                                        \
-        attention_split_body<G, PL>(partials, q, k_cache, v_cache, p, group, local.x, lane, sg, weight, shared); \
+        attention_split_body<G, PL>(partials, q, k_cache, v_cache, k_cache, v_cache, p, group, local.x, lane, sg, weight, shared); \
     }
 
 ATTENTION_SPLIT_KERNEL(6, 8)  /* Qwen3.8-27B: 24 query heads on 4 key-value heads of 256 */
 ATTENTION_SPLIT_KERNEL(2, 2)  /* the kernel tests' small dimensions (head size 64) */
 ATTENTION_SPLIT_KERNEL(2, 1)  /* the tiny model */
+
+kernel void q35_kivi_split(
+    device float *partials [[buffer(0)]], device const half *q [[buffer(1)]],
+    device const half *keys [[buffer(2)]], device const half *values [[buffer(3)]],
+    device const half *new_keys [[buffer(4)]], device const half *new_values [[buffer(5)]],
+    constant SplitParams &p [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float weight[6 * 256], shared[8 * 6];
+    attention_split_body<6, 8, true>(
+        partials, q, keys, values, new_keys, new_values, p, group, tid, lane, sg, weight, shared);
+}
 
 /*
  * out = the sum of the ranges' accumulators weighted by exp(m - max m), over the sum of their l likewise, times
@@ -621,9 +702,10 @@ kernel void q35_attention_merge(device half *out [[buffer(0)]], device const flo
 #endif
 #define FLASH_QUERIES (FLASH_SIMDS * 8u)
 
-template <uint HD, uint DSPLIT>
+template <uint HD, uint DSPLIT, bool Packed = false>
 static inline void attention_flash_body(device half *out, device const half *q, device const half *k_cache,
-                                        device const half *v_cache, device const half *gate, constant AttnParams &p,
+                                        device const half *v_cache, device const half *gate,
+                                        device const half *new_keys, device const half *new_values, constant AttnParams &p,
                                         uint2 group, uint tid, uint simd, uint lane, threadgroup half *kv,
                                         threadgroup float *scores, threadgroup half *weights,
                                         threadgroup float *diagonals) {
@@ -670,14 +752,19 @@ static inline void attention_flash_body(device half *out, device const half *q, 
         for (uint i = tid; i < FLASH_KEYS * DB; i += FLASH_SIMDS * 32) {
             const uint key = i / DB, chunk = i % DB, at = first + key;
             uint4 k = uint4(0);
-            if (at <= block_last) k = *(device const uint4 *)(k_cache + at * cache_stride + kv_head * HD + chunk * 8);
+            if (at <= block_last)
+                k = Packed ? q35_kivi_read8<true>(
+                    k_cache, new_keys, p.first_position, at, (uint)cache_stride, kv_head * HD + chunk * 8)
+                    : *(device const uint4 *)(k_cache + at * cache_stride + kv_head * HD + chunk * 8);
             *(threadgroup uint4 *)(keys + key * LD + chunk * 8) = k;
         }
         for (uint i = tid; i < FLASH_KEYS * ODB; i += FLASH_SIMDS * 32) {
             const uint key = i / ODB, chunk = i % ODB, at = first + key;
             uint4 v = uint4(0);
             if (at <= block_last)
-                v = *(device const uint4 *)(v_cache + at * cache_stride + kv_head * HD + dpart * OHD + chunk * 8);
+                v = Packed ? q35_kivi_read8<false>(
+                    v_cache, new_values, p.first_position, at, (uint)cache_stride, kv_head * HD + dpart * OHD + chunk * 8)
+                    : *(device const uint4 *)(v_cache + at * cache_stride + kv_head * HD + dpart * OHD + chunk * 8);
             *(threadgroup uint4 *)(values + key * LDV + chunk * 8) = v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -772,10 +859,25 @@ static inline void attention_flash_body(device half *out, device const half *q, 
         threadgroup float scores[FLASH_SIMDS * 8 * FLASH_KEYS];                                                  \
         threadgroup half weights[FLASH_SIMDS * 8 * FLASH_KEYS];                                                  \
         threadgroup float diagonals[FLASH_SIMDS * 64];                                                           \
-        attention_flash_body<HD, DSPLIT>(out, q, k_cache, v_cache, gate, p, group, tid, simd, lane, kv, scores,  \
+        attention_flash_body<HD, DSPLIT>(out, q, k_cache, v_cache, gate, k_cache, v_cache, p, group, tid, simd, lane, kv, scores,  \
                                          weights, diagonals);                                                    \
     }
 
 ATTENTION_FLASH_KERNEL(256, 2) /* Qwen3.8-27B */
 ATTENTION_FLASH_KERNEL(64, 1)  /* the kernel tests' small dimensions */
 ATTENTION_FLASH_KERNEL(32, 1)  /* the tiny model */
+
+kernel void q35_kivi_flash(
+    device half *out [[buffer(0)]], device const half *q [[buffer(1)]],
+    device const half *keys [[buffer(2)]], device const half *values [[buffer(3)]],
+    device const half *gate [[buffer(4)]], device const half *new_keys [[buffer(5)]],
+    device const half *new_values [[buffer(6)]], constant AttnParams &p [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half kv[FLASH_KV_HALVES(256, 2)] __attribute__((aligned(16)));
+    threadgroup float scores[FLASH_SIMDS * 8 * FLASH_KEYS];
+    threadgroup half weights[FLASH_SIMDS * 8 * FLASH_KEYS];
+    threadgroup float diagonals[FLASH_SIMDS * 64];
+    attention_flash_body<256, 2, true>(
+        out, q, keys, values, gate, new_keys, new_values, p, group, tid, simd, lane, kv, scores, weights, diagonals);
+}
