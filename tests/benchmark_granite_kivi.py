@@ -45,12 +45,14 @@ def weight_bytes():
     return sum(sizes.values()) + embedding // 100352
 
 
-def cache_bytes(previous, kivi):
-    if not kivi:
-        return 64 * 1024 * 4 * previous
+def kivi_cache_bytes(previous, layers, width):
     tails = previous % 128 + min(previous, 128)
-    codes = (2 * previous - tails) * 64 * 1024
-    return codes + (codes // 128) * 4 + tails * 64 * 1024 * 2
+    codes = (2 * previous - tails) * layers * width
+    return codes + (codes // 128) * 4 + tails * layers * width * 2
+
+
+def cache_bytes(previous, kivi):
+    return kivi_cache_bytes(previous, 64, 1024) if kivi else 64 * 1024 * 4 * previous
 
 
 def thermal_pressure():

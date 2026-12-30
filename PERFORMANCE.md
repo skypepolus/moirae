@@ -135,6 +135,28 @@ In a separate prototype with 330,220 synthetic history positions, the 13
 global attention layers alone took 32.133 ms before the range change and
 29.572 ms after. This was not a full-model decode measurement at 330K.
 
+#### Cooled 32K KIVI bandwidth target
+
+The later [three-engine comparison](../KIVI-8BIT.md#cooled-32k-bandwidth-benchmark)
+uses exactly 32,768 tokens before decode, 96 normal-sampling tokens with
+seed 21, private checkpoint clones and at least 60 seconds of cooling.
+It counts active tensor payload and live cache/state reads in decimal GB/s,
+not the backends' historical file-size/GiB estimates. Its 75% target is
+460.5 GB/s; this is not a sustained-throughput or hardware-counter claim.
+
+The three-run medians were Granite 81.67% (501.45 GB/s), Muse 76.17%
+(467.69 GB/s) and Qwen 75.00% (460.52 GB/s). Qwen's 74.98-75.07% range
+crossed the threshold, so its nominal pass is borderline rather than a
+robust performance floor. All measured 96-token output hashes matched
+the corresponding preserved baseline.
+
+Muse now uses a matrix-unit global decode path from 8K positions, with
+FP32 softmax and accumulation and high/low half probability components.
+The existing scalar path remains for short contexts and multi-token work.
+Qwen KIVI caches temporal-group K scales, vectorizes and unrolls packed V
+reconstruction, and enables the already-tested word-wise Q4_K weight path.
+Neither change alters the cache or checkpoint format.
+
 ### RWKV-7 1.5B recurrent Metal decoder
 
 The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with
