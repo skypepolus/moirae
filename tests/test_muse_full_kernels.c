@@ -148,7 +148,49 @@ static int check_kivi(void *q, void *gate, void *reference, void *actual) {
                 }
             }
         }
+        SplitParams decode = {MUSE_HEADS, MUSE_KV_HEADS, MUSE_HEAD_DIM, end, 1,
+                              (end + 1 + 255) / 256, 256, 0};
+        custom("muse_kivi_decode_mma",
+               (MetalBinding[]){{partials, 0}, {q, 0}, {keys, 0}, {values, 0},
+                                {raw_k, end * ROW}, {raw_v, end * ROW}},
+               6, &decode, sizeof decode, (uint32_t[]){decode.splits, MUSE_KV_HEADS, 1},
+               (uint32_t[]){128, 1, 1});
+        metal_barrier();
+        custom("muse_attention_merge", (MetalBinding[]){{actual, 0}, {partials, 0}, {gate, 0}},
+               3, &decode, sizeof decode, (uint32_t[]){1, MUSE_HEADS, 1}, (uint32_t[]){256, 1, 1});
+        metal_commit_and_wait();
+        const uint16_t *matrix = metal_buffer_contents(actual), *dense = metal_buffer_contents(reference);
+        for (unsigned j = 0; j < MUSE_Q_WIDTH; ++j) {
+            float difference = half_to_float(matrix[j]) - half_to_float(dense[j]);
+            if (!isfinite(difference) || fabsf(difference) > 0.001f) {
+                fprintf(stderr, "Muse KIVI matrix prior=%u output[%u] difference %g\n", end, j, difference);
+                return 1;
+            }
+        }
         prior = end;
+    }
+
+    SplitParams global = {MUSE_HEADS, MUSE_KV_HEADS, MUSE_HEAD_DIM, ROWS, 1,
+                          (ROWS + 1 + 255) / 256, 256, 0};
+    for (unsigned queries = 8; queries <= 16; queries *= 2) {
+        void *out = queries == 8 ? actual : reference;
+        memset(metal_buffer_contents(partials), 0xff, partial_bytes);
+        custom(queries == 8 ? "muse_kivi_split_8" : "muse_kivi_split",
+               (MetalBinding[]){{partials, 0}, {q, 0}, {keys, 0}, {values, 0},
+                                {raw_k, ROWS * ROW}, {raw_v, ROWS * ROW}},
+               6, &global, sizeof global, (uint32_t[]){global.splits, MUSE_HEADS / queries, 1},
+               (uint32_t[]){256, 1, 1});
+        metal_barrier();
+        custom("muse_attention_merge", (MetalBinding[]){{out, 0}, {partials, 0}, {gate, 0}},
+               3, &global, sizeof global, (uint32_t[]){1, MUSE_HEADS, 1}, (uint32_t[]){256, 1, 1});
+        metal_commit_and_wait();
+    }
+    const uint16_t *packed_split = metal_buffer_contents(actual), *packed_full = metal_buffer_contents(reference);
+    for (unsigned i = 0; i < MUSE_Q_WIDTH; ++i) {
+        if (packed_split[i] != packed_full[i]) {
+            fprintf(stderr, "Muse KIVI head split changed output[%u]\n", i);
+            return 1;
+        }
     }
 
     /* Both eight-head groups must read the same wrapped KV ring and
@@ -192,21 +234,26 @@ static int check_kivi(void *q, void *gate, void *reference, void *actual) {
     const unsigned ranges = MUSE_KIVI_GLOBAL_DECODE_RANGES;
     SplitParams s = {MUSE_HEADS, MUSE_KV_HEADS, MUSE_HEAD_DIM, limit - 1, 1, ranges, limit / ranges, 0};
     MetalBinding nk = {raw_k, 255 * ROW}, nv = {raw_v, 255 * ROW};
-    custom("muse_kivi_split", (MetalBinding[]){{partials, 0}, {q, 0}, {keys, 0}, {values, 0}, nk, nv},
-           6, &s, sizeof s, (uint32_t[]){ranges, MUSE_KV_HEADS, 1}, (uint32_t[]){256, 1, 1});
-    metal_barrier();
-    custom("muse_attention_merge", (MetalBinding[]){{actual, 0}, {partials, 0}, {gate, 0}},
-           3, &s, sizeof s, (uint32_t[]){1, MUSE_HEADS, 1}, (uint32_t[]){256, 1, 1});
-    metal_barrier();
-    append_packed(keys, values, nk, nv, limit - 1, 1);
-    metal_commit_and_wait();
-    const uint16_t *last = metal_buffer_contents(actual);
-    for (unsigned i = 0; i < MUSE_Q_WIDTH; ++i) {
-        if (last[i] != half_value(0.5f)) {
-            fprintf(stderr, "Muse KIVI final position output[%u] = %g\n", i, half_to_float(last[i]));
-            return 1;
+    for (int matrix = 0; matrix <= 1; ++matrix) {
+        custom(matrix ? "muse_kivi_decode_mma" : "muse_kivi_split",
+               (MetalBinding[]){{partials, 0}, {q, 0}, {keys, 0}, {values, 0}, nk, nv},
+               6, &s, sizeof s, (uint32_t[]){ranges, MUSE_KV_HEADS, 1},
+               (uint32_t[]){matrix ? 128u : 256u, 1, 1});
+        metal_barrier();
+        custom("muse_attention_merge", (MetalBinding[]){{actual, 0}, {partials, 0}, {gate, 0}},
+               3, &s, sizeof s, (uint32_t[]){1, MUSE_HEADS, 1}, (uint32_t[]){256, 1, 1});
+        metal_commit_and_wait();
+        const uint16_t *last = metal_buffer_contents(actual);
+        for (unsigned i = 0; i < MUSE_Q_WIDTH; ++i) {
+            if (last[i] != half_value(0.5f)) {
+                fprintf(stderr, "Muse KIVI final position matrix=%d output[%u] = %g\n",
+                        matrix, i, half_to_float(last[i]));
+                return 1;
+            }
         }
     }
+    append_packed(keys, values, nk, nv, limit - 1, 1);
+    metal_commit_and_wait();
     puts("Muse KIVI G128: local decode, split, flash, group rollover and final context position passed");
     return 0;
 }

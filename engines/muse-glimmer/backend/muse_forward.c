@@ -372,12 +372,15 @@ static void gated_attention(
 
     const uint32_t length = kv_start + tokens;
     if (tokens <= MUSE_SPLIT_MAX_TOKENS) {
+        const int matrix_decode = packed && tokens == 1 && length >= 8192;
         uint32_t queries = MUSE_HEADS / MUSE_KV_HEADS;
         uint32_t ranges = MUSE_SPLIT_BATCH_RANGES;
 #ifdef MUSE_KIVI
         if (tokens == 1) {
-            if (packed) ranges = MUSE_KIVI_GLOBAL_DECODE_RANGES;
-            else queries = MUSE_KIVI_LOCAL_DECODE_QUERIES;
+            if (packed) {
+                ranges = MUSE_KIVI_GLOBAL_DECODE_RANGES;
+                if (!matrix_decode) queries = MUSE_KIVI_GLOBAL_DECODE_QUERIES;
+            } else queries = MUSE_KIVI_LOCAL_DECODE_QUERIES;
         }
 #endif
         const uint32_t attended = window && length > window ? window : length;
@@ -399,14 +402,15 @@ static void gated_attention(
             kernel, sizeof kernel, "muse_attention_split_%u_%u",
             queries, MUSE_HEAD_DIM / 32);
         custom(
-            packed ? "muse_kivi_split" : kernel,
+            matrix_decode ? "muse_kivi_decode_mma" :
+                packed ? (tokens == 1 ? "muse_kivi_split_8" : "muse_kivi_split") : kernel,
             (MetalBinding[]){
                 {forward->partials, 0}, {forward->q, 0},
                 keys, values,
                 {forward->k, 0}, {forward->v_raw, 0},
             },
             6, &split, sizeof split, split.splits, MUSE_HEADS / queries, tokens,
-            256, 1, 1);
+            matrix_decode ? 128 : 256, 1, 1);
         metal_barrier();
         custom(
             "muse_attention_merge",
