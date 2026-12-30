@@ -122,6 +122,11 @@ static SubmitResult submit_prompt(const InputModel* model, uint64_t session_id,
     /* ChatML without a default system message, as in the model's chat template. */
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_KANANA, prompt);
+#elif MOIRAE_GEMMA_CHAT_TEMPLATE
+    /* Gemma 4 canonical template, thinking off: BOS, user turn, model turn
+     * opening with an empty thought channel. */
+    int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
+            MOIRAE_CHAT_TEMPLATE_GEMMA, prompt);
 #elif MOIRAE_DEEPSEEK_V2_CHAT_TEMPLATE
     int formatted_prompt_len = snprintf(formatted_prompt, formatted_capacity,
             MOIRAE_CHAT_TEMPLATE_DEEPSEEK_V2, prompt);
@@ -263,8 +268,11 @@ static int qwen_open(InputModel* model) {
     char moirae_root[4096];
     if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     char vocab_path[4096];
+#ifndef MOIRAE_VOCAB_AOT_FILE
+#define MOIRAE_VOCAB_AOT_FILE "qwen_vocab_aot.bin"
+#endif
     int length = snprintf(vocab_path, sizeof(vocab_path),
-                          "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", moirae_root);
+                          "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/" MOIRAE_VOCAB_AOT_FILE, moirae_root);
     if (length < 0 || (size_t)length >= sizeof(vocab_path)) {
         fprintf(stderr, "[Input Frontend] AOT vocabulary path is too long.\n");
         return 1;

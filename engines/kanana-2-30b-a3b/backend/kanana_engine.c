@@ -26,6 +26,7 @@
 #include "moirae_sampler.h"
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 
 int prepare_temp_kv_cache_path(uint64_t, char *, size_t);
 void *create_temp_kv_cache(const char *, size_t, int *);
@@ -186,7 +187,8 @@ static void weight_gemm(void *weights, void *stage, void *c, uint64_t c_offset, 
 #define WGEMM(c, a, weight, m, n, k) weight_gemm(W, b->stage, c, 0, a, 0, weight, m, n, k)
 
 /* Runs all layers for m prompt tokens starting at history position `position`. */
-static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position) {
+static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t position,
+                         PrefillProgress *progress) {
     Batch *b = &s->b;
     const KananaWeights *w = s->model;
     void *W = s->weights;
@@ -252,6 +254,7 @@ static int prefill_chunk(State *s, const uint32_t *tokens, uint32_t m, uint64_t 
         /* One readback per MoE layer per chunk: group the routed (token, expert)
          * pairs by expert so each expert runs as a single GEMM. */
         kanana_metal_wait();
+        if (prefill_layer(progress, layer)) return -1;
         const uint16_t *ids = kanana_metal_contents(b->expert_ids);
         uint32_t *pair_token = kanana_metal_contents(b->pair_token);
         uint32_t *pair_position = kanana_metal_contents(b->pair_position);
@@ -482,12 +485,15 @@ int main(int argc, char **argv) {
         struct timespec generation_start, first_token_time, generation_end;
         uint64_t prompt_tokens = end - processed;
         clock_gettime(CLOCK_MONOTONIC, &generation_start);
+        PrefillProgress progress = prefill_begin(output_path, &frame, prompt_tokens, KANANA_LAYERS);
         int batch_failed = 0;
         while (s.batched && end - processed >= 2 && !batch_failed) {
             uint32_t m = end - processed < chunk_limit ? (uint32_t)(end - processed) : chunk_limit;
             while (m > 1 && (uint64_t)m * (sequence + m) > BATCH_SCORE_BUDGET) m /= 2;
             if (m < 2) break;
-            if (prefill_chunk(&s, &session.tokens[processed], m, sequence) != 0) {
+            progress.first = prompt_tokens - (end - processed);
+            progress.count = m;
+            if (prefill_chunk(&s, &session.tokens[processed], m, sequence, &progress) != 0) {
                 fprintf(stderr, "[Kanana-2] Batched prefill failed; session state is invalid.\n");
                 batch_failed = 1;
                 break;
@@ -498,20 +504,24 @@ int main(int argc, char **argv) {
                        (uint16_t *)kanana_metal_contents(s.b.hidden) + (size_t)(m - 1) * 2048,
                        2048 * sizeof(uint16_t));
         }
-        if (batch_failed) {
-            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
-            atomic_store(&session.metadata->owner, qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0));
-            result = 1;
-            continue;
-        }
-        for (; processed < end; ++processed, ++sequence) {
+        for (; !batch_failed && processed < end; ++processed, ++sequence) {
             *(uint32_t *)kanana_metal_contents(s.token) = session.tokens[processed];
             dump_tensor(&s, "token", UINT32_MAX, s.token, 1, sizeof(uint32_t));
             embed_token(&s, session.tokens[processed]);
             dump_tensor(&s, "embedding", UINT32_MAX, s.hidden, 2048, sizeof(uint16_t));
             forward(&s, sequence);
+            if ((sequence & 7) == 7) {
+                kanana_metal_wait();
+                if (prefill_report(&progress, prompt_tokens - (end - processed - 1))) batch_failed = 1;
+            }
         }
-        uint32_t generated = 0, limit = 0, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = batch_failed ? 0 : next_token(&s);
+        if (batch_failed || prefill_report(&progress, prompt_tokens)) {
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            atomic_store(&session.metadata->owner, qwen_session_owner_value(QWEN_SESSION_OWNER_NONE, 0));
+            result = 1;
+            continue;
+        }
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
         if (moirae_parse_generation_limit(limit_env, &limit) != 0) {

@@ -4,6 +4,7 @@
 #include "rwkv7_protocol.h"
 #include "rwkv7_session.h"
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 
 #include <signal.h>
 #include <stdatomic.h>
@@ -210,15 +211,23 @@ int main(int argc, char **argv) {
         }
         uint32_t next = 0;
         int have_next = 0;
-        /* The whole prompt in batches; only the last token's logits are needed. */
         if (processed < end) {
-            if (rwkv7_model_prefill(
-                    model, state, session.tokens + processed,
-                    (size_t)(end - processed), logits
-                ) != 0) {
-                result = 1;
-            } else {
-                processed = end;
+            PrefillProgress progress = prefill_begin(output_path, &frame, end - processed, 1);
+            while (processed < end) {
+                size_t rows = end - processed;
+                if (rows > RWKV7_FORWARD_BATCH) rows = RWKV7_FORWARD_BATCH;
+                if (rwkv7_model_prefill(model, state, session.tokens + processed, rows,
+                                        processed + rows == end ? logits : NULL) != 0) {
+                    result = 1;
+                    break;
+                }
+                processed += rows;
+                if (prefill_report(&progress, progress.total - (end - processed))) {
+                    result = 1;
+                    break;
+                }
+            }
+            if (!result) {
                 next = greedy(logits, config->vocab_size);
                 have_next = 1;
             }

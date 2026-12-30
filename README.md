@@ -43,7 +43,7 @@ To pursue high memory bandwidth utilization and low latency, this project adopts
 
 * **Primary System**: Apple Silicon M5 Max (128 GB Unified Memory, 8 TB SSD)
 
-* **Current Targets**: the 20 generation profiles listed under [Supported models](#supported-models)
+* **Current Targets**: the generation profiles listed under [Supported models](#supported-models)
 
 * **Virtual Memory Page Size**: 16 KB (`sysconf(_SC_PAGESIZE)`)
 
@@ -153,8 +153,10 @@ all five native greedy oracle cases.
 | RWKV-7 1.5B (2026-08-05) | recurrent Goose state | `rwkv7` | `rwkv7_all` | FP16, Q8_0 | 16K |
 | Qwen3.8-27B | Gated DeltaNet + gated attention (Qwen3.5 architecture), pictures and videos | `qwen3.5` | `qwen3_5_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Qwen3.8-27B YaRN 512K | the same engine with static YaRN factor 2, reusing Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_q4_k_m` | Q4_K_M | 512K |
+| Qwen3.8-27B YaRN 512K KIVI-8 G128 | experimental packed full-attention K/V; unchanged DeltaNet and shared Qwen3.8 assets | `qwen3.5` | `qwen3_5_512k_kivi8_g128_q4_k_m` | Q4_K_M | 512K active; 256K managed compaction |
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
+| Muse Glimmer 1.5 30B KIVI-8 G128 | packed global K/V, FP16 sliding attention; same multimodal assets | `muse-glimmer` | `muse_kivi8_g128_q4_k` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -178,7 +180,7 @@ Run
 `make test_muse_forward` for split-K/flash attention and prompt-scoped visual
 feature lifetime.
 
-The backend retains FP16 K/V for both cache classes: the 13 global layers
+The ordinary backend retains FP16 K/V for both cache classes: the 13 global layers
 grow to 1M positions and the 39 local layers remain 2,048-position rings.
 The GGUF interleaves Q/K projection rows within a head. Local text attention
 rotates adjacent pairs; global attention does not rotate. The vision tower
@@ -186,7 +188,7 @@ restores split halves before the shared vision RoPE and packs each 2x2 merge
 in channel-major order. Update the backend, both Metal libraries and the
 [Ananke projector](../ananke/README.md) together.
 
-Muse restarts from a persistent checkpoint by default. The 13 global K/V
+Muse restarts from a persistent checkpoint by default. In the ordinary profile the 13 global K/V
 blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
 names the covered history and holds an immutable snapshot of the 39
 2,048-position sliding rings. The latter is important because a later turn
@@ -199,10 +201,9 @@ mismatch is not fatal; the session history is replayed as before.
 A checkpoint is written after a completed reply when at least 8,192 tokens
 have passed since the last one and on a clean stop after 256 new tokens.
 `MOIRAE_MUSE_CHECKPOINT=0` disables it, and
-`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During a resume that
-needs replay, the output transport reports bounded `current/total` token
-progress; Moirai displays it without putting progress into the assistant's
-answer and resets its inactivity deadline on each frame. The persistent
+`MOIRAE_HISTORY_CHECKPOINT_TOKENS` changes the interval. During replay and
+long prefills, both Muse profiles report completed layer work within each
+batch without changing attention chunk boundaries. The persistent
 files participate in the ordinary 32 GiB `MOIRAE_KV_CACHE_LIMIT_BYTES` LRU
 policy. `make test_muse_checkpoint` compares an uninterrupted greedy history
 with clean and killed restarts, and exercises an invalid-marker full replay.
@@ -217,7 +218,7 @@ headroom that remains.
 installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
 `~/.moirae`). It uses temporary sessions and the [captured HF
 references](tests/fixtures/muse/), not a second copy of the model. Run
-`make muse_all` afterwards to restore normal sampling.
+`make muse_all` afterwards to restore normal sampling in the ordinary profile.
 
 - The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
   EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
@@ -237,6 +238,47 @@ references](tests/fixtures/muse/), not a second copy of the model. Run
   BF16 model. Generation used eager attention, FP16 text and KV, FP32 vision,
   cached argmax and no dynamic date. The video uses source frames 0, 15, 31
   and 47 at 24 fps.
+
+#### Muse KIVI-8 G128
+
+`make muse_kivi8_g128_q4_k` builds the experimental profile under
+`build/muse-glimmer-1.5-30b-kivi8-g128/q4_k/`. The gateway ID is
+`muse-glimmer-1.5-30b-kivi8-g128-q4_k`. It has its own session tools, backend
+and Metal libraries but reads the ordinary Muse Q4_K text, vocabulary and
+vision assets. No additional model conversion is needed. Both profiles keep
+1,048,576 active positions and compact managed conversations at 524,288.
+Use the same profile for a session and its forks.
+
+Only the 13 global layers use KIVI. Keys are quantized after per-head
+normalization, one channel over 128 positions at a time. Values are quantized
+per position across each head's 128 channels. Incomplete key groups and the
+newest 128 values stay FP16. Split and flash attention read packed history
+directly, retaining Muse's scaling and sigmoid output gate. Each incoming
+chunk attends to its own FP16 rows before packing, so earlier chunks can be
+quantized without staging the full prompt. The 39 local layers keep their
+FP16 sliding windows and rotary positions.
+
+Each KV head still serves 16 query heads. For single-token decode, this
+profile splits those queries into two groups of eight in local layers.
+Global layers keep all 16 together and split the history into up to 256
+ranges instead of 128. Both use the existing scratch buffer. The Q4_K
+matrix-vector kernel unpacks weights a word at a time. The default
+FP16-cache profile and both checkpoint formats are unchanged.
+
+The full K/V reservation falls from **13.08 to 6.78 GiB**, including the
+78 MiB local rings. This is not an RSS estimate. The compact checkpoint is
+separate from the live GPU buffer. `attention.kv` starts with `MUSKV801` and
+stores only sealed blocks. `mamba.state` covers the packed prefix, the token
+history and a snapshot of all mutable rings and the partial V block. A restart
+verifies that prefix, ignoring any unfinished append beyond the marker. The
+format is not interchangeable with ordinary Muse. See [measurements and
+limitations](PERFORMANCE.md#muse-glimmer-15-kivi-8-g128).
+
+```sh
+make test_muse_kivi                         # both Metal paths, no model assets
+make MUSE_KIVI8_G128=1 test_muse_checkpoint test_muse_oracle
+make muse_kivi8_g128_q4_k                  # restore normal sampling after greedy tests
+```
 
 Reference coverage differs by model and is documented in each section.
 `make test_all_oracles` runs the entries in `tests/test_greedy_oracle.py`'s
@@ -590,6 +632,13 @@ characters, so a program can drive a session through pipes;
   reading a reply in a terminal they are coloured text instead (`--color`
   forces it, `--no-color` prevents it); programs, the gateways included, always
   use `--no-color` and the GS form.
+- **Progress.** Before STX the frontend can send `SO current/total SUB`
+  (history replay) or `SI current/total SUB` (prompt prefill). Counts are
+  token-equivalents of completed work, updated about once per second at
+  GPU completion boundaries. They are neither generated text nor durable
+  checkpoint offsets. The gateway can recognize a fresh prompt containing
+  an earlier conversation as replay. Increasing counts keep the gateway's
+  10-second inactivity timer alive even on a long wait for the first token.
 - **Text.** `RS text SUB` is UTF-8 text; bytes that are not text are
   `US \xXX SUB`. `--raw` on the input frontend sends the whole prompt without
   the chat template and allows `GS name SUB` and `US digits SUB`. The output
@@ -1276,6 +1325,23 @@ worst-case mapped weight/cache/buffer use in Q4_K_M. Qwen3.8's published note
 warns that static YaRN remains active for short requests too, so the ordinary
 256K non-YaRN profile remains the default.
 
+The experimental `qwen3_5_512k_kivi8_g128_q4_k_m` target keeps the same
+YaRN settings and 512K limit but compresses only the 16 full-attention
+layers' K/V. It reserves 16.5078125 GiB including 8 MiB of FP16 tails,
+48.4% less K/V than the ordinary 512K profile; DeltaNet state is unchanged.
+Its binaries and session tools live under
+`build/qwen3.8-27b-512k-kivi8-g128/q4_k_m/`, sharing ordinary Qwen3.8
+weights, vocabulary and vision assets. Gateway discovery exposes
+`qwen3.8-27b-512k-kivi8-g128-q4_k_m` after the FP16-cache profile, with
+the same 262,144-token managed compaction threshold.
+The initial 96-token M5 Max comparison at 8.7K and 34.8K matched token IDs
+and early-fact recall but decoded 3.2% and 7.4% slower than FP16 K/V.
+Subsequent KIVI-only tuning uses
+[exact, cooled 32K runs](../KIVI-8BIT.md#cooled-32k-bandwidth-benchmark);
+it is not a new paired FP16 comparison. Full-model 512K quality is not
+validated. See [the KIVI guide](../KIVI-8BIT.md#qwen38-27b-yarn-512k)
+for layout, measurements and reproducible commands.
+
 The FP16 file is 53.8 GB, Q4_K_M 16.3 GB and the vision tower 0.9 GB. The language model, the vision tower and the
 tokenizer are the three files the engine reads; the checkpoint's multi-token-prediction head (`mtp.*`) is not used.
 Without downloading the 54 GB checkpoint first, `../ananke/build/ananke-aot-install qwen3.8-27b
@@ -1308,7 +1374,7 @@ tokenizer and vision assets. Its managed conversation configuration has a
 turns/tool continuations checkpoint at the next safe boundary once usage reaches
 262,144 tokens.
 
-**Checkpoints of a Qwen3.8 session.** A restarted backend used to read the whole history again: 65 s for 22,000
+**FP16-cache checkpoints of a Qwen3.8 session.** A restarted backend used to read the whole history again: 65 s for 22,000
 tokens, about 8 minutes near 64K. Now it keeps what it would rebuild. The KV cache of the attention layers is
 `<session>/attention.kv` (64 KiB a token, the file is sparse), and the state of the Gated DeltaNet layers (151 MB, however
 long the conversation) is written to `<session>/mamba.state`, the file and header (`include/mamba_checkpoint.h`) that the
@@ -1324,11 +1390,22 @@ unchanged (a SHA-256 over it), and otherwise reads the history again as before. 
 checkpoint, and a checkpoint of 22,068 tokens took 0.18 s to write; the history after a restart that was killed
 before every turn equals that of one backend that served the whole conversation (`make test_qwen3_5_checkpoint`).
 
+The KIVI profile instead appends sealed packed groups to `attention.kv`
+(`Q35KV801`) and saves the mutable FP16 tails and partial V block with the
+recurrent state in `mamba.state`. Both files are required for checkpoint
+resume and copy-on-write forks. Their digest includes packed and recurrent
+state; corruption falls back to replay. Switching between FP16 and KIVI
+profiles cannot reuse the other format's engine checkpoint.
+`make test_qwen3_5_kivi_checkpoint` checks cold resume, rollback and APFS
+fork isolation with the installed Q4_K_M weights.
+
 For a prompt a coordinator may reject after generation (currently client-owned
 tool output), the Qwen and Muse input frontends also accept
 `--rollback-checkpoint`. The backend copies the state needed to restore the
 pre-prompt position: about 150 MB of Qwen recurrent state, cursor and sampler
-state, or 78 MB of Muse sliding-attention rings and sampler state. The model's
+state, or up to 78 MiB of Muse sliding-attention rings and sampler state.
+Qwen and Muse KIVI also snapshot the global tails and partial packed V blocks
+(up to another 10.0625 MiB and 2.05 MiB respectively) and the incremental checkpoint digest. The model's
 `*_shutdown --session-id ID --rollback-to OFFSET` tool sends a rollback
 datagram: the backend restores the in-process checkpoint, truncates generated
 history to `OFFSET`, and stays active. Muse also rewrites a later persisted

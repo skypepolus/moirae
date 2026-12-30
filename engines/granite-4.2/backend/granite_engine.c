@@ -5,6 +5,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 #include "metal_bridge.h"
 #include "moirae_generation_limit.h"
 #include "moirae_memory.h"
@@ -519,7 +520,7 @@ static void forward_transformer_layers_batched(QwenForwardState* s, uint32_t M,
 /* Process all chunks of a layer before packing it. This preserves FP16
  * attention within the prompt without retaining a dense cache for every layer. */
 static uint32_t kivi_prefill(QwenForwardState *s, const uint32_t *ids, uint32_t count,
-                             uint32_t prior, uint64_t position, uint32_t limit) {
+                             uint32_t prior, uint64_t position, uint32_t limit, PrefillProgress *progress) {
     memcpy(metal_buffer_contents(s->prompt_ids_buf), ids, (size_t)count * sizeof(*ids));
     const TensorRef *embedding = &s->model_weights->token_embd;
     uint32_t rows = 0;
@@ -539,10 +540,18 @@ static uint32_t kivi_prefill(QwenForwardState *s, const uint32_t *ids, uint32_t 
             if (count > limit && layer + 1 < GRANITE_LAYERS)
                 granite_kivi_transfer(s->prompt_states, at, rows, s->batched_hidden, s->batched_norm, 1);
             /* Bound the command buffer even for a very long prompt or a tiny chunk limit. */
-            if (at + rows < count) metal_commit_and_wait();
+            if (at + rows < count) {
+                metal_commit_and_wait();
+                /* KIVI visits the entire prompt one layer at a time. */
+                uint64_t done = (uint64_t)layer * count + at + rows;
+                if (prefill_report(progress, done / GRANITE_LAYERS)) return 0;
+            }
         }
         granite_kivi_pack(&s->kivi, layer, prior, count);
-        if (count > limit) metal_commit_and_wait();
+        if (count > limit || (progress->output_path && layer + 1 < GRANITE_LAYERS)) {
+            metal_commit_and_wait();
+            if (layer + 1 < GRANITE_LAYERS && prefill_layer(progress, layer + 1)) return 0;
+        }
     }
     return rows;
 }
@@ -1215,6 +1224,11 @@ int main(int argc, char** argv) {
         uint64_t prefill_start = processed_history_end;
         uint64_t prefill_token_count = prefill_end - prefill_start;
         double prefill_start_time = get_time_sec();
+        PrefillProgress progress = prefill_begin(output_path, &frame, prefill_token_count, GRANITE_LAYERS);
+#ifdef GRANITE_PREFILL_CHECKPOINT
+        if (suspend_after_prefill) progress.output_path = NULL;
+#endif
+        int progress_failed = 0;
 
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
@@ -1238,10 +1252,16 @@ int main(int argc, char** argv) {
                 current_seq_len++;
                 processed_history_end++;
             } else {
+                progress.first = processed_history_end - prefill_start;
+                progress.count = chunk_tokens;
 #if GRANITE_KIVI
                 last_rows = kivi_prefill(&fstate, session.tokens + processed_history_end,
                                          chunk_tokens, current_seq_len, absolute_position,
-                                         prefill_chunk_limit);
+                                         prefill_chunk_limit, &progress);
+                if (!last_rows) {
+                    progress_failed = 1;
+                    break;
+                }
 #else
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
                 metal_enable_cpu_weight_pipeline(chunk_tokens);
@@ -1256,8 +1276,19 @@ int main(int argc, char** argv) {
                                              model_weights.token_embd.offset, fstate.prompt_ids_buf, 0,
                                              chunk_tokens, GRANITE_HIDDEN, model_weights.token_embd.ggml_type);
                 metal_barrier();
-                forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
-                                                   absolute_position, 0, GRANITE_LAYERS);
+                uint32_t step = progress.output_path ? 1 : GRANITE_LAYERS;
+                for (uint32_t first = 0; first < GRANITE_LAYERS; first += step) {
+                    forward_transformer_layers_batched(&fstate, chunk_tokens, current_seq_len,
+                                                       absolute_position, first, first + step);
+                    if (first + step < GRANITE_LAYERS) {
+                        metal_commit_and_wait();
+                        if (prefill_layer(&progress, first + step)) {
+                            progress_failed = 1;
+                            break;
+                        }
+                    }
+                }
+                if (progress_failed) break;
 #endif
                 current_seq_len += chunk_tokens;
                 processed_history_end += chunk_tokens;
@@ -1296,6 +1327,16 @@ int main(int argc, char** argv) {
                 /* The next chunk overwrites prompt IDs still bound to the GPU. */
                 metal_commit_and_wait();
             }
+            if (prefill_report(&progress, processed_history_end - prefill_start)) {
+                progress_failed = 1;
+                break;
+            }
+        }
+        if (progress_failed) {
+            atomic_store_explicit(&session.metadata->status, QWEN_SESSION_ERROR, memory_order_release);
+            release_session_owner(&session, backend_owner);
+            exit_status = 1;
+            goto backend_cleanup;
         }
 
         double prefill_elapsed = get_time_sec() - prefill_start_time;

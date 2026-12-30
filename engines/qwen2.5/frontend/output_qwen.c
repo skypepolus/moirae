@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "shm_ipc_protocol.h"
+#include "moirae_wire.h"
 #include "qwen_session.h"
 #include "qwen_tokens.h"
 #include "qwen_model_config.h"
@@ -48,8 +49,11 @@ int main(int argc, char** argv) {
     char moirae_root[4096];
     if (moirae_path(moirae_root, sizeof(moirae_root)) != 0) return 1;
     char vocab_path[4096], socket_path[4096];
+#ifndef MOIRAE_VOCAB_AOT_FILE
+#define MOIRAE_VOCAB_AOT_FILE "qwen_vocab_aot.bin"
+#endif
     int n = snprintf(vocab_path, sizeof(vocab_path),
-                     "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/qwen_vocab_aot.bin", moirae_root);
+                     "%s/bin/" MOIRAE_MODEL_AOT_ROOT "/" MOIRAE_VOCAB_AOT_FILE, moirae_root);
     if (n < 0 || (size_t)n >= sizeof(vocab_path) ||
         qwen_session_output_socket_path(session_id, socket_path, sizeof(socket_path)) != 0) {
         fprintf(stderr, "[Output Frontend] Path is invalid or too long.\n");
@@ -102,6 +106,9 @@ int main(int argc, char** argv) {
             frame.session_id != session_id) continue;
         if (frame.cmd == UDS_CMD_SHUTDOWN) {
             shutting_down = 1;
+        } else if (frame.cmd == UDS_CMD_ECHO_PROGRESS || frame.cmd == UDS_CMD_ECHO_PREFILL) {
+            moirae_wire_progress(frame.token_count, frame.history_offset,
+                                 frame.cmd == UDS_CMD_ECHO_PROGRESS, color);
         } else if (frame.cmd == UDS_CMD_ECHO_TOKEN) {
             if (frame.history_offset >= session.history_size / sizeof(uint32_t)) {
                 QwenSession resized;

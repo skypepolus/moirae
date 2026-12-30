@@ -27,6 +27,7 @@
 #include "moirae_sampler.h"
 #include "qwen_session.h"
 #include "shm_ipc_protocol.h"
+#include "prefill_progress.h"
 
 int prepare_temp_kv_cache_path(uint64_t, char *, size_t);
 void *create_temp_kv_cache(const char *, size_t, int *);
@@ -265,15 +266,25 @@ int main(int argc, char **argv) {
         struct timespec generation_start, first_token_time, generation_end;
         uint64_t prompt_tokens = end - processed;
         clock_gettime(CLOCK_MONOTONIC, &generation_start);
+        PrefillProgress progress = prefill_begin(output_path, &frame, prompt_tokens, 1);
         while (processed < end) {
             uint32_t count = end - processed < chunk ? (uint32_t)(end - processed) : chunk;
             embed(&s, &session.tokens[processed], count);
             forward(&s, sequence);
             processed += count; sequence += count;
             /* The last chunk's command buffer is completed by next_token. */
-            if (processed < end) bn_metal_wait();
+            if (processed < end) {
+                bn_metal_wait();
+                if (prefill_report(&progress, prompt_tokens - (end - processed))) break;
+            }
         }
-        uint32_t generated = 0, limit = 0, token = next_token(&s);
+        uint32_t generated = 0, limit = 0, token = processed == end ? next_token(&s) : 0;
+        if (processed != end || prefill_report(&progress, prompt_tokens)) {
+            atomic_store(&session.metadata->status, QWEN_SESSION_ERROR);
+            atomic_store(&session.metadata->owner, no_owner);
+            result = 1;
+            continue;
+        }
         clock_gettime(CLOCK_MONOTONIC, &first_token_time);
         const char *limit_env = getenv("MOIRAE_QWEN_MAX_GEN_TOKENS");
         if (moirae_parse_generation_limit(limit_env, &limit) != 0) {

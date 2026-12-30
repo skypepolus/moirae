@@ -1,5 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
+#include "common/granite_gemm_types.metal"
+#include "muse_config.h"
 
 struct MuseAttentionPrepParams {
     uint heads;
@@ -81,13 +83,6 @@ struct MuseCopyRowsParams {
     uint width;
 };
 
-struct MuseQ4Block {
-    half d;
-    half dmin;
-    uchar scales[12];
-    uchar qs[128];
-};
-
 /*
  * Muse's model is all Q4_K. This is the established Granite/Qwen Q4_K decode
  * shape without its Q6_K branch or runtime type selection, which lets Metal
@@ -103,8 +98,14 @@ kernel void muse_gemv_q4_k(
     uint lane [[thread_index_in_simdgroup]]) {
     const uint row = threadgroup_row * 4 + simd_index;
     if (row >= p.n) return;
-    float lane_sum = 0.0f;
     const uint blocks_per_row = p.k / 256;
+    device const block_q4_K *row_weights =
+        (device const block_q4_K *)(
+            weights + (ulong)row * blocks_per_row * 144);
+#ifdef MUSE_KIVI
+    const float lane_sum = q4_k_gemv_lane_words(row_weights, x, blocks_per_row, lane);
+#else
+    float lane_sum = 0.0f;
     const uint block_offset = lane / 16;
     const uint lane16 = lane % 16;
     const uint pair = lane16 / 4;
@@ -116,13 +117,10 @@ kernel void muse_gemv_q4_k(
     const uint low_mask = low ? 63u : 15u;
     const uint high_mask = low ? 0u : 0x30u;
     const uint min_shift = low ? 0u : 4u;
-    device const MuseQ4Block *row_weights =
-        (device const MuseQ4Block *)(
-            weights + (ulong)row * blocks_per_row * 144);
     for (uint block = 0; block < blocks_per_row; block += 2) {
         const uint index = block + block_offset;
         if (index >= blocks_per_row) continue;
-        device const MuseQ4Block &current = row_weights[index];
+        device const block_q4_K &current = row_weights[index];
         const float2 d_dmin =
             float2(*(device const packed_half2 *)&current.d);
         const uint lo =
@@ -165,6 +163,7 @@ kernel void muse_gemv_q4_k(
             dot(float4(w11),
                 float4(*(device const packed_half4 *)(x + k + 36)));
     }
+#endif
     const float result = simd_sum(lane_sum);
     if (lane == 0) y[row] = half(result);
 }
@@ -415,6 +414,10 @@ kernel void muse_cache_append(
     }
 }
 
+#ifdef MUSE_KIVI
+#include "muse_kivi.metal"
+#endif
+
 #define MUSE_SPLIT_NONE (-1e30f)
 
 template <uint PL>
@@ -457,14 +460,34 @@ static inline device const half *muse_key_at(
     return cache + ((ulong)slot * p.kv_heads + kv) * p.head_dim;
 }
 
-template <uint G, uint PL>
+template <bool Packed>
+static inline float muse_split_value(
+    device const half *cache, device const half *current, uint t,
+    constant MuseSplitParams &p, uint kv, uint d) {
+#ifdef MUSE_KIVI
+    if (Packed && t < p.first_position) {
+        const uint row = t % KIVI_GROUP;
+        if (t + KIVI_GROUP >= p.first_position)
+            return float(cache[row * MUSE_KV_WIDTH + kv * KIVI_GROUP + d]);
+        device const KiviBlock &block = *muse_kivi_block(cache, t, kv);
+        const float2 pair = float2(block.affine[row]);
+        return float(half(float(block.codes[row][d]) * pair.x + pair.y));
+    }
+#endif
+    return float(muse_key_at(cache, current, t, p, kv)[d]);
+}
+
+template <uint G, uint PL, bool Packed>
 static inline void muse_attention_split_body(
     device float *partials, device const half *q,
     device const half *k_cache, device const half *v_cache,
     device const half *new_keys, device const half *new_values,
     constant MuseSplitParams &p, uint3 group, uint tid, uint lane, uint sg,
     threadgroup float *weight, threadgroup float *shared) {
-    const uint split = group.x, kv = group.y, token = group.z;
+    const uint split = group.x, token = group.z;
+    // Two eight-query groups can share a KV head, but never a partial slot.
+    const uint first_head = group.y * G;
+    const uint kv = first_head / (MUSE_HEADS / MUSE_KV_HEADS);
     const uint last = p.first_position + token;
     const uint oldest = p.window && last + 1 > p.window
         ? last + 1 - p.window : 0;
@@ -485,17 +508,25 @@ static inline void muse_attention_split_body(
             float top[G];
             for (uint h = 0; h < G; ++h) {
                 query[h] = muse_lane_values<PL>(
-                    q + ((ulong)token * p.heads + kv * G + h) *
+                    q + ((ulong)token * p.heads + first_head + h) *
                             p.head_dim + lane * PL,
                     scale);
                 top[h] = MUSE_SPLIT_NONE;
             }
             for (uint at = sg; at < count; at += 8) {
                 const uint position = tile + at;
-                device const half *key =
-                    muse_key_at(k_cache, new_keys, position, p, kv);
-                const MuseLaneValues<PL> values =
-                    muse_lane_values<PL>(key + lane * PL, 1.0f);
+                MuseLaneValues<PL> values;
+#ifdef MUSE_KIVI
+                if (Packed && position < p.first_position) {
+                    values.four[0] = float4(muse_kivi_read4<true>(
+                        k_cache, p.first_position, position, kv, lane * PL));
+                } else
+#endif
+                {
+                    device const half *key =
+                        muse_key_at(k_cache, new_keys, position, p, kv);
+                    values = muse_lane_values<PL>(key + lane * PL, 1.0f);
+                }
                 for (uint h = 0; h < G; ++h) {
                     const float score = simd_sum(
                         muse_lane_dot<PL>(query[h], values));
@@ -527,25 +558,45 @@ static inline void muse_attention_split_body(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < p.head_dim) {
-            uint i = 0;
-            for (; i + 4 <= count; i += 4) {
-                float4 vector;
-                for (uint part = 0; part < 4; ++part) {
-                    device const half *values = muse_key_at(
-                        v_cache, new_values, tile + i + part, p, kv);
-                    vector[part] = float(values[tid]);
+#ifdef MUSE_KIVI
+            if (Packed && count == 256 && tile % KIVI_GROUP == 0 &&
+                tile + count + KIVI_GROUP <= p.first_position) {
+                for (uint part = 0; part < count; part += KIVI_GROUP) {
+                    device const KiviBlock &block = *muse_kivi_block(v_cache, tile + part, kv);
+                    #pragma unroll(4)
+                    for (uint i = 0; i < KIVI_GROUP; i += 4) {
+                        const half4 a = *(device const half4 *)(block.affine + i);
+                        const half4 b = *(device const half4 *)(block.affine + i + 2);
+                        const half4 codes = half4(block.codes[i][tid], block.codes[i + 1][tid],
+                                                  block.codes[i + 2][tid], block.codes[i + 3][tid]);
+                        const float4 vector = float4(fma(codes, half4(a.xz, b.xz), half4(a.yw, b.yw)));
+                        #pragma unroll
+                        for (uint h = 0; h < G; ++h)
+                            accumulator[h] += dot(vector, float4(*(threadgroup const packed_float4 *)(
+                                weight + h * 256 + part + i)));
+                    }
                 }
-                for (uint h = 0; h < G; ++h)
-                    accumulator[h] += dot(
-                        vector, float4(*(threadgroup const packed_float4 *)(
-                            weight + h * 256 + i)));
-            }
-            for (; i < count; ++i) {
-                device const half *values =
-                    muse_key_at(v_cache, new_values, tile + i, p, kv);
-                const float value = float(values[tid]);
-                for (uint h = 0; h < G; ++h)
-                    accumulator[h] += value * weight[h * 256 + i];
+            } else
+#endif
+            {
+                uint i = 0;
+                for (; i + 4 <= count; i += 4) {
+                    float4 vector;
+                    for (uint part = 0; part < 4; ++part) {
+                        vector[part] = muse_split_value<Packed>(
+                            v_cache, new_values, tile + i + part, p, kv, tid);
+                    }
+                    for (uint h = 0; h < G; ++h)
+                        accumulator[h] += dot(
+                            vector, float4(*(threadgroup const packed_float4 *)(
+                                weight + h * 256 + i)));
+                }
+                for (; i < count; ++i) {
+                    const float value = muse_split_value<Packed>(
+                        v_cache, new_values, tile + i, p, kv, tid);
+                    for (uint h = 0; h < G; ++h)
+                        accumulator[h] += value * weight[h * 256 + i];
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -558,7 +609,7 @@ static inline void muse_attention_split_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint h = 0; h < G; ++h) {
         device float *slot = partials +
-            (((ulong)token * p.heads + kv * G + h) *
+            (((ulong)token * p.heads + first_head + h) *
                 p.splits + split) * (p.head_dim + 2);
         if (tid < p.head_dim) slot[2 + tid] = accumulator[h];
         if (sg == 0) {
@@ -572,8 +623,8 @@ static inline void muse_attention_split_body(
     }
 }
 
-#define MUSE_ATTENTION_SPLIT_KERNEL(G, PL)                                      \
-    kernel void muse_attention_split_##G##_##PL(                                \
+#define MUSE_ATTENTION_SPLIT_KERNEL(NAME, G, PL, PACKED)                        \
+    kernel void NAME(                                                           \
         device float *partials [[buffer(0)]],                                  \
         device const half *q [[buffer(1)]],                                    \
         device const half *k_cache [[buffer(2)]],                              \
@@ -586,15 +637,20 @@ static inline void muse_attention_split_body(
         uint lane [[thread_index_in_simdgroup]],                               \
         uint sg [[simdgroup_index_in_threadgroup]]) {                          \
         threadgroup float weight[(G) * 256], shared[8 * (G)];                  \
-        muse_attention_split_body<(G), (PL)>(                                  \
+        muse_attention_split_body<(G), (PL), PACKED>(                          \
             partials, q, k_cache, v_cache, new_keys, new_values, p,            \
             group, local.x, lane, sg, weight, shared);                         \
     }
 
 #if defined(MUSE_30B)
-MUSE_ATTENTION_SPLIT_KERNEL(16, 4)
+MUSE_ATTENTION_SPLIT_KERNEL(muse_attention_split_16_4, 16, 4, false)
+#ifdef MUSE_KIVI
+MUSE_ATTENTION_SPLIT_KERNEL(muse_attention_split_8_4, MUSE_KIVI_LOCAL_DECODE_QUERIES, 4, false)
+MUSE_ATTENTION_SPLIT_KERNEL(muse_kivi_split, 16, 4, true)
+MUSE_ATTENTION_SPLIT_KERNEL(muse_kivi_split_8, MUSE_KIVI_GLOBAL_DECODE_QUERIES, 4, true)
+#endif
 #elif defined(MUSE_TINY)
-MUSE_ATTENTION_SPLIT_KERNEL(2, 1)
+MUSE_ATTENTION_SPLIT_KERNEL(muse_attention_split_2_1, 2, 1, false)
 #else
 #error "Define MUSE_30B or MUSE_TINY for Muse Metal kernels"
 #endif
@@ -655,7 +711,7 @@ kernel void muse_attention_merge(
 #endif
 #define MUSE_FLASH_QUERIES (MUSE_FLASH_SIMDS * 8u)
 
-template <uint HD, uint DSPLIT>
+template <uint HD, uint DSPLIT, bool Packed>
 static inline void muse_attention_flash_body(
     device half *out, device const half *q,
     device const half *k_cache, device const half *v_cache,
@@ -730,7 +786,14 @@ static inline void muse_attention_flash_body(
                         new_keys + ((ulong)(at - p.first_position) *
                                        p.kv_heads + kv_head) *
                                       HD + chunk * 8);
-                } else {
+                }
+#ifdef MUSE_KIVI
+                else if (Packed) {
+                    value = muse_kivi_read8<true>(
+                        k_cache, p.first_position, at, kv_head, chunk * 8);
+                }
+#endif
+                else {
                     const uint slot = p.window ? at % p.window : at;
                     value = *(device const uint4 *)(
                         k_cache + ((ulong)slot * p.kv_heads + kv_head) *
@@ -750,7 +813,14 @@ static inline void muse_attention_flash_body(
                         new_values + ((ulong)(at - p.first_position) *
                                          p.kv_heads + kv_head) *
                                         HD + dpart * OHD + chunk * 8);
-                } else {
+                }
+#ifdef MUSE_KIVI
+                else if (Packed) {
+                    value = muse_kivi_read8<false>(
+                        v_cache, p.first_position, at, kv_head, dpart * OHD + chunk * 8);
+                }
+#endif
+                else {
                     const uint slot = p.window ? at % p.window : at;
                     value = *(device const uint4 *)(
                         v_cache + ((ulong)slot * p.kv_heads + kv_head) *
@@ -871,8 +941,8 @@ static inline void muse_attention_flash_body(
             MUSE_FLASH_QUERIES * ((HD) + 8)),                                   \
         MUSE_FLASH_SIMDS * 8 * ((HD) / (DSPLIT) + 8) * 2)
 
-#define MUSE_ATTENTION_FLASH_KERNEL(HD, DSPLIT)                                  \
-    kernel void muse_attention_flash_##HD(                                      \
+#define MUSE_ATTENTION_FLASH_KERNEL(NAME, HD, DSPLIT, PACKED)                   \
+    kernel void NAME(                                                           \
         device half *out [[buffer(0)]],                                        \
         device const half *q [[buffer(1)]],                                    \
         device const half *k_cache [[buffer(2)]],                              \
@@ -890,15 +960,128 @@ static inline void muse_attention_flash_body(
         threadgroup float scores[MUSE_FLASH_SIMDS * 8 * MUSE_FLASH_KEYS];       \
         threadgroup half weights[MUSE_FLASH_SIMDS * 8 * MUSE_FLASH_KEYS];      \
         threadgroup float diagonals[MUSE_FLASH_SIMDS * 64];                     \
-        muse_attention_flash_body<(HD), (DSPLIT)>(                              \
+        muse_attention_flash_body<(HD), (DSPLIT), PACKED>(                      \
             out, q, k_cache, v_cache, gate, new_keys, new_values, p,           \
             group, tid, simd, lane, kv, scores, weights, diagonals);            \
     }
 
 #if defined(MUSE_30B)
-MUSE_ATTENTION_FLASH_KERNEL(128, 1)
+MUSE_ATTENTION_FLASH_KERNEL(muse_attention_flash_128, 128, 1, false)
+#ifdef MUSE_KIVI
+MUSE_ATTENTION_FLASH_KERNEL(muse_kivi_flash, 128, 1, true)
+#endif
 #elif defined(MUSE_TINY)
-MUSE_ATTENTION_FLASH_KERNEL(32, 1)
+MUSE_ATTENTION_FLASH_KERNEL(muse_attention_flash_32, 32, 1, false)
+#endif
+
+#ifdef MUSE_KIVI
+kernel void muse_kivi_decode_mma(
+    device float *partials [[buffer(0)]], device const half *q [[buffer(1)]],
+    device const half *k_cache [[buffer(2)]], device const half *v_cache [[buffer(3)]],
+    device const half *new_keys [[buffer(4)]], device const half *new_values [[buffer(5)]],
+    constant MuseSplitParams &p [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    static_assert(MUSE_HEAD_DIM == 128 && MUSE_HEADS / MUSE_KV_HEADS == 16,
+                  "Muse matrix decode uses sixteen 128-wide queries per KV head");
+    constexpr uint HD = 128, KEYS = 16, LD = 136, PLD = 24;
+    threadgroup half keys[KEYS * LD], values[KEYS * LD];
+    threadgroup float scores[16 * PLD], diagonals[128];
+    threadgroup half probability_hi[16 * PLD], probability_lo[16 * PLD];
+    threadgroup uint changes[4];
+    const uint kv = group.y, row_group = simd / 2, column_group = simd % 2;
+    const uint row = tid / 8, part = tid % 8;
+    const uint begin = group.x * p.chunk, end = min(begin + p.chunk, p.first_position + 1);
+    const float scale = 1.0f / sqrt(float(HD));
+    float maximum = MUSE_SPLIT_NONE, total = 0.0f;
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 output[8];
+    for (uint i = 0; i < 8; ++i) output[i] = zero;
+    diagonals[tid] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint first = begin; first < end; first += KEYS) {
+        for (uint i = tid; i < KEYS * HD / 4; i += 128) {
+            const uint at = first + i / (HD / 4), d = i % (HD / 4) * 4;
+            half4 k(0), v(0);
+            if (at < end) {
+                if (at >= p.first_position) {
+                    k = *(device const half4 *)(new_keys + kv * HD + d);
+                    v = *(device const half4 *)(new_values + kv * HD + d);
+                } else {
+                    k = muse_kivi_read4<true>(k_cache, p.first_position, at, kv, d);
+                    v = muse_kivi_read4<false>(v_cache, p.first_position, at, kv, d);
+                }
+            }
+            *(threadgroup half4 *)(keys + (at - first) * LD + d) = k;
+            *(threadgroup half4 *)(values + (at - first) * LD + d) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 score = zero;
+        for (uint d = 0; d < HD; d += 8) {
+            simdgroup_half8x8 query, key;
+            simdgroup_load(query, q + (kv * 16 + row_group * 8) * HD + d, HD);
+            simdgroup_load(key, keys + column_group * 8 * LD + d, LD, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(score, query, key, score);
+        }
+        simdgroup_store(score, scores + row_group * 8 * PLD + column_group * 8, PLD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint column = part * 2;
+        float2 s = *(threadgroup float2 *)(scores + row * PLD + column) * scale;
+        if (first + column >= end) s.x = MUSE_SPLIT_NONE;
+        if (first + column + 1 >= end) s.y = MUSE_SPLIT_NONE;
+        float top = max(s.x, s.y);
+        top = max(top, simd_shuffle_xor(top, 1));
+        top = max(top, simd_shuffle_xor(top, 2));
+        top = max(top, simd_shuffle_xor(top, 4));
+        const float next = max(maximum, top);
+        const float fade = maximum > 0.5f * MUSE_SPLIT_NONE ? exp(maximum - next) : 0.0f;
+        const float2 probability = exp(s - next);
+        maximum = next;
+        total = total * fade + probability.x + probability.y;
+        // High/low halves avoid rounding each softmax weight to a single FP16 value.
+        const half2 high = half2(probability), low = half2(probability - float2(high));
+        *(threadgroup half2 *)(probability_hi + row * PLD + column) = high;
+        *(threadgroup half2 *)(probability_lo + row * PLD + column) = low;
+        if (!part) diagonals[row / 8 * 64 + row % 8 * 9] = fade;
+        const bool changed = simd_any(fade != 1.0f);
+        if (!lane) changes[simd] = changed;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (first != begin && (changes[row_group * 2] || changes[row_group * 2 + 1])) {
+            simdgroup_float8x8 diagonal;
+            simdgroup_load(diagonal, diagonals + row_group * 64, 8);
+            for (uint d = 0; d < 8; ++d)
+                simdgroup_multiply_accumulate(output[d], diagonal, output[d], zero);
+        }
+        for (uint key = 0; key < KEYS; key += 8) {
+            simdgroup_half8x8 high_weights, low_weights;
+            simdgroup_load(high_weights, probability_hi + row_group * 8 * PLD + key, PLD);
+            simdgroup_load(low_weights, probability_lo + row_group * 8 * PLD + key, PLD);
+            for (uint d = 0; d < 8; ++d) {
+                simdgroup_half8x8 value;
+                simdgroup_load(value, values + key * LD + column_group * 64 + d * 8, LD);
+                simdgroup_multiply_accumulate(output[d], high_weights, value, output[d]);
+                simdgroup_multiply_accumulate(output[d], low_weights, value, output[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    total += simd_shuffle_xor(total, 1);
+    total += simd_shuffle_xor(total, 2);
+    total += simd_shuffle_xor(total, 4);
+    if (!part) {
+        device float *slot = partials + ((kv * 16 + row) * p.splits + group.x) * (HD + 2);
+        slot[0] = maximum;
+        slot[1] = total;
+    }
+    device float *destination = partials +
+        ((kv * 16 + row_group * 8) * p.splits + group.x) * (HD + 2) + 2 + column_group * 64;
+    for (uint d = 0; d < 8; ++d)
+        simdgroup_store(output[d], destination + d * 8, p.splits * (HD + 2));
+}
 #endif
 
 kernel void muse_logit_softcap(

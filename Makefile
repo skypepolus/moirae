@@ -188,7 +188,7 @@ rwkv7_session_tools: tools/qwen_session_create.c \
 		-DMOIRAE_CONTEXT_LIMIT=16384u tools/qwen_session_status.c \
 		shared/qwen_session.c -o $(RWKV7_BUILD_DIR)/rwkv7_session_status
 
-rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
+rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c include/prefill_progress.h \
 		engines/rwkv7/backend/rwkv7_model.m \
 		engines/rwkv7/backend/rwkv7_session.c \
 		$(RWKV7_METAL_SOURCES) \
@@ -203,7 +203,7 @@ rwkv7_backend: engines/rwkv7/backend/rwkv7_engine.c \
 		shared/qwen_session.c shared/uds_server.c shared/uds_client.c \
 		$(LDFLAGS) -o $(RWKV7_BUILD_DIR)/rwkv7_backend
 
-rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c \
+rwkv7_frontends: engines/rwkv7/frontend/rwkv7_input.c $(ANANKE)/include/moirae_wire.h \
 		engines/rwkv7/frontend/rwkv7_output.c \
 		$(ANANKE)/src/ananke_rwkv.c shared/qwen_session.c \
 		shared/shm_utils.c shared/uds_server.c shared/uds_client.c
@@ -402,6 +402,211 @@ test_deepseek_v2_contract: tests/test_deepseek_v2_contract.c include/deepseek_v2
 # tools/deepseek_v2_export/capture_hf_oracle.py.
 test_deepseek_v2_oracle: deepseek_v2_all
 	python3 tests/test_greedy_oracle.py
+
+# ---- Gemma 4 31B (text-only, Step 2a FP16 CPU oracle) ----
+GEMMA4_BUILD_DIR = build/gemma-4-31b
+GEMMA4_SRC = engines/gemma-4-31b
+
+$(GEMMA4_BUILD_DIR):
+	mkdir -p $@
+
+.PHONY: gemma4_forward_test gemma4_weights_test gemma4_prefill_cli test_gemma4
+
+gemma4_forward_test: tests/test_gemma4_forward.c include/gemma4_forward.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(GEMMA4_SRC)/backend $< -o $(GEMMA4_BUILD_DIR)/test_gemma4_forward
+	$(GEMMA4_BUILD_DIR)/test_gemma4_forward
+
+gemma4_weights_test: tests/test_gemma4_weights.c include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_weights.c | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $< $(GEMMA4_SRC)/backend/gemma4_weights.c -o $(GEMMA4_BUILD_DIR)/test_gemma4_weights
+	$(GEMMA4_BUILD_DIR)/test_gemma4_weights
+
+gemma4_prefill_cli: $(GEMMA4_BUILD_DIR)/gemma4_prefill_cli
+
+$(GEMMA4_BUILD_DIR)/gemma4_prefill_cli: $(GEMMA4_SRC)/backend/gemma4_prefill_cli.c $(GEMMA4_SRC)/backend/gemma4_forward_cpu.c $(GEMMA4_SRC)/backend/gemma4_weights.c include/gemma4_prefill.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_prefill_cli.c $(GEMMA4_SRC)/backend/gemma4_forward_cpu.c $(GEMMA4_SRC)/backend/gemma4_weights.c -lm
+
+# Config freeze, unit tests, real-AOT smoke test and (when an HF oracle
+# dump is present) parity. The parity test skips cleanly without one.
+test_gemma4: gemma4_forward_test gemma4_weights_test gemma4_prefill_cli
+	$(PYTHON) tests/test_gemma4_config.py
+	$(PYTHON) tests/test_gemma4_hf_parity.py -v
+
+# ---- Gemma 4 31B Q8_0 Metal engine (Step 2b) ----
+GEMMA4_Q8_0_DIR = build/gemma-4-31b/q8_0
+GEMMA4_KERNEL_DIR = engines/gemma-4-31b/kernels
+GEMMA4_METAL_FLAGS = -O3 -I$(GEMMA4_KERNEL_DIR) -I./include
+
+$(GEMMA4_Q8_0_DIR):
+	mkdir -p $@
+
+$(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib: $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_types.metal $(GEMMA4_KERNEL_DIR)/q8_0/gemma4_gemm.metal | $(GEMMA4_Q8_0_DIR)
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_attention.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_gemm_common.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/q8_0/gemma4_gemm.metal -o $(GEMMA4_Q8_0_DIR)/gemma4_gemm_q8_0.air
+	xcrun -sdk macosx metallib $(GEMMA4_Q8_0_DIR)/gemma4_attention.air $(GEMMA4_Q8_0_DIR)/gemma4_gemm_common.air $(GEMMA4_Q8_0_DIR)/gemma4_gemm_q8_0.air -o $@
+
+gemma4_metal_cli: $(GEMMA4_Q8_0_DIR)/gemma4_metal_cli
+
+$(GEMMA4_Q8_0_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_precision.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
+
+# Metal Q8_0 prefill/decode parity against the Step 2a FP16 CPU oracle.
+# Skips cleanly without the Q8_0 AOT or the built metallib.
+.PHONY: gemma4_metal_cli test_gemma4_q8_0
+test_gemma4_q8_0: gemma4_prefill_cli gemma4_metal_cli
+	$(PYTHON) tests/test_gemma4_q8_0_parity.py -v
+
+# ---- Gemma 4 31B Q4_K_M Metal engine (Step 2c) ----
+GEMMA4_Q4_K_M_DIR = build/gemma-4-31b/q4_k_m
+
+$(GEMMA4_Q4_K_M_DIR):
+	mkdir -p $@
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib: $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_types.metal $(GEMMA4_KERNEL_DIR)/q4_k_m/gemma4_gemm.metal | $(GEMMA4_Q4_K_M_DIR)
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_attention.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_attention.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/common/gemma4_gemm_common.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_common.air
+	xcrun -sdk macosx metal $(GEMMA4_METAL_FLAGS) -c $(GEMMA4_KERNEL_DIR)/q4_k_m/gemma4_gemm.metal -o $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_q4_k_m.air
+	xcrun -sdk macosx metallib $(GEMMA4_Q4_K_M_DIR)/gemma4_attention.air $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_common.air $(GEMMA4_Q4_K_M_DIR)/gemma4_gemm_q4_k_m.air -o $@
+
+gemma4_metal_cli_q4_k_m: $(GEMMA4_Q4_K_M_DIR)/gemma4_metal_cli
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_metal_cli: $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m include/gemma4_metal_engine.h include/gemma4_precision.h include/gemma4_forward.h include/gemma4_weights.h include/gemma4_config.h $(GEMMA4_SRC)/backend/gemma4_layer.h $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I$(GEMMA4_SRC)/backend -o $@ $(GEMMA4_SRC)/backend/gemma4_metal_cli.c $(GEMMA4_SRC)/backend/gemma4_engine.c $(GEMMA4_SRC)/backend/gemma4_weights.c $(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c $(GEMMA4_SRC)/backend/metal_bridge_gemma4.m -lm
+
+# Metal Q4_K_M prefill/decode parity against the Q8_0 Metal engine.
+# Skips cleanly without the Q4_K_M AOT or the built metallib.
+.PHONY: gemma4_metal_cli_q4_k_m test_gemma4_q4_k_m
+test_gemma4_q4_k_m: gemma4_metal_cli gemma4_metal_cli_q4_k_m
+	$(PYTHON) tests/test_gemma4_q4_k_m_parity.py -v
+
+# ---- Gemma 4 31B session backends (Step 3a) ----
+# UDS session servers on top of the Gemma Metal engine. Defaults to
+# sampling (MOIRAE_TEMPERATURE=1.0); build greedy with
+#   make gemma4_backend_q4_k_m SAMPLING=-DMOIRAE_TEMPERATURE=0
+GEMMA4_BACKEND_SOURCES = $(GEMMA4_SRC)/backend/gemma4_backend.c \
+	$(GEMMA4_SRC)/backend/gemma4_engine.c \
+	$(GEMMA4_SRC)/backend/gemma4_weights.c \
+	$(GEMMA4_SRC)/backend/metal_bridge_gemma4.m \
+	$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_server.c \
+	$(SRC_SHARED)/uds_client.c $(SRC_SHARED)/qwen_session.c \
+	$(SRC_SHARED)/moirae_sampler.c
+
+$(GEMMA4_Q8_0_DIR)/gemma4_backend: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q8_0_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		$(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q8_0_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q8_0.c -o $@
+
+$(GEMMA4_Q4_K_M_DIR)/gemma4_backend: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		$(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c -o $@
+
+.PHONY: gemma4_backend_q8_0 gemma4_backend_q4_k_m
+gemma4_backend_q8_0: $(GEMMA4_Q8_0_DIR)/gemma4_backend
+gemma4_backend_q4_k_m: $(GEMMA4_Q4_K_M_DIR)/gemma4_backend
+
+# Greedy Q4_K_M backend for the deterministic session test.
+$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy: $(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c include/gemma4_metal_engine.h \
+		include/gemma4_precision.h include/gemma4_model_config.h \
+		include/gemma4_weights.h include/gemma4_config.h \
+		$(GEMMA4_SRC)/backend/gemma4_layer.h include/shm_ipc_protocol.h \
+		include/qwen_session.h include/moirae_sampler.h \
+		$(GENERATION_LIMIT_HEADER) $(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib | $(GEMMA4_Q4_K_M_DIR)
+	$(CC) $(CFLAGS) -DMOIRAE_TEMPERATURE=0 -DMOIRAE_MODEL_ID=\"gemma-4-31b\" \
+		-DMOIRAE_CONTEXT_LIMIT=8192u $(LDFLAGS) -I$(GEMMA4_SRC)/backend \
+		-DMOIRAE_METALLIB_PATH=\"$(GEMMA4_Q4_K_M_DIR)/gemma4_kernels.metallib\" \
+		$(GEMMA4_BACKEND_SOURCES) \
+		$(GEMMA4_SRC)/backend/gemma4_precision_q4_k_m.c -o $@
+
+# End-to-end session test: drives the greedy Q4_K_M backend through the
+# real QwenSession/UDS protocol and checks the generated tokens.
+# Skips cleanly without the Q4_K_M AOT.
+.PHONY: test_gemma4_backend
+test_gemma4_backend: $(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy
+	@if [ ! -f /tmp/gemma4-31B-it-q4_k_m.aot ]; then echo "test_gemma4_backend: Q4_K_M AOT not present, skipping"; exit 0; fi
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		-I$(GEMMA4_SRC)/backend tests/test_gemma4_backend_session.c \
+		$(SRC_SHARED)/qwen_session.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/uds_client.c -o $(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session
+	$(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session \
+		$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy /tmp/gemma4-31B-it-q4_k_m.aot
+
+# ---- Gemma 4 31B frontends and session tools (Step 3b) ----
+# Shared BPE frontends, built with Gemma flags and the generated
+# gemma_tokens.c control-token table.
+GEMMA4_CFLAGS = -DMOIRAE_MODEL_ID=\"gemma-4-31b\" \
+	-DMOIRAE_MODEL_AOT_ROOT=\"gemma-4-31b\" \
+	-DMOIRAE_CONTEXT_LIMIT=8192u -DMOIRAE_RMS_NORM_EPS=1e-6f \
+	-DMOIRAE_EOS_TOKEN=1u -DMOIRAE_ALT_EOS_TOKEN=1u \
+	-DMOIRAE_GEMMA_CHAT_TEMPLATE=1 \
+	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_GEMMA4_WEIGHTS\" \
+	-DMOIRAE_VOCAB_AOT_FILE=\"gemma_vocab_aot.bin\" \
+	-DMOIRAE_SESSION_LINK_FAMILY=\"gemma-4-31b\"
+
+gemma4_input_frontend: $(SRC_QWEN)/frontend/input_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		include/qwen_model_config.h include/input_protocol.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) -I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/input_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		$(ANANKE_BPE) \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_input_frontend
+
+gemma4_output_frontend: $(SRC_QWEN)/frontend/output_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) -I$(SRC_QWEN)/frontend \
+		$(SRC_QWEN)/frontend/output_qwen.c \
+		$(GEMMA4_SRC)/frontend/gemma_tokens.c \
+		$(SRC_SHARED)/shm_utils.c $(SRC_SHARED)/uds_client.c \
+		$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_output_frontend
+
+gemma4_session_create: tools/qwen_session_create.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_session_create.c \
+		shared/qwen_session.c -o $(GEMMA4_BUILD_DIR)/gemma4_session_create
+
+gemma4_session_status: tools/qwen_session_status.c shared/qwen_session.c \
+		include/qwen_session.h include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_session_status.c \
+		shared/qwen_session.c -o $(GEMMA4_BUILD_DIR)/gemma4_session_status
+
+gemma4_shutdown: tools/qwen_shutdown.c shared/uds_client.c shared/qwen_session.c \
+		include/shm_ipc_protocol.h include/qwen_session.h \
+		include/qwen_model_config.h | $(GEMMA4_BUILD_DIR)
+	$(CC) $(CFLAGS) $(GEMMA4_CFLAGS) tools/qwen_shutdown.c \
+		$(SRC_SHARED)/uds_client.c shared/qwen_session.c \
+		-o $(GEMMA4_BUILD_DIR)/gemma4_shutdown
+
+.PHONY: gemma4_input_frontend gemma4_output_frontend gemma4_session_create \
+	gemma4_session_status gemma4_shutdown
+	@if [ ! -f /tmp/gemma4-31B-it-q4_k_m.aot ]; then echo "test_gemma4_backend: Q4_K_M AOT not present, skipping"; exit 0; fi
+	$(CC) $(CFLAGS) -DMOIRAE_MODEL_ID=\"gemma-4-31b\" -DMOIRAE_CONTEXT_LIMIT=8192u \
+		-I$(GEMMA4_SRC)/backend tests/test_gemma4_backend_session.c \
+		$(SRC_SHARED)/qwen_session.c $(SRC_SHARED)/uds_server.c \
+		$(SRC_SHARED)/uds_client.c -o $(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session
+	$(GEMMA4_Q4_K_M_DIR)/test_gemma4_backend_session \
+		$(GEMMA4_Q4_K_M_DIR)/gemma4_backend_greedy /tmp/gemma4-31B-it-q4_k_m.aot
 
 # ---- Kanana-2 30B (DeepSeek-V3-style MLA + MoE, FP16) ----
 $(KANANA_FP16_DIR):
@@ -757,10 +962,13 @@ test_deepseek_session: tests/test_qwen_session.c shared/qwen_session.c \
 
 # Compares the C BPE tokenizer with the reference `tokenizers` library for every
 # ~/.moirae/models/*/tokenizer.json (pass others with --tokenizer).
-test_bpe_tokenizer: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h | prep
+build/bpe_tokenize_cli: tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(ANANKE)/include/ananke_tokenizer.h \
+		$(SRC_SHARED)/shm_utils.c include/moirae_bpe.h include/shm_ipc_protocol.h include/qwen_model_config.h | prep
 	mkdir -p build
 	$(CC) $(CFLAGS) -DMOIRAE_CONTEXT_LIMIT=131072u tests/bpe_tokenize_cli.c $(ANANKE_BPE) $(SRC_SHARED)/shm_utils.c \
 		-o build/bpe_tokenize_cli
+
+test_bpe_tokenizer: build/bpe_tokenize_cli
 	python3 tests/test_bpe_tokenizer.py
 
 muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
@@ -773,11 +981,18 @@ muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
 # Muse Glimmer 1.5's multimodal backend, frontends and session tools. They
 # consume the streamed AOT weights/vocabulary and use the ordinary qwen session
 # history ABI.
-MUSE_DIR = build/muse-glimmer-1.5-30b/q4_k
+MUSE_MODEL = muse-glimmer-1.5-30b
+MUSE_KIVI_MODEL = muse-glimmer-1.5-30b-kivi8-g128
+ifeq ($(MUSE_KIVI8_G128),1)
+MUSE_MODEL = $(MUSE_KIVI_MODEL)
+MUSE_CACHE_FLAGS = -DMUSE_KIVI -DMOIRAE_SESSION_LINK_SIZE=\"30b-kivi8-g128\"
+MUSE_CACHE_DEPS = include/kivi_g128.h $(MUSE_SRC)/kernels/muse_kivi.metal
+endif
+MUSE_DIR = build/$(MUSE_MODEL)/q4_k
 MUSE_SRC = engines/muse-glimmer
 MUSE_GRANITE_SRC = engines/granite-4.2
 MUSE_GRANITE_KERNEL_DIR = $(MUSE_GRANITE_SRC)/kernels
-MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"muse-glimmer-1.5-30b\" \
+MUSE_FLAGS = -DMOIRAE_MODEL_ID=\"$(MUSE_MODEL)\" $(MUSE_CACHE_FLAGS) \
 	-DMOIRAE_MODEL_AOT_ROOT=\"muse-glimmer-1.5-30b\" \
 	-DMOIRAE_ROLLBACK_CHECKPOINT \
 	-DMOIRAE_CONTEXT_LIMIT=1048576u \
@@ -794,13 +1009,13 @@ MUSE_BACKEND_SOURCES = $(MUSE_SRC)/backend/muse_engine.c \
 	$(SRC_SHARED)/uds_server.c $(SRC_SHARED)/uds_client.c \
 	$(SRC_SHARED)/moirae_sampler.c $(SRC_SHARED)/qwen_session.c \
 	$(SRC_SHARED)/kv_cache_limit.c
-MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h \
+MUSE_HEADERS = include/muse_config.h include/muse_weights.h include/muse_forward.h $(MUSE_CACHE_DEPS) \
 	include/muse_image.h include/muse_image_prep.h include/muse_vision.h \
 	include/muse_video_prep.h include/muse_images.h \
 	include/metal_bridge.h include/qwen_session.h include/qwen_model_config.h \
-	include/moirae_sampler.h include/moirae_generation_limit.h \
+	include/moirae_sampler.h include/moirae_generation_limit.h include/moirae_memory.h include/prefill_progress.h \
 	include/shm_ipc_protocol.h include/mamba_checkpoint.h include/kv_cache_limit.h
-MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B
+MUSE_METAL_FLAGS = -O3 -I$(MUSE_GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B -DMUSE_30B $(MUSE_CACHE_FLAGS)
 MUSE_CFLAGS = $(MUSE_FLAGS) -DMUSE_30B -DGRANITE_8B \
 	-DMOIRAE_WEIGHTS_ENV=\"MOIRAE_MUSE_WEIGHTS\"
 MUSE_TINY_DIR = build/muse_tiny/fp16
@@ -857,6 +1072,7 @@ muse_frontends: $(foreach tool,$(MUSE_TOOLS),$(MUSE_DIR)/$(tool))
 .PHONY: muse_frontends
 
 $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -873,6 +1089,7 @@ $(MUSE_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -899,6 +1116,10 @@ $(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
 muse_backend: $(MUSE_DIR)/muse_glimmer_backend
 muse_all: muse_frontends muse_backend
 .PHONY: muse_backend muse_all
+
+.PHONY: muse_kivi8_g128_q4_k
+muse_kivi8_g128_q4_k: $(SAMPLING_STAMP)
+	$(MAKE) muse_all MUSE_KIVI8_G128=1 SAMPLING="$(SAMPLING)"
 
 test_muse_frontends: muse_frontends
 	$(PYTHON) tests/test_muse_frontends.py
@@ -930,6 +1151,7 @@ $(MUSE_TINY_DIR):
 	mkdir -p $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -943,6 +1165,7 @@ $(MUSE_TINY_DIR)/muse_glimmer_kernels.metallib: \
 		$(MUSE_TINY_DIR)/granite_gemm.air $(MUSE_TINY_DIR)/muse_glimmer.air -o $@
 
 $(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib: \
+		include/muse_config.h \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
@@ -982,6 +1205,7 @@ build/muse_tiny/test_muse_weight_map: tests/test_muse_weight_map.c \
 		$(LDFLAGS) -o $@
 
 $(MUSE_DIR)/test_muse_full_kernels: tests/test_muse_full_kernels.c \
+		include/muse_config.h include/qwen_model_config.h $(MUSE_CACHE_DEPS) \
 		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
 		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
 		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
@@ -1017,15 +1241,21 @@ test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 	$(MUSE_DIR)/test_muse_full_kernels
 	build/test_muse_images
 
+.PHONY: test_muse_kivi
+test_muse_kivi:
+	$(MAKE) build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels MUSE_KIVI8_G128=1
+	build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+	MOIRAE_QWEN_DISABLE_METAL4=1 build/$(MUSE_KIVI_MODEL)/q4_k/test_muse_full_kernels
+
 .PHONY: test_muse_oracle
 test_muse_oracle: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
-	$(PYTHON) tests/test_greedy_oracle.py --engine muse-glimmer-1.5-30b --precision q4_k
+	$(PYTHON) tests/test_greedy_oracle.py --engine $(MUSE_MODEL) --precision q4_k
 
 .PHONY: test_muse_checkpoint
 test_muse_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_checkpoint: muse_all
-	$(PYTHON) -m unittest tests.test_muse_checkpoint
+	MUSE_KIVI8_G128=$(MUSE_KIVI8_G128) $(PYTHON) -m unittest tests.test_muse_checkpoint
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).
@@ -1096,7 +1326,7 @@ $$($(1)_$(2))/$$($(1)_BIN)_backend: $$(GRANITE_BACKEND_SOURCES) $$(SRC_GRANITE)/
 		$$($(1)_EXTRA_BACKEND) $$($(1)_BACKEND_DEPS) \
 		include/granite_config.h include/qwen_model_config.h include/metal_bridge.h include/qwen_weights.h \
 		include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_$(2))/granite_kernels.metallib \
 		$$($(1)_$(2))/granite_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_$(2))
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) \
@@ -1219,7 +1449,7 @@ GRANITE_30B_512K_FLAGS = \
 granite_30b_512k_EXTRA_BACKEND = $(SRC_GRANITE)/backend/granite_checkpoint.c $(SRC_SHARED)/kv_cache_limit.c
 granite_30b_512k_BACKEND_DEPS = include/granite_checkpoint.h include/mamba_checkpoint.h include/kv_cache_limit.h
 $(eval $(call DENSE_RULES,granite_30b_512k,GRANITE_30B,build/granite-4.2/30b-512k,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,,$(GRANITE_30B_512K_ACTIVE_CONTEXT))))
-granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
+granite_30b_512k_kivi8_g128_KERNEL_DEPS = include/granite_kivi.h include/kivi_g128.h $(GRANITE_KERNEL_DIR)/common/granite_kivi.metal
 granite_30b_512k_kivi8_g128_BACKEND_DEPS = $(granite_30b_512k_BACKEND_DEPS) Makefile
 granite_30b_512k_kivi8_g128_EXTRA_BACKEND = $(granite_30b_512k_EXTRA_BACKEND) $(SRC_GRANITE)/backend/granite_kivi.c
 $(eval $(call DENSE_RULES,granite_30b_512k_kivi8_g128,GRANITE_30B_KIVI8_G128,build/granite-4.2/30b-512k-kivi8-g128,granite,$(SRC_GRANITE)/frontend/granite_tokens.c,$(call GRANITE_30B_512K_FLAGS,-kivi8-g128,$(GRANITE_30B_512K_CONTEXT))))
@@ -1304,24 +1534,28 @@ $(eval $(call DENSE_RULES,devstral_123b,GRANITE_DEVSTRAL_123B,build/devstral-2-1
 # the library must hold every kernel the bridge loads; this engine never calls them.
 SRC_QWEN35 = engines/qwen3.5
 QWEN35_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5.metal
+QWEN35_KIVI_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5_kivi.metal include/kivi_g128.h
 QWEN35_VISION_KERNELS = $(SRC_QWEN35)/kernels/qwen3_5_vision.metal
 QWEN35_BACKEND = $(SRC_QWEN35)/backend/qwen3_5_weights.c $(SRC_QWEN35)/backend/qwen3_5_forward.c \
+	$(SRC_QWEN35)/backend/qwen3_5_kivi.c \
 	$(SRC_QWEN35)/backend/qwen3_5_vision.c $(SRC_QWEN35)/backend/qwen3_5_positions.c \
 	$(SRC_QWEN35)/backend/qwen3_5_images.c \
 	$(SRC_GRANITE)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c
 QWEN35_HEADERS = include/qwen3_5_config.h include/qwen3_5_weights.h include/qwen3_5_forward.h include/qwen3_5_vision.h \
-	include/qwen3_5_positions.h include/qwen3_5_images.h include/qwen3_5_image.h include/metal_bridge.h
+	include/qwen3_5_positions.h include/qwen3_5_images.h include/qwen3_5_image.h include/metal_bridge.h \
+	include/qwen3_5_kivi.h include/kivi_g128.h
 
 # $(1) build name, $(2) model macro, $(3) precision (fp16, q8_0, q4_k_m), $(4) build directory
 define QWEN35_PRECISION_RULES
 $(1)_$(3) = $(4)/$(3)
-$(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B
+$(1)_$(3)_METAL = -O3 -I$$(GRANITE_KERNEL_DIR) -I./include -DGRANITE_8B \
+	$$(if $$(filter 1,$$(QWEN35_KIVI8_G128)),-DQ35_KIVI)
 $$($(1)_$(3)):
 	mkdir -p $$@
 
-$$($(1)_$(3))/qwen3_5_kernels.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+$$($(1)_$(3))/qwen3_5_kernels.metallib: Makefile $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
-		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_KIVI_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention.air
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common.air
 	xcrun -sdk macosx metal $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm.air
@@ -1330,9 +1564,9 @@ $$($(1)_$(3))/qwen3_5_kernels.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_at
 	xcrun -sdk macosx metallib $$($(1)_$(3))/granite_attention.air $$($(1)_$(3))/granite_gemm_common.air \
 		$$($(1)_$(3))/granite_gemm.air $$($(1)_$(3))/qwen3_5.air $$($(1)_$(3))/qwen3_5_vision.air -o $$@
 
-$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
+$$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: Makefile $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal \
 		$$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal $$(GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
-		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
+		$$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal $$(QWEN35_KERNELS) $$(QWEN35_KIVI_KERNELS) $$(QWEN35_VISION_KERNELS) | $$($(1)_$(3))
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm_metal4.air
@@ -1464,9 +1698,11 @@ QWEN35_27B_YARN_FLAGS = $(if $(filter 1,$(QWEN35_27B_YARN)),-DQ35_ROPE_YARN=1 \
 QWEN35_27B_TEMPERATURE ?= 1.0
 # The input frontend's own prompt layout: 1 is Qwen3.8's, 2 Qwen3.5's (moirae_chat_templates.h).
 QWEN35_27B_TEMPLATE ?= 1
+QWEN35_KIVI8_G128 ?= 0
 QWEN35_27B_DIR = build/qwen3.8-27b
 QWEN35_27B_FLAGS = -DQWEN35_27B -DGRANITE_8B -DMOIRAE_MODEL_ID=\"$(QWEN35_27B_MODEL)\" \
 	-DMOIRAE_MODEL_AOT_ROOT=\"$(QWEN35_27B_AOT_ROOT)\" $(QWEN35_27B_YARN_FLAGS) \
+	$(if $(filter 1,$(QWEN35_KIVI8_G128)),-DQ35_KIVI) \
 	-DQWEN35_DEFAULT_TEMPERATURE=$(QWEN35_27B_TEMPERATURE) \
 	-DMOIRAE_RMS_NORM_EPS=1e-6f -DMOIRAE_EOS_TOKEN=248044u \
 	-DMOIRAE_ALT_EOS_TOKEN=248046u -DMOIRAE_QWEN3_5_CHAT_TEMPLATE=$(QWEN35_27B_TEMPLATE) -DMOIRAE_SESSION_LINK_FAMILY=\"$(QWEN35_27B_MODEL)\" \
@@ -1479,7 +1715,7 @@ QWEN35_TOKENS = $(SRC_QWEN35)/frontend/qwen3_5_tokens.c
 define QWEN35_BACKEND_RULES
 $(call QWEN35_PRECISION_RULES,qwen3_5_27b,QWEN35_27B,$(1),$(QWEN35_27B_DIR))
 $$(QWEN35_27B_DIR)/$(1)/qwen3_5_backend: $$(QWEN35_ENGINE_SOURCES) $$(SRC_GRANITE)/backend/granite_precision_$(1).c \
-		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h \
+		$$(QWEN35_HEADERS) $$(QWEN35_SESSION_HEADERS) include/moirae_sampler.h include/moirae_generation_limit.h include/prefill_progress.h \
 		$$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels.metallib $$(QWEN35_27B_DIR)/$(1)/qwen3_5_kernels_metal4.metallib \
 		$$(SAMPLING_STAMP)
 	@echo "[$$(QWEN35_27B_MODEL)] $(1): context limit $$(QWEN35_27B_CONTEXT_$(1)) tokens (QWEN35_27B_CONTEXT=N sets it)"
@@ -1516,7 +1752,7 @@ $$(QWEN35_27B_DIR)/$(1)/qwen3_5_input_frontend: $$(SRC_QWEN)/frontend/input_qwen
 		$$(SRC_SHARED)/qwen_session.c -framework ImageIO -framework CoreGraphics -framework CoreFoundation \
 		-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Foundation -lm \
 		-o $$@
-$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h
+$$(QWEN35_27B_DIR)/$(1)/qwen3_5_output_frontend: $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) include/qwen_model_config.h $$(ANANKE)/include/moirae_wire.h
 	mkdir -p $$(@D)
 	$$(CC) $$(CFLAGS) $$(QWEN35_27B_FLAGS) -DMOIRAE_CONTEXT_LIMIT=$$(QWEN35_27B_CONTEXT_$(1))u -I$$(SRC_QWEN)/frontend $$(SRC_QWEN)/frontend/output_qwen.c $$(QWEN35_TOKENS) \
 		$$(SRC_SHARED)/shm_utils.c $$(SRC_SHARED)/uds_client.c $$(SRC_SHARED)/uds_server.c \
@@ -1555,6 +1791,27 @@ QWEN35_512K = QWEN35_27B_MODEL=qwen3.8-27b-512k \
 qwen3_5_512k_q4_k_m:
 	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K)
 
+QWEN35_512K_KIVI = $(filter-out QWEN35_27B_MODEL=% QWEN35_27B_DIR=%,$(QWEN35_512K)) \
+	QWEN35_27B_MODEL=qwen3.8-27b-512k-kivi8-g128 \
+	QWEN35_27B_DIR=build/qwen3.8-27b-512k-kivi8-g128 QWEN35_KIVI8_G128=1
+.PHONY: qwen3_5_512k_kivi8_g128_q4_k_m
+qwen3_5_512k_kivi8_g128_q4_k_m:
+	$(MAKE) qwen3_5_backend_q4_k_m qwen3_5_tools_q4_k_m $(QWEN35_512K_KIVI) SAMPLING="$(SAMPLING)"
+
+build/test_qwen3_5_kivi: tests/test_qwen3_5_kivi.c $(SRC_QWEN35)/backend/qwen3_5_kivi.c \
+		include/qwen3_5_kivi.h include/kivi_g128.h include/qwen3_5_config.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -DQWEN35_27B tests/test_qwen3_5_kivi.c $(SRC_QWEN35)/backend/qwen3_5_kivi.c -o $@
+
+.PHONY: test_qwen3_5_kivi test_qwen3_5_kivi_checkpoint
+test_qwen3_5_kivi: build/test_qwen3_5_kivi
+	build/test_qwen3_5_kivi
+	$(PYTHON) -m unittest tests.test_qwen3_5_kernels
+
+test_qwen3_5_kivi_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
+test_qwen3_5_kivi_checkpoint: qwen3_5_512k_kivi8_g128_q4_k_m
+	QWEN35_TEST_KIVI=1 $(PYTHON) -m unittest tests.test_qwen3_5_checkpoint
+
 granite_all: granite_8b_all granite_30b_all granite_30b_512k_q4_k_m granite_30b_512k_kivi8_g128_q4_k_m
 
 # ---- Mamba2 engine: Granite 4.0 H Small (hybrid with attention and MoE), Mamba-Codestral-7B (pure Mamba2) ----
@@ -1588,7 +1845,7 @@ $$($(1)_FP16)/granite_h_kernels_metal4.metallib: $$(GRANITE_H_KERNEL_DEPS) | $$(
 
 $$($(1)_FP16)/$(1)_backend: $$(GRANITE_H_BACKEND_SOURCES) $$(GRANITE_H_HEADERS) include/mamba_checkpoint.h \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/granite_h_kernels.metallib \
 		$$($(1)_FP16)/granite_h_kernels_metal4.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$($(1)_BACKEND_FLAGS) $$(LDFLAGS) $$(GRANITE_H_BACKEND_SOURCES) -o $$@
@@ -1714,7 +1971,7 @@ $$($(1)_FP16)/$(1)_kernels.metallib: $$(SRC_BITNET)/kernels/bitnet.metal include
 
 $$($(1)_FP16)/$(1)_backend: $$(BITNET_BACKEND_SOURCES) $$(BITNET_HEADERS) \
 		include/qwen_model_config.h include/shm_ipc_protocol.h include/qwen_session.h include/moirae_sampler.h \
-		include/moirae_generation_limit.h \
+		include/moirae_generation_limit.h include/prefill_progress.h \
 		$$($(1)_FP16)/$(1)_kernels.metallib $$(SAMPLING_STAMP) | $$($(1)_FP16)
 	$$(CC) $$(CFLAGS) $$($(1)_CFLAGS) $$(LDFLAGS) $$(BITNET_BACKEND_SOURCES) -o $$@
 
@@ -1815,7 +2072,7 @@ $(DEEPSEEK_FP16_DIR)/deepseek_backend \
 	$(Q4_K64_DIR)/qwen_backend_validate \
 	$(Q4_K_M_DIR)/qwen_backend \
 	$(Q4_K_M_DIR)/qwen_backend_validate \
-	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP)
+	$(Q8_0_DIR)/qwen_backend: $(SAMPLING_STAMP) include/prefill_progress.h
 
 test_qwen_output: qwen_session_create qwen_session_status qwen_input_frontend qwen_output_frontend
 	python3 tests/test_qwen_output.py
@@ -1931,9 +2188,10 @@ clean:
 	rm -rf build/granite-4.0-h-small build/mamba-codestral-7b build/zamba2-7b-instruct build/jamba-v0.1
 	rm -rf build/bitnet-b1.58-2b-4t build/falcon3-10b-instruct-1.58bit
 	rm -rf $(RWKV7_BUILD_DIR)
-	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
-		build/test_qwen3_5_video_decode build/test_qwen3_5_positions
-	rm -rf build/muse-glimmer-1.5-30b build/muse_tiny
+	rm -rf build/qwen3.8-27b build/qwen3.8-27b-512k build/qwen3.8-27b-512k-kivi8-g128 \
+		build/qwen3.5 build/qwen3_5_tiny build/test_qwen3_5_image_prep build/test_qwen3_5_video_prep \
+		build/test_qwen3_5_video_decode build/test_qwen3_5_positions build/test_qwen3_5_kivi
+	rm -rf build/muse-glimmer-1.5-30b build/muse-glimmer-1.5-30b-kivi8-g128 build/muse_tiny
 	rm -f build/bpe_tokenize_cli build/muse_tokenizer_cli build/test_sampler build/test_generation_limit \
 		build/moirae_quantize $(SAMPLING_STAMP)
 	rm -f $(BUILD_DIR)/qwen_backend $(BUILD_DIR)/qwen_input_frontend $(BUILD_DIR)/qwen_output_frontend

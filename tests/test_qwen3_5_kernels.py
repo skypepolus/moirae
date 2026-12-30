@@ -405,6 +405,104 @@ class KernelTests(unittest.TestCase):
         self.check_split_attention(tiny, 1, 19, 256, 19)
         self.check_split_attention(tiny, 3, 600, 256, 20)
 
+    def packed_cache(self, keys, values, steps):
+        width, group = 1024, 128
+        block_bytes = group * (group + 4)
+        plane_bytes = group * width * 2 + ((len(keys) + group - 1) // group) * 8 * block_bytes
+        cache = [np.zeros(plane_bytes, np.uint8), np.zeros(plane_bytes, np.uint8)]
+        first = 0
+        for tokens in steps:
+            incoming = [x[first:first + tokens].astype(np.float16) for x in (keys, values)]
+            constants = struct.pack("<IIII", 4, 256, first, tokens)
+            completed = (first + tokens) // group - first // group
+            if completed:
+                out = self.run_kernel(
+                    "q35_kivi_pack_keys", (width, completed, 1), (32, 1, 1),
+                    {0: cache[0], 1: incoming[0]}, {2: constants}, [0])
+                cache[0] = np.frombuffer(out[0], np.uint8).copy()
+            out = self.run_kernel(
+                "q35_kivi_append", (tokens, 8, 1), (32, 1, 1),
+                {0: cache[0], 1: cache[1], 2: incoming[0], 3: incoming[1]}, {4: constants}, [0, 1])
+            cache = [np.frombuffer(out[i], np.uint8).copy() for i in (0, 1)]
+            first += tokens
+        expected = [x.copy().reshape(-1, width) for x in (keys, values)]
+        for value, original in enumerate((keys, values)):
+            packed = max(0, first - group) if value else first // group * group
+            for begin in range(0, packed, group):
+                count = min(group, packed - begin)
+                for channel in range(0, width, group):
+                    x = original.reshape(-1, width)[begin:begin + count, channel:channel + group]
+                    axis = 1 if value else 0
+                    lo = x.min(axis=axis).astype(np.float16).astype(np.float32)
+                    step = ((x.max(axis=axis) - lo) / 255).astype(np.float16).astype(np.float32)
+                    affine = np.stack((step, lo), axis=-1).astype(np.float16)
+                    divide = np.where(step == 0, 1, step)
+                    scaled = ((x - (lo[:, None] if value else lo)) /
+                              (divide[:, None] if value else divide))
+                    codes = np.clip(np.floor(scaled + 0.5), 0, 255).astype(np.uint8)
+                    position = group * width * 2 + (begin // group * 8 + channel // group) * block_bytes
+                    actual = cache[value][position:position + block_bytes]
+                    np.testing.assert_array_equal(
+                        np.frombuffer(actual[:512], np.float16).reshape(group, 2)[:len(affine)], affine)
+                    stored = actual[512:].reshape(group, group)[:count]
+                    different = stored != codes
+                    # Metal's approximate division can choose the other adjacent code at a half-step.
+                    self.assertLessEqual(np.abs(stored.astype(np.int16) - codes).max(), 1)
+                    np.testing.assert_allclose(
+                        (scaled - np.floor(scaled))[different], 0.5, rtol=0, atol=3e-5)
+                    decoded = (stored.astype(np.float32) *
+                               (step[:, None] if value else step) + (lo[:, None] if value else lo))
+                    expected[value][begin:begin + count, channel:channel + group] = half(decoded)
+        return cache, [x.reshape(original.shape) for x, original in zip(expected, (keys, values))]
+
+    def test_kivi_pack_across_tail_wraps_and_constant_channels(self):
+        rng = np.random.default_rng(87)
+        keys = half(rng.normal(size=(2177, 4, 256)))
+        values = half(rng.normal(size=keys.shape))
+        keys[:, 0, :4] = 0.25
+        values[:, 1, 128:] = -0.5
+        caches = []
+        for steps in ((127, 1, 1, 2048), (2048, 129)):
+            with self.subTest(steps=steps):
+                caches.append(self.packed_cache(keys, values, steps)[0])
+        for plane in (0, 1):
+            np.testing.assert_array_equal(caches[0][plane], caches[1][plane])
+
+    def test_kivi_split_and_flash_match_the_quantized_reference(self):
+        rng = np.random.default_rng(88)
+        for steps, tokens in (((127,), 1), ((128,), 3), ((128, 1), 8), ((129, 144), 33),
+                              ((512, 7), 70), ((32768,), 1)):
+            with self.subTest(steps=steps, tokens=tokens):
+                first = sum(steps)
+                keys = half(rng.normal(size=(first + tokens, 4, 256)))
+                values = half(rng.normal(size=keys.shape))
+                cache, (quantized_k, quantized_v) = self.packed_cache(keys, values, steps)
+                q = half(rng.normal(size=(tokens, 24, 256)))
+                gate = half(rng.normal(size=q.shape))
+                expected = reference.attend(q, quantized_k, quantized_v, gate, first)
+                if tokens <= 8:
+                    chunk = 256 if first >= 32768 else 128
+                    splits = (first + tokens + chunk - 1) // chunk
+                    params = struct.pack("<IIIIIII", 24, 4, 256, first, tokens, splits, chunk)
+                    partials = self.run_kernel(
+                        "q35_kivi_split", (splits, 4, tokens), (256, 1, 1),
+                        {0: tokens * 24 * splits * 258 * 4, 1: q.astype(np.float16),
+                         2: cache[0], 3: cache[1], 4: keys[first:].astype(np.float16),
+                         5: values[first:].astype(np.float16)}, {6: params}, [0])[0]
+                    result = self.run_kernel(
+                        "q35_attention_merge", (tokens, 24, 1), (256, 1, 1),
+                        {0: expected.size * 2, 1: np.frombuffer(partials, np.float32),
+                         2: gate.astype(np.float16)}, {3: params}, [0])
+                else:
+                    result = self.run_kernel(
+                        "q35_kivi_flash", ((tokens + 31) // 32, 48, 1), (128, 1, 1),
+                        {0: expected.size * 2, 1: q.astype(np.float16), 2: cache[0], 3: cache[1],
+                         4: gate.astype(np.float16), 5: keys[first:].astype(np.float16),
+                         6: values[first:].astype(np.float16)},
+                        {7: struct.pack("<IIIII", 24, 4, 256, first, tokens)}, [0])
+                actual = np.frombuffer(result[0], np.float16).astype(np.float32).reshape(expected.shape)
+                np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

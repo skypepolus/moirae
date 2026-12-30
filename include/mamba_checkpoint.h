@@ -21,11 +21,11 @@
  * A hybrid (Mamba and attention layers), or a dense model with sliding attention
  * rings, also keeps a key/value cache that grows with the context, so the
  * history cannot start over: the cache is as large as the context window. What
- * a checkpoint can still give it is a fast restart. The backend keeps linear
- * cache rows in <session>/attention.kv, writes them out, and only then writes
+ * a checkpoint can still give it is a fast restart. The backend writes linear
+ * cache rows or sealed groups to <session>/attention.kv and only then writes
  * mamba.state with MAMBA_CHECKPOINT_HAS_KV set. Muse uses the state payload for
- * an immutable snapshot of its sliding rings, so later ring overwrites cannot
- * make the previous checkpoint inconsistent. A restarted backend that finds a
+ * an immutable snapshot of its sliding rings and, for KIVI, the raw global
+ * tails and partial V blocks. Later overwrites cannot invalidate the snapshot. A backend with a
  * matching pair resumes at covers_end instead of replaying the whole history.
  *
  * The backend writes <session>/mamba.state when the history is half full. The
@@ -48,7 +48,7 @@ typedef struct __attribute__((packed)) {
     uint32_t epoch;
     uint32_t flags;            /* MAMBA_CHECKPOINT_*; zero before hybrids were supported */
     uint64_t covers_end;       /* history offset the state has absorbed up to */
-    uint64_t ssm_bytes;        /* recurrent state, or a Muse sliding-ring snapshot */
+    uint64_t ssm_bytes;        /* recurrent state, or a Muse ring and tail snapshot */
     uint64_t conv_bytes;
     uint8_t fingerprint[MAMBA_CHECKPOINT_FINGERPRINT_SIZE];
 } MambaCheckpointHeader;

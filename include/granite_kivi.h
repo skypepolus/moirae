@@ -5,14 +5,13 @@
 #include <stdint.h>
 #endif
 #include "granite_config.h"
+#include "kivi_g128.h"
 
 /* Each plane starts with an FP16 ring per layer. Each subsequent block has
  * 128 FP16 (step, minimum) pairs and 128 x 128 unsigned codes per KV head. */
-#define KIVI_GROUP 128u
 #define KIVI_SPLITS 40u
 #define KIVI_MERGE_THREADS (4u * KIVI_GROUP)
 #define KIVI_TAIL_BYTES (KIVI_GROUP * GRANITE_KV_WIDTH * 2u)
-#define KIVI_BLOCK_BYTES (KIVI_GROUP * (KIVI_GROUP + 4u))
 #define KIVI_PARTIAL_BYTES ((KIVI_GROUP + 2u) * GRANITE_GROUP * 4u)
 
 typedef struct {
@@ -30,9 +29,7 @@ static inline uint64_t granite_kivi_plane_bytes(uint32_t capacity) {
 
 #ifndef __METAL_VERSION__
 static inline uint64_t granite_kivi_live_bytes(uint32_t previous) {
-    uint64_t tails = previous % KIVI_GROUP + (previous < KIVI_GROUP ? previous : KIVI_GROUP);
-    uint64_t codes = (2ull * previous - tails) * GRANITE_KV_WIDTH;
-    return GRANITE_LAYERS * (codes + (codes / KIVI_GROUP) * 4 + tails * GRANITE_KV_WIDTH * 2);
+    return GRANITE_LAYERS * kivi_layer_live_bytes(previous, GRANITE_KV_WIDTH);
 }
 
 typedef struct {

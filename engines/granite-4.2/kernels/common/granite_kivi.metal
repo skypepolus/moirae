@@ -1,28 +1,10 @@
 #include "granite_kivi.h"
 
-/* K has one affine pair per channel over 128 positions. V has one per
- * position over 128 channels. Neither groups across heads. */
-struct KiviBlock {
-    half2 affine[KIVI_GROUP];
-    uchar codes[KIVI_GROUP][KIVI_GROUP];
-};
 struct KiviPartial {
     float4 maximum, sum;
     float4 value[KIVI_GROUP];
 };
-static_assert(sizeof(KiviBlock) == KIVI_BLOCK_BYTES);
 static_assert(sizeof(KiviPartial) == KIVI_PARTIAL_BYTES);
-
-static inline half2 kivi_range(float4 x) {
-    float lo = simd_min(min(min(x.x, x.y), min(x.z, x.w)));
-    float hi = simd_max(max(max(x.x, x.y), max(x.z, x.w)));
-    return half2((hi - lo) / 255.0f, lo);
-}
-
-static inline uchar4 kivi_codes(float4 x, half2 range) {
-    if (range.x == 0.0h) return uchar4(0);
-    return uchar4(clamp(floor((x - float(range.y)) / float(range.x) + 0.5f), 0.0f, 255.0f));
-}
 
 kernel void granite_kivi_pack_keys(
     device uchar *pool [[buffer(0)]], device const half *keys [[buffer(1)]],

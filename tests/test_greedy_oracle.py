@@ -26,12 +26,15 @@ import numpy as np
 
 MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 MUSE = "muse-glimmer-1.5-30b"
+MUSE_KIVI = MUSE + "-kivi8-g128"
 
 # engine -> build directory, binary prefix, backend path, AOT directory holding
 # the oracles, and (for engines with several precisions) the weights variable.
 ENGINES = {
     MUSE: dict(build=f"build/{MUSE}/q4_k", prefix="muse",
                backend=f"build/{MUSE}/q4_k/muse_glimmer_backend", aot=MUSE),
+    MUSE_KIVI: dict(build=f"build/{MUSE_KIVI}/q4_k", prefix="muse",
+                    backend=f"build/{MUSE_KIVI}/q4_k/muse_glimmer_backend", aot=MUSE),
     "deepseek-v2": dict(build="build/deepseek-v2-lite-chat", prefix="deepseek_v2",
                         backend="build/deepseek-v2-lite-chat/{precision}/deepseek_v2_backend",
                         aot="deepseek-v2-lite-chat"),
@@ -294,8 +297,8 @@ def muse_feature_cosine(build, session, weights, grid, reference):
     return float(np.dot(actual, expected) / norm)
 
 
-def run_muse_case(name, case, fixtures, weights, timeout):
-    build = Path(ENGINES[MUSE]["build"])
+def run_muse_case(name, case, fixtures, weights, timeout, engine=MUSE):
+    build = Path(ENGINES[engine]["build"])
     assets = (MOIRAE / "bin" / MUSE).resolve()
     vision = assets / "muse_glimmer_vision_aot.bin"
     with tempfile.TemporaryDirectory(prefix="muse-", dir="/tmp") as directory:
@@ -319,7 +322,7 @@ def run_muse_case(name, case, fixtures, weights, timeout):
             backend = None
             try:
                 wait_for(session / "output.sock", 30, output)
-                backend = subprocess.Popen([ENGINES[MUSE]["backend"], "--session-id", sid,
+                backend = subprocess.Popen([ENGINES[engine]["backend"], "--session-id", sid,
                                             "--shutdown-on-complete"], env=env, stdout=info, stderr=info)
                 wait_for(session / "backend.sock", 300, backend)
                 submit_muse_prompt(build / "muse_input_frontend", session, env, fixtures, case)
@@ -335,7 +338,8 @@ def run_muse_case(name, case, fixtures, weights, timeout):
 
         text = log.read_text()
         if "Sampling: temperature" in text:
-            raise RuntimeError("rebuild the greedy backend with make test_muse_oracle")
+            profile = " MUSE_KIVI8_G128=1" if engine == MUSE_KIVI else ""
+            raise RuntimeError("rebuild the greedy backend with make test_muse_oracle" + profile)
         prefill = re.search(r"Prefill complete: (\d+) tokens", text)
         decode = re.search(r"Generation complete: (\d+) tokens in ([\d.]+) s", text)
         if not prefill or not decode:
@@ -348,8 +352,11 @@ def run_muse_case(name, case, fixtures, weights, timeout):
         if len(tokens) != end:
             raise RuntimeError("truncated Muse token history")
         reply = wire.read_bytes()
-        if not reply.startswith(b"\x02") or reply[-1:] not in (b"\x03", b"\x17"):
+        prefix, begin, body = reply.partition(b"\x02")
+        if (not begin or not re.fullmatch(rb"(?:[\x0e\x0f][0-9]+/[0-9]+\x1a)*", prefix)
+                or body[-1:] not in (b"\x03", b"\x17")):
             raise RuntimeError(f"{name}: invalid Muse reply framing")
+        reply = begin + body
         eos = reply.endswith(b"\x03")
         if name == "tool":
             start, stop = b"\x1d<tool_call>\x1a", b"\x1d</tool_call>\x1a"
@@ -561,17 +568,18 @@ def main():
     args = parser.parse_args()
     if args.all:
         sys.exit(0 if run_suite(args.timeout) else 1)
-    if args.compare_engine == MUSE or (args.engine == MUSE and args.compare_engine):
+    muse = args.engine in (MUSE, MUSE_KIVI)
+    if args.compare_engine in (MUSE, MUSE_KIVI) or (muse and args.compare_engine):
         parser.error("Muse uses the matched INT4 oracle, not a comparison engine")
-    args.precision = args.precision or ("q4_k" if args.engine == MUSE else "fp16")
-    if (args.engine == MUSE) != (args.precision == "q4_k"):
+    args.precision = args.precision or ("q4_k" if muse else "fp16")
+    if muse != (args.precision == "q4_k"):
         parser.error("q4_k is required for Muse and not supported by the other engines")
-    if args.engine == MUSE:
+    if muse:
         fixtures = args.oracle_dir or Path(__file__).parent / "fixtures/muse"
         cases = json.loads((fixtures / "reference.json").read_text())
         if not cases:
             sys.exit(f"no Muse captures in {fixtures}")
-        results = [run_muse_case(name, case, fixtures, args.weights, args.timeout)
+        results = [run_muse_case(name, case, fixtures, args.weights, args.timeout, args.engine)
                    for name, case in cases.items()]
     else:
         engine = ENGINES[args.engine]
