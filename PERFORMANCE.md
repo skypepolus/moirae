@@ -194,6 +194,16 @@ also exact, but one-SIMD MPP execution was slower than the original four-SIMD
 operation: paired 8K runs measured 16.74-17.07 s against 14.76-15.72 s, with
 the same generated token hash. This grouped path was removed as well.
 
+Granite KIVI prefill now reserves 4,096-row activation buffers but keeps
+2,048-token chunks for short submissions. At 16,384 new tokens or more it
+uses 4,096-token chunks automatically, avoiding the Q4 scratch decode and
+read for half as many matrix invocations. At 8K, 4K chunks regressed to
+15.007 s from 14.727 s, so the old boundary remains there. At 16K they
+improved from 34.886 s to 33.830 s. A 32K run improved from 97.718 s to
+89.390 s from nominal pressure (both output hashes matched); another 4K run
+reached 83.423 s from pressure level 1. `MOIRAE_GRANITE_PREFILL_CHUNK`
+overrides the automatic boundary from 1 to 4,096.
+
 A Qwen KIVI flash experiment grouped four of the six query heads that share a
 KV head, then handled the remaining pair in a second workgroup. It matched the
 packed-cache reference and the generated token hash, but the 8-token head

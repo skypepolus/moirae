@@ -107,7 +107,12 @@ int connect_uds(const char* socket_path);
 int send_control_frame(int sock, const UDSControlFrame* frame);
 void* map_readonly_aot_file(const char* filepath, size_t* out_size);
 
+#if GRANITE_KIVI
+#define MAX_PREFILL_TOKENS 4096
+#define GRANITE_LARGE_PREFILL_THRESHOLD 16384u
+#else
 #define MAX_PREFILL_TOKENS 2048
+#endif
 #if GRANITE_TRANSMLA
 #define GRANITE_BATCH_PREFILL_TOKENS 64u
 #else
@@ -1068,24 +1073,27 @@ int main(int argc, char** argv) {
 #else
         MOIRAE_PREFILL_CHUNK_LIMIT;
 #endif
+#if GRANITE_KIVI
+    int prefill_chunk_configured = 0;
+#endif
     const char* prefill_chunk = getenv("MOIRAE_GRANITE_PREFILL_CHUNK");
     if (prefill_chunk && *prefill_chunk) {
         char* end = NULL;
         unsigned long parsed = strtoul(prefill_chunk, &end, 10);
-        if (!*end && parsed >= 1 && parsed <= MOIRAE_PREFILL_CHUNK_LIMIT
-#if GRANITE_TRANSMLA
-            && parsed <= GRANITE_BATCH_PREFILL_TOKENS
-#endif
-            )
+        if (!*end && parsed >= 1 && parsed <= GRANITE_BATCH_PREFILL_TOKENS
+            ) {
             prefill_chunk_limit = (uint32_t)parsed;
-        else {
+#if GRANITE_KIVI
+            prefill_chunk_configured = 1;
+#endif
+        } else {
 #if GRANITE_TRANSMLA
             fprintf(stderr, "[Backend] Invalid MOIRAE_GRANITE_PREFILL_CHUNK; expected "
                     "1-%u for the TransMLA backend.\n",
                     (unsigned)GRANITE_BATCH_PREFILL_TOKENS);
 #else
             fprintf(stderr, "[Backend] Invalid MOIRAE_GRANITE_PREFILL_CHUNK; expected 1-%u.\n",
-                    (unsigned)MOIRAE_PREFILL_CHUNK_LIMIT);
+                    (unsigned)GRANITE_BATCH_PREFILL_TOKENS);
 #endif
             return 1;
         }
@@ -1223,6 +1231,11 @@ int main(int argc, char** argv) {
         uint64_t prefill_end = history_end < context_limit_end ? history_end : context_limit_end;
         uint64_t prefill_start = processed_history_end;
         uint64_t prefill_token_count = prefill_end - prefill_start;
+        uint32_t turn_prefill_chunk_limit = prefill_chunk_limit;
+#if GRANITE_KIVI
+        if (!prefill_chunk_configured && prefill_token_count >= GRANITE_LARGE_PREFILL_THRESHOLD)
+            turn_prefill_chunk_limit = GRANITE_BATCH_PREFILL_TOKENS;
+#endif
         double prefill_start_time = get_time_sec();
         PrefillProgress progress = prefill_begin(output_path, &frame, prefill_token_count, GRANITE_LAYERS);
 #ifdef GRANITE_PREFILL_CHECKPOINT
@@ -1233,8 +1246,8 @@ int main(int argc, char** argv) {
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
 #if !GRANITE_KIVI
-            if (chunk_tokens > prefill_chunk_limit) {
-                chunk_tokens = prefill_chunk_limit;
+            if (chunk_tokens > turn_prefill_chunk_limit) {
+                chunk_tokens = turn_prefill_chunk_limit;
             }
 #endif
             uint32_t last_rows = chunk_tokens;
@@ -1257,7 +1270,7 @@ int main(int argc, char** argv) {
 #if GRANITE_KIVI
                 last_rows = kivi_prefill(&fstate, session.tokens + processed_history_end,
                                          chunk_tokens, current_seq_len, absolute_position,
-                                         prefill_chunk_limit, &progress);
+                                         turn_prefill_chunk_limit, &progress);
                 if (!last_rows) {
                     progress_failed = 1;
                     break;
