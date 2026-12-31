@@ -177,7 +177,7 @@ kernel void qwen_gemv_q4_k_m(
             if (index >= blocks_per_row) continue;
             device const block_q6_K& block = row_weights[index];
             float d = float(block.d);
-#if defined(GRANITE_30B_KIVI8_G128)
+#if defined(GRANITE_30B_KIVI8_G128) || defined(Q35_KIVI)
             // Q6_K blocks have a 210-byte stride, so loads must remain unaligned.
             uint ql0 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + position)));
             uint ql1 = as_type<uint>(uchar4(*(device const packed_uchar4*)(block.ql + half_block * 64 + 32 + position)));
@@ -189,7 +189,7 @@ kernel void qwen_gemv_q4_k_m(
 #endif
             char4 scales_low = *(device const packed_char4*)(block.scales + half_block * 8);
             char4 scales_high = *(device const packed_char4*)(block.scales + half_block * 8 + 4);
-#if defined(GRANITE_30B_KIVI8_G128)
+#if defined(GRANITE_30B_KIVI8_G128) || defined(Q35_KIVI)
             float4 q0 = float4(as_type<uchar4>((ql0 & 0x0f0f0f0fu) | ((qh << 4) & 0x30303030u))) - 32;
             float4 q1 = float4(as_type<uchar4>((ql1 & 0x0f0f0f0fu) | ((qh << 2) & 0x30303030u))) - 32;
             float4 q2 = float4(as_type<uchar4>(((ql0 >> 4) & 0x0f0f0f0fu) | (qh & 0x30303030u))) - 32;

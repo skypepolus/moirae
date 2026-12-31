@@ -48,7 +48,8 @@ struct Q35Forward {
 /* A few tokens (decoding) are attended in key ranges of their own: q35_attention_split. */
 #define SPLIT_MAX_TOKENS 8
 #define SPLIT_MAX_RANGES 128
-#define SPLIT_KIVI_DECODE_RANGES 256
+#define SPLIT_KIVI_DECODE_RANGES 64
+#define SPLIT_KIVI_DECODE_RANGES_MAX 256
 #define SPLIT_FEW_RANGES 16u /* while a range is shorter than a tile */
 #define SPLIT_MIN_RANGE 16u
 #define SPLIT_TILE 256u      /* the positions a threadgroup of the kernel takes at a time */
@@ -56,8 +57,8 @@ _Static_assert(SPLIT_MAX_RANGES <= 256 && Q35_HEAD_DIM <= 256,
                "q35_attention_merge gives a thread of its 256 to a range and q35_attention_split one to a dimension");
 /* Threadgroups a head takes in q35_attention_flash_<head size> (the DSPLIT of its instance in the kernel file). */
 #define FLASH_DSPLIT (Q35_HEAD_DIM == 256 ? 2u : 1u)
-_Static_assert(SPLIT_KIVI_DECODE_RANGES <= 256 &&
-               SPLIT_KIVI_DECODE_RANGES <= SPLIT_MAX_TOKENS * SPLIT_MAX_RANGES,
+_Static_assert(SPLIT_KIVI_DECODE_RANGES_MAX <= 256 &&
+               SPLIT_KIVI_DECODE_RANGES_MAX <= SPLIT_MAX_TOKENS * SPLIT_MAX_RANGES,
                "single-token KIVI splits must fit the merge and existing partials buffer");
 #define CONV_STATE_BYTES ((size_t)Q35_CONV_CHANNELS * (Q35_CONV_TAPS - 1) * 4)
 #define DELTA_STATE_BYTES ((size_t)Q35_V_HEADS * Q35_V_DIM * Q35_K_DIM * 4)
@@ -173,6 +174,28 @@ static void add_and_norm(const Q35Forward *f, void *in, const TensorRef *weight,
     }
 }
 
+#ifdef Q35_KIVI
+static uint32_t q35_kivi_decode_ranges(void) {
+    static uint32_t resolved = 0;
+    if (resolved) return resolved;
+    const char *setting = getenv("MOIRAE_QWEN_KIVI_SPLIT_RANGES");
+    if (!setting || !*setting) {
+        resolved = SPLIT_KIVI_DECODE_RANGES;
+        return resolved;
+    }
+    char *end = NULL;
+    unsigned long parsed = strtoul(setting, &end, 10);
+    if (*end || parsed < 1 || parsed > SPLIT_KIVI_DECODE_RANGES_MAX) {
+        fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_KIVI_SPLIT_RANGES; expected 1-%u.\n",
+                (unsigned)SPLIT_KIVI_DECODE_RANGES_MAX);
+        exit(1);
+    }
+    resolved = (uint32_t)parsed;
+    return resolved;
+}
+
+#endif
+
 static void custom(const char *kernel, const MetalBinding *bindings, uint32_t count, const void *params,
                    uint32_t size, uint32_t gx, uint32_t gy, uint32_t tx) {
     const uint32_t groups[3] = {gx, gy, 1}, threads[3] = {tx, 1, 1};
@@ -269,7 +292,7 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
          * as the partials budget allows. */
         uint32_t ranges = SPLIT_MAX_RANGES;
 #ifdef Q35_KIVI
-        if (tokens == 1) ranges = SPLIT_KIVI_DECODE_RANGES;
+        if (tokens == 1) ranges = q35_kivi_decode_ranges();
 #endif
         uint32_t chunk = ((length + SPLIT_FEW_RANGES - 1) / SPLIT_FEW_RANGES + 7) / 8 * 8;
         if (chunk < SPLIT_MIN_RANGE) chunk = SPLIT_MIN_RANGE;

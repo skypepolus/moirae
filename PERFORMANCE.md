@@ -277,6 +277,25 @@ faster in isolated 16K runs, but the independent packed-cache reference
 found NaNs on token 24/head 0 for 33- and 70-token partial tails. It was
 removed; full-block reply hashes were not sufficient parity evidence.
 
+At exactly 32K Qwen KIVI decode, the 256-range cap rounded to 129 actual
+ranges and measured 74.79% in a three-run harness. A cap of 128 rounded to
+65 ranges and fell to 74.37%; 40 rounded to 33 and fell to 73.35%. A cap of
+64 rounds to 43 768-position ranges and preserved the baseline reply hash.
+Combining that dispatch with the word-load Q6_K path for unaligned 210-byte
+blocks produced a five-run median of 460.65 GB/s, 75.024%, at 27.42 tok/s;
+the range was 74.09-75.15%. Qwen KIVI uses this pair by default and
+`MOIRAE_QWEN_KIVI_SPLIT_RANGES=1..256` remains diagnostic.
+
+The 640-position direct-chunk override was exact but rejected at 73.76%;
+hoisting invariant query vectors outside the tile loop was exact but
+regressed the five-run median to 74.43% from extra register lifetime.
+
+A 256-thread Qwen prefill kernel shared packed K and query staging across
+both 128-coordinate halves while retaining independent scores and online
+softmax state. It matched the quantized partial-tail reference, but the
+32K pipeline measured 78.170 s against 78.479 s (0.4%) and ended above
+nominal thermal pressure, so the kernel was removed.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
