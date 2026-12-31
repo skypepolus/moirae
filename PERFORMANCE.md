@@ -236,6 +236,12 @@ sometimes faster at 16K, but the reversed pair was slower: 31.666 s for MPP
 against 31.193 s for the SIMD kernel; at 8K it was 13.549 s against
 13.121 s. The tensor path was removed.
 
+Granite KIVI MPP attention was also tested with 64 rather than 32 key
+positions per tile. Halving the tile/barrier count preserved exact output but
+did not improve the pipeline: 8K measured 14.811-15.623 s and 16K 32.407 s,
+inside or above the existing 32-key ranges. The 30 KiB shared-memory variant
+was removed.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
