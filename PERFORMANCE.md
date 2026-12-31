@@ -188,6 +188,12 @@ MPP/PV chains cost more than the duplicate cache reads they removed. Paired
 M5 runs were 16.4-16.7 s against 14.9-16.4 s at 8K and 40.0-40.6 s against
 33.5-33.8 s at 16K. Its fallback was restored.
 
+A second Granite form gave each of the four query heads its own SIMD group,
+sharing the packed K/V tile and avoiding the sequential MPP/PV chains. It was
+also exact, but one-SIMD MPP execution was slower than the original four-SIMD
+operation: paired 8K runs measured 16.74-17.07 s against 14.76-15.72 s, with
+the same generated token hash. This grouped path was removed as well.
+
 A Qwen KIVI flash experiment grouped four of the six query heads that share a
 KV head, then handled the remaining pair in a second workgroup. It matched the
 packed-cache reference and the generated token hash, but the 8-token head
