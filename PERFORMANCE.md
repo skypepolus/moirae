@@ -230,6 +230,19 @@ reply hash matched. The M5 KIVI Q4_K_M Qwen profile therefore selects
 128×48 by default; Granite and Muse retain 128×32, and
 `MOIRAE_QWEN_F16_PREFILL_TILE=128x32` restores the shared prior tile.
 
+A 128×64 tile improves Granite. Its 32 KiB staging remains FP32, so output
+elements are stored with the same path as the smaller tiles. Granite measured
+14.267-14.656 s at 8K against 14.863-14.940 s, 31.235 s at 16K against
+32.197-32.977 s, and 78.666 s at 32K against 88.913 s. All generated-token
+hashes matched. The M5 Granite KIVI profile selects 128×64 by default,
+independent of Qwen's 128×48 path.
+
+A 128×128 tile was bit-exact only by exporting the FP32 cooperative result
+element by element into a 32 KiB FP16 staging tile. That path took 62.154 s
+on Granite and 57.763 s on Qwen at 8K, against roughly 14 s, so it was
+removed. A half-precision accumulator compiled but changed 52.5% of the
+synthetic outputs and was rejected before end-to-end timing.
+
 A Metal 4 tensor version of Qwen KIVI flash staged the same packed K/V into
 threadgroup memory and ran the QK/PV products with MPP. It was exact and
 sometimes faster at 16K, but the reversed pair was slower: 31.666 s for MPP

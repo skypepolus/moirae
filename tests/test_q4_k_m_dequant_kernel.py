@@ -199,6 +199,9 @@ class DequantKernelTests(unittest.TestCase):
         deep = self.direct_f16_gemm(
             "qwen_gemm_batched_metal4_f16_direct_128x48", 128, 48)
         np.testing.assert_array_equal(deep, original)
+        deepest = self.direct_f16_gemm(
+            "qwen_gemm_batched_metal4_f16_direct_128x64", 128, 64)
+        np.testing.assert_array_equal(deepest, original)
 
 if __name__ == "__main__":
     unittest.main()
