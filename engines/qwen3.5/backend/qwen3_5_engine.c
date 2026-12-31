@@ -764,6 +764,25 @@ int main(int argc, char** argv) {
     if (moirae_budget_check("Backend", weights_size,
                             kv_pool_size + metal_reserved_bytes() +
                             q4_prefill_scratch_bytes()) != 0) return 1;
+    uint32_t prefill_chunk_limit = Q35_DEFAULT_PREFILL_TOKENS;
+#ifdef Q35_KIVI
+    int prefill_chunk_configured = 0;
+#endif
+    const char *prefill_chunk = getenv("MOIRAE_QWEN_PREFILL_CHUNK");
+    if (prefill_chunk && *prefill_chunk) {
+        char *end = NULL;
+        unsigned long parsed = strtoul(prefill_chunk, &end, 10);
+        if (!*end && parsed >= 1 && parsed <= Q35_MAX_TOKENS) {
+            prefill_chunk_limit = (uint32_t)parsed;
+#ifdef Q35_KIVI
+            prefill_chunk_configured = 1;
+#endif
+        } else {
+            fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_PREFILL_CHUNK; expected 1-%u.\n",
+                    (unsigned)Q35_MAX_TOKENS);
+            return 1;
+        }
+    }
 
     // 6. Active session state; absolute history positions are separate from local KV slots.
     uint64_t context_start_offset =
@@ -924,6 +943,11 @@ int main(int argc, char** argv) {
             context_start_offset + session.metadata->context_limit;
         uint64_t prefill_end = history_end < context_limit_end ? history_end : context_limit_end;
         uint64_t prefill_start = processed_history_end;
+        uint32_t turn_prefill_chunk_limit = prefill_chunk_limit;
+#ifdef Q35_KIVI
+        if (!prefill_chunk_configured && prefill_end - prefill_start >= Q35_MAX_TOKENS)
+            turn_prefill_chunk_limit = Q35_MAX_TOKENS;
+#endif
         uint64_t prefill_token_count = prefill_end - prefill_start;
         uint32_t next_token = 0;
         int has_next_token = 0;
@@ -951,7 +975,7 @@ int main(int argc, char** argv) {
         int progress_failed = 0;
         while (processed_history_end < prefill_end) {
             uint32_t chunk_tokens = (uint32_t)(prefill_end - processed_history_end);
-            if (chunk_tokens > Q35_MAX_TOKENS) chunk_tokens = Q35_MAX_TOKENS;
+            if (chunk_tokens > turn_prefill_chunk_limit) chunk_tokens = turn_prefill_chunk_limit;
 
             if (chunk_tokens == 1) {
                 *(uint32_t*)metal_buffer_contents(out_token_id) = session.tokens[processed_history_end];

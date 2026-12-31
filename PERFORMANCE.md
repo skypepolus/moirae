@@ -237,6 +237,15 @@ elements are stored with the same path as the smaller tiles. Granite measured
 hashes matched. The M5 Granite KIVI profile selects 128×64 by default,
 independent of Qwen's 128×48 path.
 
+Qwen KIVI prefill also benefits from larger chunks after the 128×48 GEMM
+change. With 4K chunks, 8K measured 12.704-12.710 s against
+12.995-13.637 s for 2K, and 16K measured 30.840-31.182 s against
+31.368-31.682 s. Extending to 8K measured 12.412-12.423 s at 8K, 30.489 s
+at 16K, and 79.918 s at 32K against 81.200 s with 4K. A 16K chunk measured
+79.632 s at 32K, essentially equal to 8K. Qwen KIVI now uses 8,192-token
+chunks for submissions of that size or larger, keeps 2,048 below the
+threshold, and accepts `MOIRAE_QWEN_PREFILL_CHUNK=1..8192`.
+
 A 128×128 tile was bit-exact only by exporting the FP32 cooperative result
 element by element into a 32 KiB FP16 staging tile. That path took 62.154 s
 on Granite and 57.763 s on Qwen at 8K, against roughly 14 s, so it was
@@ -261,6 +270,12 @@ packed K/V tile. The kernel was exact but slower: 32.700-31.967 s at 16K in
 the two orders against 31.132-30.806 s for the original path. Serial query
 staging and final output staging outweighed the lower K/V tile traffic, so
 the grouped-six kernel was removed.
+
+A fused-half variant shared QK and packed-K/V staging across the two
+128-coordinate output halves. It worked for full 32-token blocks and looked
+faster in isolated 16K runs, but the independent packed-cache reference
+found NaNs on token 24/head 0 for 33- and 70-token partial tails. It was
+removed; full-block reply hashes were not sufficient parity evidence.
 
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe

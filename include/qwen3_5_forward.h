@@ -7,7 +7,12 @@
 #include "qwen3_5_weights.h"
 
 /* The most tokens one forward pass takes (its activation buffers are this many rows). */
-#define Q35_MAX_TOKENS 2048
+#define Q35_DEFAULT_PREFILL_TOKENS 2048u
+#ifdef Q35_KIVI
+#define Q35_MAX_TOKENS 8192
+#else
+#define Q35_MAX_TOKENS Q35_DEFAULT_PREFILL_TOKENS
+#endif
 
 typedef struct Q35Forward Q35Forward;
 
