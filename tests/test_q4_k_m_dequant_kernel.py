@@ -190,12 +190,15 @@ class DequantKernelTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         return np.frombuffer(result_path.read_bytes(), np.float16)[:m * n].reshape(m, n)
 
-    def test_predecoded_f16_128_by_32_tile_matches_64_by_64(self):
+    def test_predecoded_f16_tiles_match_64_by_64(self):
         original = self.direct_f16_gemm(
             "qwen_gemm_batched_metal4_f16_direct", 64, 64)
         wide = self.direct_f16_gemm(
             "qwen_gemm_batched_metal4_f16_direct_128x32", 128, 32)
         np.testing.assert_array_equal(wide, original)
+        deep = self.direct_f16_gemm(
+            "qwen_gemm_batched_metal4_f16_direct_128x48", 128, 48)
+        np.testing.assert_array_equal(deep, original)
 
 if __name__ == "__main__":
     unittest.main()

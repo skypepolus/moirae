@@ -221,6 +221,15 @@ row reuse without filling threadgroup memory, yet paired 8K runs measured
 15.169 s against 14.703 s on Granite and 14.184 s against 14.078 s on Qwen.
 The generated-token hashes remained identical in all four runs.
 
+A 128×48 direct tile is useful for Qwen but not Granite. It uses 24 KiB of
+output staging and lowers the output-tile dispatch count. Qwen measured
+13.797-14.181 s at 8K against 13.339-14.435 s, 30.704-31.091 s at 16K
+against 32.680-34.793 s, and 82.026 s at 32K against 84.613 s. Granite
+improved at 8K but regressed at 16K (32.533 s against 32.197 s). Every
+reply hash matched. The M5 KIVI Q4_K_M Qwen profile therefore selects
+128×48 by default; Granite and Muse retain 128×32, and
+`MOIRAE_QWEN_F16_PREFILL_TILE=128x32` restores the shared prior tile.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:

@@ -49,6 +49,7 @@ static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
 static id<MTLComputePipelineState> pso_dequant_q4_f16 = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_f16 = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_f16_128x32 = nil;
+static id<MTLComputePipelineState> pso_gemm_q4_f16_128x48 = nil;
 static id<MTLBuffer> q4_f16_scratch = nil;
 static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
 static id<MTLComputePipelineState> pso_rope_batched = nil;
@@ -233,6 +234,8 @@ int metal_build_pipelines(const char* metallib_path) {
             pso_gemm_q4_f16 = load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct");
             pso_gemm_q4_f16_128x32 =
                 load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct_128x32");
+            pso_gemm_q4_f16_128x48 =
+                load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct_128x48");
         }
         const char* q8_weight_stationary_setting =
             getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
@@ -566,20 +569,29 @@ void metal_dispatch_gemm_batched(
         BOOL has_tile_setting = tile_setting && *tile_setting;
         if (has_tile_setting &&
             strcmp(tile_setting, "64x64") != 0 &&
-            strcmp(tile_setting, "128x32") != 0) {
+            strcmp(tile_setting, "128x32") != 0 &&
+            strcmp(tile_setting, "128x48") != 0) {
             NSLog(@"[Metal Bridge] Invalid MOIRAE_QWEN_F16_PREFILL_TILE=%s; "
-                  "expected 64x64 or 128x32", tile_setting);
+                  "expected 64x64, 128x32 or 128x48", tile_setting);
             exit(1);
         }
         BOOL m5 = [device.name rangeOfString:@"Apple M5"].location != NSNotFound;
+#if defined(Q35_KIVI)
+        BOOL default_128x48 = YES;
+#else
+        BOOL default_128x48 = NO;
+#endif
+        BOOL use_128x48 = has_tile_setting
+            ? strcmp(tile_setting, "128x48") == 0
+            : default_128x48 && qwen_uses_q4_blocks() && m5;
         BOOL use_128x32 = has_tile_setting
             ? strcmp(tile_setting, "128x32") == 0
-            : qwen_uses_q4_blocks() && m5;
+            : !use_128x48 && qwen_uses_q4_blocks() && m5;
         if (!logged_predecode) {
             NSLog(@"[Metal Bridge] Batched GEMM dispatch: %s predecoded to FP16 "
                   "(M>=%u, %s)",
                   qwen_q4_format_name(), predecode_min,
-                  use_128x32 ? "128x32" : "64x64");
+                  use_128x48 ? "128x48" : use_128x32 ? "128x32" : "64x64");
             logged_predecode = YES;
         }
         uint32_t type = weight_type;
@@ -593,6 +605,7 @@ void metal_dispatch_gemm_batched(
         [active_encoder dispatchThreads:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [active_encoder setComputePipelineState:
+            use_128x48 ? pso_gemm_q4_f16_128x48 :
             use_128x32 ? pso_gemm_q4_f16_128x32 :
                          pso_gemm_q4_f16];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
@@ -604,9 +617,11 @@ void metal_dispatch_gemm_batched(
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
         [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
         [active_encoder setThreadgroupMemoryLength:
-            128 * 32 * sizeof(float) atIndex:0];
-        MTLSize tile_groups = use_128x32
-            ? MTLSizeMake((M + 127) / 128, (N + 31) / 32, 1)
+            128 * (use_128x48 ? 48 : 32) * sizeof(float) atIndex:0];
+        MTLSize tile_groups = use_128x48
+            ? MTLSizeMake((M + 127) / 128, (N + 47) / 48, 1)
+            : use_128x32
+                ? MTLSizeMake((M + 127) / 128, (N + 31) / 32, 1)
             : MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1);
         [active_encoder dispatchThreadgroups:tile_groups
                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
