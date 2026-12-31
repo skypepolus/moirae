@@ -255,6 +255,13 @@ did not improve the pipeline: 8K measured 14.811-15.623 s and 16K 32.407 s,
 inside or above the existing 32-key ranges. The 30 KiB shared-memory variant
 was removed.
 
+Qwen's six query heads sharing one KV head were placed on six independent
+SIMD groups in a 192-thread workgroup, with eight prompt tokens and one
+packed K/V tile. The kernel was exact but slower: 32.700-31.967 s at 16K in
+the two orders against 31.132-30.806 s for the original path. Serial query
+staging and final output staging outweighed the lower K/V tile traffic, so
+the grouped-six kernel was removed.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
