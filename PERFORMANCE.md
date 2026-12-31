@@ -252,6 +252,11 @@ on Granite and 57.763 s on Qwen at 8K, against roughly 14 s, so it was
 removed. A half-precision accumulator compiled but changed 52.5% of the
 synthetic outputs and was rejected before end-to-end timing.
 
+A second 128×128 prototype stored FP32 directly in a private device scratch
+buffer and converted to FP16 afterward, preserving bit parity without
+threadgroup export. At 8K the extra global write/read and high-register tile
+took 21.270 s on Granite and 15.629 s on Qwen, so it was removed as well.
+
 A Metal 4 tensor version of Qwen KIVI flash staged the same packed K/V into
 threadgroup memory and ran the QK/PV products with MPP. It was exact and
 sometimes faster at 16K, but the reversed pair was slower: 31.666 s for MPP
