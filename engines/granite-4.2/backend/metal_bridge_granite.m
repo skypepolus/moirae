@@ -574,7 +574,7 @@ void metal_dispatch_gemm_batched(
         BOOL m5 = [device.name rangeOfString:@"Apple M5"].location != NSNotFound;
         BOOL use_128x32 = has_tile_setting
             ? strcmp(tile_setting, "128x32") == 0
-            : strcmp(qwen_weight_format, "q4_k") == 0 && m5;
+            : qwen_uses_q4_blocks() && m5;
         if (!logged_predecode) {
             NSLog(@"[Metal Bridge] Batched GEMM dispatch: %s predecoded to FP16 "
                   "(M>=%u, %s)",
@@ -593,7 +593,8 @@ void metal_dispatch_gemm_batched(
         [active_encoder dispatchThreads:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [active_encoder setComputePipelineState:
-            use_128x32 ? pso_gemm_q4_f16_128x32 : pso_gemm_q4_f16];
+            use_128x32 ? pso_gemm_q4_f16_128x32 :
+                         pso_gemm_q4_f16];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
         [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:2];

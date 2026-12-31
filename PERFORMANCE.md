@@ -144,8 +144,8 @@ for 128 prompt rows instead of 64. On the same Apple M5 Max:
 The 32K measurements were nominal before and after every run. The 48-token
 8K continuations had identical SHA-256 hashes across both tiles, the direct
 129×65 synthetic product matched bit for bit, and all seven installed Muse
-oracles retained their prior result. Muse Q4_K selects 128×32 by default on
-the M5 family; `MOIRAE_QWEN_F16_PREFILL_TILE=64x64` restores the prior tile.
+oracles retained their prior result. Q4_K and Q4_K_M select 128×32 by default
+on the M5 family; `MOIRAE_QWEN_F16_PREFILL_TILE=64x64` restores the prior tile.
 
 The default Muse chunk was then increased from 2,048 to 4,096 tokens. The
 sliding-window append now publishes only the final incoming row for each
@@ -180,6 +180,18 @@ python3 tests/benchmark_muse_kivi_prefill.py \
   --tokens 32768 --chunk 4096 --trials 3 --cooldown 120 \
   --tiles 128x32 --require-75
 ```
+
+A Granite experiment that merged four query heads sharing one KV head was
+correct but rejected. A new 8-token grouped workgroup preserved the existing
+32 logical query rows and matched the independent reference, but sequential
+MPP/PV chains cost more than the duplicate cache reads they removed. Paired
+M5 runs were 16.4-16.7 s against 14.9-16.4 s at 8K and 40.0-40.6 s against
+33.5-33.8 s at 16K. Its fallback was restored.
+
+A 256×32 direct FP16 product was also exact but rejected. At 8K it measured
+15.65-15.66 s on Granite against 14.82-14.91 s for 128×32 and was flat to
+slower on Qwen (14.57 against 13.18-14.53 s). The 32 KiB output staging left
+no practical headroom, so 128×32 remains the wider tile.
 
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
