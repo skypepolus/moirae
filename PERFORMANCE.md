@@ -188,6 +188,13 @@ MPP/PV chains cost more than the duplicate cache reads they removed. Paired
 M5 runs were 16.4-16.7 s against 14.9-16.4 s at 8K and 40.0-40.6 s against
 33.5-33.8 s at 16K. Its fallback was restored.
 
+A Qwen KIVI flash experiment grouped four of the six query heads that share a
+KV head, then handled the remaining pair in a second workgroup. It matched the
+packed-cache reference and the generated token hash, but the 8-token head
+groups were slower: paired 8K runs measured 13.56-14.03 s against
+12.94-13.20 s for the existing 32-token/one-head path. The dispatch and
+two-head tail outweighed shared K/V tile reads, so the kernel was removed.
+
 A 256×32 direct FP16 product was also exact but rejected. At 8K it measured
 15.65-15.66 s on Granite against 14.82-14.91 s for 128×32 and was flat to
 slower on Qwen (14.57 against 13.18-14.53 s). The 32 KiB output staging left
