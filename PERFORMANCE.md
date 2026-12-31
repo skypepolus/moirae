@@ -216,6 +216,11 @@ A 256×32 direct FP16 product was also exact but rejected. At 8K it measured
 slower on Qwen (14.57 against 13.18-14.53 s). The 32 KiB output staging left
 no practical headroom, so 128×32 remains the wider tile.
 
+A 160×32 direct tile was bit-exact but rejected. Its 20 KiB staging used more
+row reuse without filling threadgroup memory, yet paired 8K runs measured
+15.169 s against 14.703 s on Granite and 14.184 s against 14.078 s on Qwen.
+The generated-token hashes remained identical in all four runs.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
