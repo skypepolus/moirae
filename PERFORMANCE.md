@@ -230,6 +230,12 @@ reply hash matched. The M5 KIVI Q4_K_M Qwen profile therefore selects
 128×48 by default; Granite and Muse retain 128×32, and
 `MOIRAE_QWEN_F16_PREFILL_TILE=128x32` restores the shared prior tile.
 
+A Metal 4 tensor version of Qwen KIVI flash staged the same packed K/V into
+threadgroup memory and ran the QK/PV products with MPP. It was exact and
+sometimes faster at 16K, but the reversed pair was slower: 31.666 s for MPP
+against 31.193 s for the SIMD kernel; at 8K it was 13.549 s against
+13.121 s. The tensor path was removed.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
