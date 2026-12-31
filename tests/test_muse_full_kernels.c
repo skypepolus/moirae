@@ -30,6 +30,14 @@ typedef struct {
 } GemvParams;
 
 typedef struct {
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t first_position;
+    uint32_t tokens;
+    uint32_t cache_capacity;
+} CacheAppendParams;
+
+typedef struct {
     uint16_t d, dmin;
     uint8_t scales[12];
     uint8_t qs[128];
@@ -46,6 +54,67 @@ static float half_to_float(uint16_t bits) {
     _Float16 value;
     memcpy(&value, &bits, sizeof value);
     return (float)value;
+}
+
+static void custom(
+    const char *name, const MetalBinding *bindings, uint32_t count,
+    const void *params, uint32_t params_size,
+    const uint32_t groups[3], const uint32_t threads[3]);
+
+static int check_long_ring_append(void) {
+    enum { CAPACITY = MUSE_SLIDING_WINDOW, TOKENS = 2 * CAPACITY, FIRST = 17 };
+    const size_t row = MUSE_KV_WIDTH * sizeof(uint16_t);
+    void *keys = metal_allocate_buffer((size_t)CAPACITY * row);
+    void *values = metal_allocate_buffer((size_t)CAPACITY * row);
+    void *new_keys = metal_allocate_buffer((size_t)TOKENS * row);
+    void *new_values = metal_allocate_buffer((size_t)TOKENS * row);
+    if (!keys || !values || !new_keys || !new_values) return 1;
+    uint16_t *k = metal_buffer_contents(new_keys);
+    uint16_t *v = metal_buffer_contents(new_values);
+    for (unsigned token = 0; token < TOKENS; ++token) {
+        for (unsigned dimension = 0; dimension < MUSE_KV_WIDTH; ++dimension) {
+            k[(size_t)token * MUSE_KV_WIDTH + dimension] =
+                half_value(0.001f *
+                           ((int)((token * 17 + dimension * 3) % 997) - 498));
+            v[(size_t)token * MUSE_KV_WIDTH + dimension] =
+                half_value(0.001f *
+                           ((int)((token * 13 + dimension * 7) % 991) - 495));
+        }
+    }
+    CacheAppendParams append = {
+        MUSE_KV_HEADS, MUSE_HEAD_DIM, FIRST, TOKENS, CAPACITY
+    };
+    custom(
+        "muse_cache_append",
+        (MetalBinding[]){
+            {keys, 0}, {values, 0}, {new_keys, 0}, {new_values, 0},
+        },
+        4, &append, sizeof append,
+        (const uint32_t[3]){TOKENS, MUSE_KV_HEADS, 1},
+        (const uint32_t[3]){32, 1, 1});
+    metal_commit_and_wait();
+    uint32_t last[CAPACITY] = {};
+    for (uint32_t token = 0; token < TOKENS; ++token)
+        last[(FIRST + token) % CAPACITY] = token;
+    const uint16_t *actual_k = metal_buffer_contents(keys);
+    const uint16_t *actual_v = metal_buffer_contents(values);
+    for (uint32_t slot = 0; slot < CAPACITY; ++slot) {
+        for (uint32_t dimension = 0; dimension < MUSE_KV_WIDTH; ++dimension) {
+            const size_t at = (size_t)slot * MUSE_KV_WIDTH + dimension;
+            const size_t expected = (size_t)last[slot] * MUSE_KV_WIDTH + dimension;
+            if (actual_k[at] != k[expected] || actual_v[at] != v[expected]) {
+                fprintf(stderr,
+                        "Muse cache append with a multi-wrap chunk mismatch at slot %u dimension %u\n",
+                        slot, dimension);
+                return 1;
+            }
+        }
+    }
+    metal_release_buffer(keys);
+    metal_release_buffer(values);
+    metal_release_buffer(new_keys);
+    metal_release_buffer(new_values);
+    return 0;
 }
 
 static void custom(
@@ -263,6 +332,7 @@ int main(void) {
     enum { TOKENS = 12 };
     if (metal_init() || metal_build_pipelines(qwen_metallib_path))
         return 1;
+    if (check_long_ring_append()) return 1;
     void *q_raw = metal_allocate_buffer(
         TOKENS * MUSE_Q_WIDTH * sizeof(uint16_t));
     void *q = metal_allocate_buffer(

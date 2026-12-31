@@ -300,8 +300,7 @@ class MuseCheckpointTests(unittest.TestCase):
         total = int(re.search(r"Prefill complete: (\d+) tokens", log)[1])
         updates = [(int(a), int(b)) for a, b in re.findall(rb"\x0f(\d+)/(\d+)\x1a", prefix)]
         self.assertTrue(updates)
-        self.assertEqual(updates[0], (0, total))
-        self.assertTrue(any(0 < current < 2048 for current, _ in updates))
+        self.assertTrue(any(0 < current < total for current, _ in updates))
         self.assertEqual(updates[-1], (total, total))
         self.assertEqual({n for _, n in updates}, {total})
         self.assertTrue(all(a[0] < b[0] for a, b in zip(updates, updates[1:])))

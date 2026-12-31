@@ -219,10 +219,13 @@ installed Q4_K, vocabulary and vision assets (`MOIRAE_PATH`, default
 `~/.moirae`). It uses temporary sessions and the [captured HF
 references](tests/fixtures/muse/), not a second copy of the model. Run
 `make muse_all` afterwards to restore normal sampling in the ordinary profile.
+Muse prefill uses 4,096-token chunks by default; the benchmark and oracle can
+select smaller values with `MOIRAE_MUSE_PREFILL_CHUNK`.
 
 - The seven cases cover BOS, Hello, arithmetic, a complete ATEM call through
-  EOS, a picture, a two-group video, and a 2,166-token prompt crossing a
-  prefill boundary. Set `MOIRAE_MUSE_PREFILL_CHUNK=64` to stress buffer reuse.
+  EOS, a picture, a two-group video, and a 2,166-token prompt. The long case
+  fixes its chunk at 2,048 tokens to retain an explicit boundary check. Set
+  `MOIRAE_MUSE_PREFILL_CHUNK=64` to stress buffer reuse on other cases.
   Hello and arithmetic use the native template; the other cases submit the
   captured controls and text through the tokenizer, not a gateway.
 - Every prompt ID must match. A first generation difference is a **near-tie**,

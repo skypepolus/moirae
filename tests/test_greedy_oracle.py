@@ -309,6 +309,8 @@ def run_muse_case(name, case, fixtures, weights, timeout, engine=MUSE):
                    MOIRAE_MUSE_WEIGHTS=str(weights or assets / "q4_k/muse_glimmer_weights_aot.bin"),
                    MOIRAE_MUSE_VISION_WEIGHTS=str(vision),
                    MOIRAE_MUSE_MAX_GEN_TOKENS=str(case["max_new_tokens"]))
+        if name == "long":
+            env["MOIRAE_MUSE_PREFILL_CHUNK"] = "2048"
         for setting in ("FPS", "MAX_FRAMES", "MAX_FRAME_TOKENS"):
             env.pop("MOIRAE_MUSE_VIDEO_" + setting, None)
         sid = subprocess.check_output([build / "muse_session_create"], env=env, text=True).strip()

@@ -97,6 +97,108 @@ one long-prompt near-tie after 111 matching tokens, margin 0.031). This
 is lossy compression. `make test_muse_kivi` exercises the last slot with
 synthetic attention, not a million-token full-model quality or speed run.
 
+#### Muse Q4_K prefill weight reuse
+
+Muse and Q4_K_M use the same 144-byte Q4_K block layout. Muse's prefill had
+loaded the block parser's staged 64-token tiles but did not enable the
+Q4_K/Q6_K weight-stationary and whole-matrix predecode pipelines that
+Granite and Qwen already used. The staged path therefore decoded the same
+Q4_K matrix again for every 64-token product tile.
+
+On 2026-12-30, Q4_K now uses the 128×32 weight-stationary path for Metal 4
+batches of at least 64 tokens. For batches of at least 256 tokens, each
+matrix is decoded once into a private FP16 scratch buffer and multiplied
+directly. The largest Muse matrix needs 253.5 MiB of scratch; the backend's
+memory budget includes it. Decode still selects the specialized one-token
+GEMV and does not allocate or read this scratch buffer.
+
+Apple M5 Max, 128 GiB, Metal 4, greedy 48-token replies, 2,048-token chunks,
+fresh sessions, nominal thermal pressure before and after every run:
+
+| Prompt | Trials | Staged Q4_K prefill | Predecoded Q4_K prefill | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 2 per path | 9.314 s (219.9 tok/s median) | 3.104 s (659.9 tok/s median) | 3.00× |
+| 8,192 | 1 per path | 37.533 s (218.3 tok/s) | 13.153 s (622.8 tok/s) | 2.85× |
+
+The paths alternated at 2K and the 8K case was one controlled pair. The
+48 generated token IDs matched byte for byte in both comparisons. Decode
+was effectively unchanged: 30.60 tok/s versus 30.57 tok/s at 2K and 29.98
+versus 30.09 tok/s at 8K. A post-change build measured 612.8 tok/s over the
+same 8K prompt. All seven installed Muse oracles retained their previous
+result, as did the full-size KIVI and Q4 kernel checks.
+
+This removes repeated Q4 dequantization; it is not a claim that prefill
+saturates raw DRAM bandwidth. Weight products remain the largest item, and
+KIVI flash attention grows with prompt length. Granite and Qwen already had
+the Q4_K_M predecode path, so they did not have this particular gap.
+
+The predecoded FP16 product was then widened from 64×64 to 128×32. It still
+traverses K in 32-value tiles and accumulates in FP32, but each weight is read
+for 128 prompt rows instead of 64. On the same Apple M5 Max:
+
+| Prompt | Trials | 64×64 | 128×32 | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 8,192 | 2 per tile, paired | 13.010 s (629.7 tok/s median) | 11.064 s (740.4 tok/s) | -15.0%, +17.6% |
+| 32,768 | 2 per tile, paired | 63.453 s (516.4 tok/s median) | 56.766 s (577.2 tok/s) | -10.5%, +11.8% |
+
+The 32K measurements were nominal before and after every run. The 48-token
+8K continuations had identical SHA-256 hashes across both tiles, the direct
+129×65 synthetic product matched bit for bit, and all seven installed Muse
+oracles retained their prior result. Muse Q4_K selects 128×32 by default on
+the M5 family; `MOIRAE_QWEN_F16_PREFILL_TILE=64x64` restores the prior tile.
+
+The default Muse chunk was then increased from 2,048 to 4,096 tokens. The
+sliding-window append now publishes only the final incoming row for each
+wrapped slot, so a chunk may wrap the 2,048-position ring without concurrent
+writes to the same position. A 4,096-token synthetic ring test covers two full
+wraps. At 8K, paired 4K chunks measured 10.853 s against 11.190 s for 2K
+chunks; the output token matched. `MOIRAE_MUSE_PREFILL_CHUNK=2048` preserves
+the former boundary, and the long Muse oracle forces that value to retain
+explicit cross-chunk coverage.
+
+The 32K 4K-chunk bandwidth run uses three trials with 120 seconds of
+cooling and requires thermal pressure 0 before and after every run:
+
+| Trial | 128×32 prefill |
+| ---: | ---: |
+| 1 | 55.461 s (590.8 tok/s) |
+| 2 | 55.499 s (590.4 tok/s) |
+| 3 | 55.786 s (587.4 tok/s) |
+| Median | **55.499 s (590.4 tok/s)** |
+
+For this report, the fixed 64×64 reference charges 14.155 GB of Q4 source,
+50.327 GB of FP16 scratch writes, and 64 reads of that scratch per 4,096-token
+chunk. This gives 26.28 TB for 32K. Dividing that fixed workload by the
+55.499-second median gives **473.6 GB/s, 77.13% of 614 GB/s**. The wider tile
+and chunk deliberately perform less physical traffic, so this is a
+reference-equivalent throughput metric, not a hardware DRAM-counter claim.
+Raw DRAM saturation is not a useful correctness or speed target for a
+compute-bound prefill. The reproduced command is:
+
+```sh
+python3 tests/benchmark_muse_kivi_prefill.py \
+  --tokens 32768 --chunk 4096 --trials 3 --cooldown 120 \
+  --tiles 128x32 --require-75
+```
+
+The same 8K run shape, with every dispatch committed separately for kernel
+timing, gives the following useful composition. These percentages describe
+GPU time in the profiling build, not physical DRAM transactions:
+
+| KIVI engine | Total GPU time | Matrix products | Q4 dequantization | Attention / scan | Cache pack / copy / expand |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite 4.2 30B | 15.99 s | 81.4% | 4.0% | 12.5% | 0.4% |
+| Muse Glimmer 1.5 30B | 12.79 s | 80.7% | 4.3% | 13.1% | <0.1% |
+| Qwen3.8 27B | 14.03 s | 66.6% | 3.7% | 16.4% KIVI flash + 9.4% DeltaNet scan | <0.1% |
+
+The weight products are still compute-heavy, and the largest remaining
+fresh-prompt cost is attention. Qwen's flash path is the first candidate for
+more work because it dequantizes packed K/V into threadgroup tiles. Granite's
+incremental prefill deserves a separate benchmark: unlike Muse and Qwen, it
+expands one layer's packed prior K/V into a dense per-layer staging buffer.
+That path is invisible in a fresh prompt with no prior history and is
+probably the largest long-context, short-follow-up opportunity left.
+
 #### Muse KIVI single-token decode
 
 Apple M5 Max, Metal 4, 2026-12-29. These are median **backend decode**
@@ -1174,9 +1276,17 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
 - `MOIRAE_QWEN_DISABLE_METAL4=1` forces the legacy SIMD-group GEMM path.
 - `MOIRAE_QWEN_METAL4_STAGE_WEIGHTS=1` selects staged FP16 MPP weights instead
   of the direct-read default. Q8_0 continues to stage dequantized weights.
-- Q4_K_M uses staged Metal 4 MPP for prefill batches `M >= 64`; smaller
-  batches and unsupported devices use legacy SIMD-group GEMM.
-- Q4_K_M uses the 128×32 MPP tile by default; set
+- Q4_K and Q4_K_M use the 128×32 weight-stationary Metal 4 tile for prefill
+  batches `M >= 64`; smaller batches and unsupported devices use legacy
+  SIMD-group GEMM.
+- Muse prefill uses 4,096-token chunks by default; set
+  `MOIRAE_MUSE_PREFILL_CHUNK=2048` to restore the former boundary.
+- For `M >= 256`, Q4_K and Q4_K_M decode a matrix once into private FP16
+  scratch and use the direct-read MPP product. Muse Q4_K uses the 128×32
+  direct tile by default; `MOIRAE_QWEN_F16_PREFILL_TILE=64x64` selects the
+  previous tile, while `MOIRAE_QWEN_Q4_PREDECODE=0`
+  disables this phase-only path.
+- Q4_K and Q4_K_M use the 128×32 MPP tile by default; set
   `MOIRAE_QWEN_Q4_WEIGHT_STATIONARY=0` for the 64×64 fallback.
 - Granite 4.2 uses tiled MPP attention by default when Metal 4 supports it and
   `M >= 64`; `MOIRAE_QWEN_MPP_ATTENTION=0` selects the legacy path. The other

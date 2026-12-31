@@ -48,6 +48,7 @@ static id<MTLComputePipelineState> pso_gemm_q8_weight_stationary = nil;
 // Q4_K_M prefill: dequantize a matrix once to FP16 scratch, then multiply with the FP16 kernel.
 static id<MTLComputePipelineState> pso_dequant_q4_f16 = nil;
 static id<MTLComputePipelineState> pso_gemm_q4_f16 = nil;
+static id<MTLComputePipelineState> pso_gemm_q4_f16_128x32 = nil;
 static id<MTLBuffer> q4_f16_scratch = nil;
 static id<MTLComputePipelineState> pso_rmsnorm_batched = nil;
 static id<MTLComputePipelineState> pso_rope_batched = nil;
@@ -55,6 +56,15 @@ static id<MTLComputePipelineState> pso_kv_append_batched = nil;
 static id<MTLComputePipelineState> pso_causal_gqa_batched = nil;
 static id<MTLComputePipelineState> pso_causal_gqa_batched_metal4 = nil;
 static id<MTLComputePipelineState> pso_fused_res_rmsnorm_batched = nil;
+
+static BOOL qwen_uses_q4_blocks(void) {
+    return strcmp(qwen_weight_format, "q4_k") == 0 ||
+           strcmp(qwen_weight_format, "q4_k_m") == 0;
+}
+
+static const char* qwen_q4_format_name(void) {
+    return strcmp(qwen_weight_format, "q4_k") == 0 ? "Q4_K" : "Q4_K_M";
+}
 
 #if defined(QWEN_Q4_CPU_WEIGHT_PIPELINE)
 static id<MTLComputePipelineState> pso_gemm_q4_predecoded_metal4 = nil;
@@ -215,12 +225,14 @@ int metal_build_pipelines(const char* metallib_path) {
                               [NSString stringWithUTF8String:qwen_gemm_batched_metal4_direct_kernel_name]);
         }
         const char* weight_stationary_setting = getenv("MOIRAE_QWEN_Q4_WEIGHT_STATIONARY");
-        if (strcmp(qwen_weight_format, "q4_k_m") == 0 &&
+        if (qwen_uses_q4_blocks() &&
             (!weight_stationary_setting || strcmp(weight_stationary_setting, "0") != 0)) {
             pso_gemm_q4_weight_stationary =
                 load_pipeline(device, lib, @"qwen_gemm_q4_k_m_batched_metal4_weight_stationary");
             pso_dequant_q4_f16 = load_pipeline(device, lib, @"qwen_dequant_q4_k_m_f16");
             pso_gemm_q4_f16 = load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct");
+            pso_gemm_q4_f16_128x32 =
+                load_pipeline(device, lib, @"qwen_gemm_batched_metal4_f16_direct_128x32");
         }
         const char* q8_weight_stationary_setting =
             getenv("MOIRAE_QWEN_Q8_WEIGHT_STATIONARY");
@@ -459,7 +471,7 @@ void metal_dispatch_gemm_batched(
                       !(staged_setting && strcmp(staged_setting, "1") == 0);
     BOOL use_metal4 = pso_gemm_batched_metal4 != nil && M >= 64;
     BOOL use_q4_weight_stationary = pso_gemm_q4_weight_stationary != nil &&
-                                    use_metal4 &&
+                                    use_metal4 && qwen_uses_q4_blocks() &&
                                     (!weight_stationary_setting ||
                                      strcmp(weight_stationary_setting, "0") != 0);
     BOOL use_q8_weight_stationary = pso_gemm_q8_weight_stationary != nil &&
@@ -550,8 +562,24 @@ void metal_dispatch_gemm_batched(
     }
     if (use_predecode) {
         static BOOL logged_predecode = NO;
+        const char* tile_setting = getenv("MOIRAE_QWEN_F16_PREFILL_TILE");
+        BOOL has_tile_setting = tile_setting && *tile_setting;
+        if (has_tile_setting &&
+            strcmp(tile_setting, "64x64") != 0 &&
+            strcmp(tile_setting, "128x32") != 0) {
+            NSLog(@"[Metal Bridge] Invalid MOIRAE_QWEN_F16_PREFILL_TILE=%s; "
+                  "expected 64x64 or 128x32", tile_setting);
+            exit(1);
+        }
+        BOOL m5 = [device.name rangeOfString:@"Apple M5"].location != NSNotFound;
+        BOOL use_128x32 = has_tile_setting
+            ? strcmp(tile_setting, "128x32") == 0
+            : strcmp(qwen_weight_format, "q4_k") == 0 && m5;
         if (!logged_predecode) {
-            NSLog(@"[Metal Bridge] Batched GEMM dispatch: Q4_K_M predecoded to FP16 (M>=%u)", predecode_min);
+            NSLog(@"[Metal Bridge] Batched GEMM dispatch: %s predecoded to FP16 "
+                  "(M>=%u, %s)",
+                  qwen_q4_format_name(), predecode_min,
+                  use_128x32 ? "128x32" : "64x64");
             logged_predecode = YES;
         }
         uint32_t type = weight_type;
@@ -564,7 +592,8 @@ void metal_dispatch_gemm_batched(
         NSUInteger groups = (NSUInteger)N * (K / 32);
         [active_encoder dispatchThreads:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [active_encoder setComputePipelineState:pso_gemm_q4_f16];
+        [active_encoder setComputePipelineState:
+            use_128x32 ? pso_gemm_q4_f16_128x32 : pso_gemm_q4_f16];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:0];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)A offset:0 atIndex:1];
         [active_encoder setBuffer:q4_f16_scratch offset:0 atIndex:2];
@@ -573,8 +602,12 @@ void metal_dispatch_gemm_batched(
         [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
         [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
-        [active_encoder setThreadgroupMemoryLength:64 * 64 * sizeof(float) atIndex:0];
-        [active_encoder dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1)
+        [active_encoder setThreadgroupMemoryLength:
+            128 * 32 * sizeof(float) atIndex:0];
+        MTLSize tile_groups = use_128x32
+            ? MTLSizeMake((M + 127) / 128, (N + 31) / 32, 1)
+            : MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1);
+        [active_encoder dispatchThreadgroups:tile_groups
                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }

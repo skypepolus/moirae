@@ -33,7 +33,7 @@
 #define MUSE_IS_GLOBAL(l) (((l) % 4) == 3)
 #define MUSE_GLOBAL_LAYERS (MUSE_LAYERS / 4)
 #define MUSE_SLIDING_LAYERS (MUSE_LAYERS - MUSE_GLOBAL_LAYERS)
-#define MUSE_MAX_TOKENS 2048
+#define MUSE_MAX_TOKENS 4096
 
 #ifdef MUSE_KIVI
 #include "kivi_g128.h"

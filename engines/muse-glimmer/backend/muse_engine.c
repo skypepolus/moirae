@@ -170,6 +170,12 @@ static int parse_prefill_limit(uint32_t *limit) {
     return 0;
 }
 
+static uint64_t q4_prefill_scratch_bytes(void) {
+    return strcmp(qwen_weight_format, "q4_k") == 0
+        ? (uint64_t)MUSE_HIDDEN * MUSE_MLP * sizeof(uint16_t)
+        : 0;
+}
+
 static void inject_images(
     MuseForward *forward, uint64_t chunk_first, uint64_t chunk_end) {
     uint32_t image_count = 0;
@@ -957,7 +963,8 @@ int main(int argc, char **argv) {
     if (metal_reserve(MOIRAE_ACTIVE_CONTEXT_LIMIT) ||
         moirae_budget_check(
             "Muse Backend", weights_size,
-            kv_bytes + metal_reserved_bytes())) return 1;
+            kv_bytes + metal_reserved_bytes() +
+            q4_prefill_scratch_bytes())) return 1;
 
     uint32_t prefill_limit;
     if (parse_prefill_limit(&prefill_limit)) return 1;
@@ -1166,7 +1173,8 @@ int main(int argc, char **argv) {
             moirae_budget_check(
                 "Muse Backend with visual prompt",
                 weights_size + visual_weights,
-                kv_bytes + metal_reserved_bytes())) {
+                kv_bytes + metal_reserved_bytes() +
+                q4_prefill_scratch_bytes())) {
             muse_images_reset(images);
             atomic_store_explicit(
                 &session.metadata->status, QWEN_SESSION_ERROR,

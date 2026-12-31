@@ -398,6 +398,8 @@ kernel void muse_cache_append(
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     const uint token = group.x, head = group.y;
+    // The final occurrence of a wrapped slot is the only writer.
+    if (token + p.cache_capacity < p.tokens) return;
     const uint position = p.first_position + token;
     const uint slot = position % p.cache_capacity;
     device half *key = keys +

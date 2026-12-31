@@ -158,6 +158,12 @@ static uint64_t checkpoint_threshold(void) {
     return 8192;
 }
 
+static uint64_t q4_prefill_scratch_bytes(void) {
+    return strcmp(qwen_weight_format, "q4_k_m") == 0
+        ? (uint64_t)Q35_HIDDEN * Q35_MLP * sizeof(uint16_t)
+        : 0;
+}
+
 /* What a state belongs to: the model, precision and weights (without reading them all), the context limit, and the
  * history the state has absorbed, so that a state is used only with that history. `base` holds everything but the
  * history, which is added for each `covers_end`. */
@@ -755,7 +761,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
         return 1;
     }
-    if (moirae_budget_check("Backend", weights_size, kv_pool_size + metal_reserved_bytes()) != 0) return 1;
+    if (moirae_budget_check("Backend", weights_size,
+                            kv_pool_size + metal_reserved_bytes() +
+                            q4_prefill_scratch_bytes()) != 0) return 1;
 
     // 6. Active session state; absolute history positions are separate from local KV slots.
     uint64_t context_start_offset =
