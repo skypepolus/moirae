@@ -8,6 +8,7 @@
 
 int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size);
 void* create_temp_kv_cache(const char* path, size_t size, int* created);
+void* map_unnamed_kv_cache(uint64_t session_id, size_t size);
 
 /* MOIRAE_TMP moves the cache files, creating the directory; /tmp is the default; a relative path is refused. */
 static int check_moirae_tmp(void) {
@@ -41,8 +42,31 @@ static int check_moirae_tmp(void) {
     return system(command) != 0;
 }
 
+/* A cache without a name is zero-filled and writable, and its directory holds no file for it. */
+static int check_unnamed(void) {
+    char root[] = "/tmp/moirae-kv-test.XXXXXX";
+    if (!mkdtemp(root)) return 1;
+    setenv("MOIRAE_TMP", root, 1);
+    const size_t size = 1 << 20;
+    uint8_t* map = map_unnamed_kv_cache(9, size);
+    unsetenv("MOIRAE_TMP");
+    int failed = !map;
+    if (map) {
+        for (size_t i = 0; i < size; i++) failed |= map[i] != 0;
+        map[0] = 1;
+        map[size - 1] = 2;
+        failed |= map[0] != 1 || map[size - 1] != 2;
+        failed |= rmdir(root) != 0;  /* refused while a file is left in it */
+        munmap(map, size);
+    } else {
+        rmdir(root);
+    }
+    if (failed) fprintf(stderr, "test_qwen_kv_cache: the unnamed cache is not zero-filled scratch without a file\n");
+    return failed;
+}
+
 int main(void) {
-    if (check_moirae_tmp() != 0) return 1;
+    if (check_moirae_tmp() != 0 || check_unnamed() != 0) return 1;
     unsetenv("MOIRAE_TMP");
     char first_path[256], second_path[256];
     size_t size = 16384;

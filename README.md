@@ -385,9 +385,12 @@ runtime tools and the umbrella Makefile; this component's standalone Makefile do
 `MOIRAI_PATH` does the same for Moirai's own records (default `~/.moirai`, with `session/` below it); see
 the Moirai README. A `session_root` or `ownership_root` in a gateway configuration still wins over both.
 
-`MOIRAE_TMP` (default `/tmp`) is where the backends put their one large scratch file, the memory-mapped KV
-cache (`moirae-kv-<session-id>-<random>`, gigabytes), which would otherwise be the one thing a sandbox
-writes outside its tree. It must be absolute too, and is created when missing. Moirai needs no such
+`MOIRAE_TMP` (default `/tmp`) is where the backends put their large scratch files, which would otherwise
+be the one thing a sandbox writes outside its tree: the memory-mapped KV cache
+(`moirae-kv-<session-id>-<random>`, gigabytes) and, in the Qwen3.8 and Muse KIVI profiles, the live cache
+beside a checkpoint and the dense copy of Qwen's prefill attention. Those two have no name once they are
+mapped, so nothing of them is left behind. Each file needs its size and 1 GiB free on that volume when it
+is created. The path must be absolute too, and is created when missing. Moirai needs no such
 variable: its atomic-write temporary files sit next to their targets, under `MOIRAI_PATH`, and its few
 scratch files follow the standard `TMPDIR`.
 
@@ -546,7 +549,9 @@ the output frontend through the session's `output.sock` to flush and exit.
 The command waits for both socket files to be removed. Most backends use a uniquely named `/tmp/moirae-kv-<session-id>-*` file (under
 `$MOIRAE_TMP` instead, when it is set); the file is discarded on clean exit
 and rebuilt from history on restart. Qwen3.5/3.8 and Muse keep their cache in
-the session directory with a checkpoint instead.
+the session directory with a checkpoint instead; their KIVI profiles keep the
+packed checkpoint there and the live cache in an unnamed file under
+`$MOIRAE_TMP`.
 An abrupt crash or forced termination may leave the temporary file and socket
 files behind: after confirming the corresponding processes have stopped, remove
 those stale files before restarting. Unix socket paths have a platform length

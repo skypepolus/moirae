@@ -511,6 +511,30 @@ five shapes, requires its RMS error to stay within 1% of the SIMD kernel's
 and runs an expanded packed history through it; the three Qwen KIVI
 checkpoint tests pass.
 
+The live caches of the Qwen and Muse KIVI profiles are files of the same
+kind now. Beside a checkpoint they were anonymous private mappings of 16.5
+and 6.8 GiB; `map_unnamed_kv_cache` maps a sparse file in the scratch
+directory instead and unlinks it at once. Nothing measurable changed. The
+completed-turn caches of a 4K Qwen prompt and of 300- and 4,096-token Muse
+prompts have the same SHA-256 as with the anonymous mappings. Free memory
+fell by 19.78 GiB against 19.80 GiB during an 8K Qwen prefill and by
+8.18 GiB against 8.08 GiB on Muse. Cooled decode at 32,768 tokens,
+alternating the two builds:
+
+| Engine | Pairs | Anonymous mapping | Unnamed file |
+| --- | ---: | ---: | ---: |
+| Qwen3.8 27B | 9 | 27.50 tok/s (75.24%) | 27.52 tok/s (75.30%) |
+| Muse Glimmer 1.5 30B | 3 | 30.71 tok/s (76.15%) | 30.74 tok/s (76.22%) |
+
+The two differed by at most 0.5% within a pair, in either direction, and
+every reply hash matched. A backend killed in the middle of a prefill
+leaves its scratch directory empty, where the named temporary cache of a
+backend without a checkpoint stays. Such caches found in `/tmp` some hours
+after their backends had been killed were on disk whole, 16.0 or 16.5 GiB
+each; a file watched for 15 minutes after its process exited still held
+nothing. The scratch volume needs the cache's size and 1 GiB free when a
+KIVI backend starts, which the anonymous mapping did not.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:

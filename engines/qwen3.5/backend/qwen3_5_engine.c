@@ -77,6 +77,7 @@ static void release_session_owner(QwenSession* session, uint64_t owner) {
 // External declarations from shared utilities
 int prepare_temp_kv_cache_path(uint64_t session_id, char* path, size_t path_size);
 void* create_temp_kv_cache(const char* path, size_t size, int* created);
+void* map_unnamed_kv_cache(uint64_t session_id, size_t size);
 void* map_persistent_kv_cache(const char* path, size_t size, int* reused);
 int setup_uds_server(const char* socket_path);
 int server_receive_frame(int sock, UDSControlFrame* frame);
@@ -716,9 +717,10 @@ int main(int argc, char** argv) {
             snprintf(kv_path, sizeof(kv_path), "%s", session_kv);
             if (qwen_session_set_backend_info(&session, (uint32_t)getpid(), kv_path) != 0) return 1;
 #ifdef Q35_KIVI
-            shm_kv_ptr = moirae_reserve(kv_pool_size);
+            /* The session's file holds the packed groups of a checkpoint; the live cache is scratch. */
+            shm_kv_ptr = map_unnamed_kv_cache(active_session_id, kv_pool_size);
             if (!shm_kv_ptr) {
-                perror("[Backend] Cannot reserve Qwen KIVI cache");
+                fprintf(stderr, "[Backend] Cannot map the Qwen KIVI cache.\n");
                 return 1;
             }
             kv_reused = 1;

@@ -79,6 +79,20 @@ void* create_temp_kv_cache(const char* path, size_t size, int* created) {
 }
 
 /*
+ * Maps `size` zero-filled bytes of a temporary cache whose file has no name once it is mapped, so that
+ * nothing is left behind however the process ends. For a live cache whose durable form is kept elsewhere,
+ * and for scratch.
+ */
+void* map_unnamed_kv_cache(uint64_t session_id, size_t size) {
+    char path[4096];
+    int created = 0;
+    if (prepare_temp_kv_cache_path(session_id, path, sizeof(path)) != 0) return NULL;
+    void* ptr = create_temp_kv_cache(path, size, &created);
+    if (created && unlink(path) != 0) perror("[KV] Failed to unlink temporary cache");
+    return ptr;
+}
+
+/*
  * Maps a key/value cache that outlives the backend. An existing file of exactly
  * `size` bytes is kept and *reused is set; anything else is replaced by a fresh
  * zero-filled one. Only the pages a session writes take disk space.

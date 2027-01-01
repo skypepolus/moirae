@@ -39,6 +39,7 @@ int prepare_temp_kv_cache_path(
     uint64_t session_id, char *path, size_t path_size);
 void *create_temp_kv_cache(
     const char *path, size_t size, int *created);
+void *map_unnamed_kv_cache(uint64_t session_id, size_t size);
 void *map_persistent_kv_cache(
     const char *path, size_t size, int *reused);
 int setup_uds_server(const char *socket_path);
@@ -904,9 +905,12 @@ int main(int argc, char **argv) {
                     &session, (uint32_t)getpid(), kv_path))
                 return 1;
 #ifdef MUSE_KIVI
-            kv_map = moirae_reserve(kv_bytes);
+            /* The session's file holds the packed groups of a
+             * checkpoint; the live cache is scratch. */
+            kv_map = map_unnamed_kv_cache(session_id, kv_bytes);
             if (!kv_map) {
-                perror("[Backend] Cannot allocate Muse KIVI cache");
+                fprintf(stderr,
+                        "[Backend] Cannot map the Muse KIVI cache.\n");
                 return 1;
             }
             kv_persistent = 1;

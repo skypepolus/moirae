@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "metal_bridge.h"
 #include "moirae_memory.h"
@@ -129,19 +128,13 @@ static int tensor_flash_supported(void) {
     return supported;
 }
 
-/* shared/shm_utils.c */
-int prepare_temp_kv_cache_path(uint64_t session_id, char *path, size_t path_size);
-void *create_temp_kv_cache(const char *path, size_t size, int *created);
+void *map_unnamed_kv_cache(uint64_t session_id, size_t size);  /* shared/shm_utils.c */
 
 /* Maps the dense copy for `context` positions: a sparse file in the backends' scratch directory, without a
- * name once it is mapped, so that nothing is left behind. A page is zero-filled when Metal first wires it. */
+ * name once it is mapped. A page is zero-filled when Metal first wires it. */
 static void dense_map(Q35Forward *f, uint32_t context) {
     const size_t plane = moirae_page_round((size_t)context * Q35_KV_WIDTH * HALF);
-    char path[4096];
-    int created = 0;
-    if (prepare_temp_kv_cache_path(0, path, sizeof path) != 0) return;
-    void *map = create_temp_kv_cache(path, 2 * plane, &created);
-    if (created) unlink(path);
+    void *map = map_unnamed_kv_cache(0, 2 * plane);
     if (!map) return;
     f->dense_map = map;
     f->dense_plane = plane;

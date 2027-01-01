@@ -273,7 +273,8 @@ command to the session's output socket. The output frontend flushes its session
 mapping before exiting. The backend deletes its uniquely named temporary KV
 file on clean exit. The path is under `MOIRAE_TMP` when set and otherwise under
 the system temporary directory. Crashes can leave stale temporary files and
-socket paths.
+socket paths. The live caches of the Qwen and Muse KIVI profiles are files
+there without a name, which leave nothing.
 
 
 
