@@ -698,16 +698,30 @@ void metal_dispatch_gemm_batched(
         [active_encoder setBytes:&K length:sizeof(uint32_t) atIndex:5];
         [active_encoder setBuffer:(__bridge id<MTLBuffer>)C offset:0 atIndex:6];
         [active_encoder setBytes:&has_bias length:sizeof(uint32_t) atIndex:7];
-        NSUInteger direct_output_bytes =
-            128 * (use_128x64 ? 64 : use_128x48 ? 48 : 32) * sizeof(float);
-        [active_encoder setThreadgroupMemoryLength:direct_output_bytes atIndex:0];
-        MTLSize tile_groups = use_128x64
-            ? MTLSizeMake((M + 127) / 128, (N + 63) / 64, 1)
-            : use_128x48
-                ? MTLSizeMake((M + 127) / 128, (N + 47) / 48, 1)
-            : use_128x32
-                ? MTLSizeMake((M + 127) / 128, (N + 31) / 32, 1)
-            : MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1);
+        /* Up to this K the product's SIMD groups run without a barrier a K tile; Granite's 32,768-wide MLP
+         * down projection keeps it (see gemm_f16_direct). MOIRAE_QWEN_F16_PREFILL_FREE_K moves the boundary;
+         * 0 restores the barrier everywhere. */
+        static uint32_t free_k = UINT32_MAX;
+        if (free_k == UINT32_MAX) {
+            const char* free_setting = getenv("MOIRAE_QWEN_F16_PREFILL_FREE_K");
+            free_k = 24576;
+            if (free_setting && *free_setting) {
+                char* end = NULL;
+                unsigned long parsed = strtoul(free_setting, &end, 10);
+                if (*end || parsed >= UINT32_MAX) {
+                    NSLog(@"[Metal Bridge] Invalid MOIRAE_QWEN_F16_PREFILL_FREE_K=%s", free_setting);
+                    exit(1);
+                }
+                free_k = (uint32_t)parsed;
+            }
+        }
+        uint32_t free_running = K <= free_k;
+        [active_encoder setBytes:&free_running length:sizeof(uint32_t) atIndex:8];
+        NSUInteger token_tile = use_128x64 || use_128x48 || use_128x32 ? 128 : 64;
+        NSUInteger output_tile = use_128x64 ? 64 : use_128x48 ? 48 : use_128x32 ? 32 : 64;
+        [active_encoder setThreadgroupMemoryLength:token_tile * output_tile * sizeof(float) atIndex:0];
+        MTLSize tile_groups = MTLSizeMake((M + token_tile - 1) / token_tile,
+                                          (N + output_tile - 1) / output_tile, 1);
         [active_encoder dispatchThreadgroups:tile_groups
                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;

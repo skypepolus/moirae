@@ -392,273 +392,99 @@ kernel void qwen_dequant_q4_k_m_f16(
 
 #if defined(QWEN_METAL_USE_TENSOR)
 
-kernel void qwen_gemm_batched_metal4_f16_direct(
-    device half*                 C            [[buffer(0)]],
-    device half*                 A            [[buffer(1)]],
-    device half*                 W            [[buffer(2)]],
-    constant uint&               M            [[buffer(3)]],
-    constant uint&               N            [[buffer(4)]],
-    constant uint&               K            [[buffer(5)]],
-    device const float*          bias         [[buffer(6)]],
-    constant uint&               has_bias     [[buffer(7)]],
-    threadgroup char*            shared       [[threadgroup(0)]],
-    uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    ushort                       tid          [[thread_index_in_threadgroup]]
-) {
-    constexpr uint TOKEN_TILE = 64;
-    constexpr uint OUTPUT_TILE = 64;
+/* C = A W^T from FP16 weights: a threadgroup takes a TOKEN_TILE x OUTPUT_TILE tile of the output, 32 values
+ * of K at a time, accumulated in FP32. Whole tiles take static shapes.
+ *
+ * With FREE_RUNNING the SIMD groups take the K tiles without a barrier between them, which nothing in the
+ * product needs. On the M5 that is 10-17% faster up to a K of about 24K; at 32K (Granite's MLP down
+ * projection) the products become slower and uneven unless the groups stay in step, so the host asks for
+ * the barrier there. The results are the same either way. */
+template <uint TOKEN_TILE, uint OUTPUT_TILE, bool FREE_RUNNING>
+static inline void gemm_f16_direct(
+    device half* C, device half* A, device half* W, uint M, uint N, uint K,
+    device const float* bias, uint has_bias,
+    threadgroup float* staged, uint2 tg_pos, ushort tid) {
     constexpr uint K_TILE = 32;
     constexpr uint THREADS = 128;
+    typedef tensor<device half, extents<int32_t, K_TILE, OUTPUT_TILE>, tensor_inline> WeightTile;
+    typedef tensor<device half, extents<int32_t, K_TILE, TOKEN_TILE>, tensor_inline> ActivationTile;
+    typedef tensor<threadgroup float, extents<int32_t, OUTPUT_TILE, TOKEN_TILE>, tensor_inline> OutputTile;
+    typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> EdgeTile;
 
-    uint token_base = tg_pos.x * TOKEN_TILE;
-    uint output_base = tg_pos.y * OUTPUT_TILE;
-    uint token_count = min(TOKEN_TILE, M - token_base);
-    uint output_count = min(OUTPUT_TILE, N - output_base);
-    threadgroup float* shared_output = (threadgroup float*)shared;
+    const uint token_base = tg_pos.x * TOKEN_TILE;
+    const uint output_base = tg_pos.y * OUTPUT_TILE;
+    const uint token_count = min(TOKEN_TILE, M - token_base);
+    const uint output_count = min(OUTPUT_TILE, N - output_base);
+    device half* weights = W + (ulong)output_base * K;
+    device half* activations = A + (ulong)token_base * K;
 
-    auto weights_shape = tensor(W + (ulong)output_base * K,
-                                dextents<int32_t, 2>(K, output_count),
-                                array<int, 2>({1, int(K)}));
-    auto activations_shape = tensor(A + (ulong)token_base * K,
-                                    dextents<int32_t, 2>(K, token_count),
+    if (token_count == TOKEN_TILE && output_count == OUTPUT_TILE && K % K_TILE == 0) {
+        matmul2d<matmul2d_descriptor(TOKEN_TILE, OUTPUT_TILE, K_TILE, false, true, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 execution_simdgroups<4>> multiply;
+        auto result = multiply.template get_destination_cooperative_tensor<ActivationTile, WeightTile, float>();
+        for (uint k_base = 0; k_base < K; k_base += K_TILE) {
+            WeightTile weights_tile(weights + k_base, extents<int32_t, K_TILE, OUTPUT_TILE>(),
                                     array<int, 2>({1, int(K)}));
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<4>> multiply;
-    auto result = multiply.get_destination_cooperative_tensor<
-        decltype(activations_shape), decltype(weights_shape), float>();
-
-    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
-        uint k_count = min(K_TILE, K - k_base);
-        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
-                                   dextents<int32_t, 2>(k_count, output_count),
-                                   array<int, 2>({1, int(K)}));
-        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
-                                       dextents<int32_t, 2>(k_count, token_count),
-                                       array<int, 2>({1, int(K)}));
-        multiply.run(activations_tile, weights_tile, result);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            ActivationTile activations_tile(activations + k_base, extents<int32_t, K_TILE, TOKEN_TILE>(),
+                                            array<int, 2>({1, int(K)}));
+            multiply.run(activations_tile, weights_tile, result);
+            if (!FREE_RUNNING) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        OutputTile output_tile(staged, extents<int32_t, OUTPUT_TILE, TOKEN_TILE>(),
+                               array<int, 2>({1, int(OUTPUT_TILE)}));
+        result.store(output_tile);
+    } else {
+        matmul2d<matmul2d_descriptor(TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 execution_simdgroups<4>> multiply;
+        auto result = multiply.template get_destination_cooperative_tensor<EdgeTile, EdgeTile, float>();
+        for (uint k_base = 0; k_base < K; k_base += K_TILE) {
+            uint k_count = min(K_TILE, K - k_base);
+            EdgeTile weights_tile(weights + k_base, dextents<int32_t, 2>(k_count, output_count),
+                                  array<int, 2>({1, int(K)}));
+            EdgeTile activations_tile(activations + k_base, dextents<int32_t, 2>(k_count, token_count),
+                                      array<int, 2>({1, int(K)}));
+            multiply.run(activations_tile, weights_tile, result);
+            if (!FREE_RUNNING) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> output_tile(
+            staged, dextents<int32_t, 2>(output_count, token_count), array<int, 2>({1, int(OUTPUT_TILE)}));
+        result.store(output_tile);
     }
-
-    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-        shared_output, dextents<int32_t, 2>(output_count, token_count),
-        array<int, 2>({1, int(OUTPUT_TILE)}));
-    result.store(output_tile);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = tid; i < token_count * output_count; i += THREADS) {
         uint token = i / output_count;
         uint row = i % output_count;
         uint out_col = output_base + row;
-        float value = shared_output[token * OUTPUT_TILE + row];
+        float value = staged[token * OUTPUT_TILE + row];
         if (has_bias) value += bias[out_col];
         C[(ulong)(token_base + token) * N + out_col] = half(value);
     }
 }
 
-kernel void qwen_gemm_batched_metal4_f16_direct_128x32(
-    device half*                 C            [[buffer(0)]],
-    device half*                 A            [[buffer(1)]],
-    device half*                 W            [[buffer(2)]],
-    constant uint&               M            [[buffer(3)]],
-    constant uint&               N            [[buffer(4)]],
-    constant uint&               K            [[buffer(5)]],
-    device const float*          bias         [[buffer(6)]],
-    constant uint&               has_bias     [[buffer(7)]],
-    threadgroup char*            shared       [[threadgroup(0)]],
-    uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    ushort                       tid          [[thread_index_in_threadgroup]]
-) {
-    constexpr uint TOKEN_TILE = 128;
-    constexpr uint OUTPUT_TILE = 32;
-    constexpr uint K_TILE = 32;
-    constexpr uint THREADS = 128;
-
-    uint token_base = tg_pos.x * TOKEN_TILE;
-    uint output_base = tg_pos.y * OUTPUT_TILE;
-    uint token_count = min(TOKEN_TILE, M - token_base);
-    uint output_count = min(OUTPUT_TILE, N - output_base);
-    threadgroup float* shared_output = (threadgroup float*)shared;
-
-    auto weights_shape = tensor(W + (ulong)output_base * K,
-                                dextents<int32_t, 2>(K, output_count),
-                                array<int, 2>({1, int(K)}));
-    auto activations_shape = tensor(A + (ulong)token_base * K,
-                                    dextents<int32_t, 2>(K, token_count),
-                                    array<int, 2>({1, int(K)}));
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<4>> multiply;
-    auto result = multiply.get_destination_cooperative_tensor<
-        decltype(activations_shape), decltype(weights_shape), float>();
-
-    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
-        uint k_count = min(K_TILE, K - k_base);
-        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
-                                   dextents<int32_t, 2>(k_count, output_count),
-                                   array<int, 2>({1, int(K)}));
-        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
-                                       dextents<int32_t, 2>(k_count, token_count),
-                                       array<int, 2>({1, int(K)}));
-        multiply.run(activations_tile, weights_tile, result);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+#define GEMM_F16_DIRECT_KERNEL(NAME, TOKEN_TILE, OUTPUT_TILE)                                                 \
+    kernel void NAME(                                                                                          \
+        device half *C [[buffer(0)]], device half *A [[buffer(1)]], device half *W [[buffer(2)]],             \
+        constant uint &M [[buffer(3)]], constant uint &N [[buffer(4)]], constant uint &K [[buffer(5)]],       \
+        device const float *bias [[buffer(6)]], constant uint &has_bias [[buffer(7)]],                         \
+        constant uint &free_running [[buffer(8)]], threadgroup char *shared [[threadgroup(0)]],                \
+        uint2 tg_pos [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {          \
+        /* Two instances: a barrier that is only skipped at run time still costs the free-running loop. */    \
+        if (free_running) {                                                                                    \
+            gemm_f16_direct<TOKEN_TILE, OUTPUT_TILE, true>(C, A, W, M, N, K, bias, has_bias,                   \
+                                                           (threadgroup float *)shared, tg_pos, tid);          \
+        } else {                                                                                               \
+            gemm_f16_direct<TOKEN_TILE, OUTPUT_TILE, false>(C, A, W, M, N, K, bias, has_bias,                  \
+                                                            (threadgroup float *)shared, tg_pos, tid);         \
+        }                                                                                                      \
     }
 
-    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-        shared_output, dextents<int32_t, 2>(output_count, token_count),
-        array<int, 2>({1, int(OUTPUT_TILE)}));
-    result.store(output_tile);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < token_count * output_count; i += THREADS) {
-        uint token = i / output_count;
-        uint row = i % output_count;
-        uint out_col = output_base + row;
-        float value = shared_output[token * OUTPUT_TILE + row];
-        if (has_bias) value += bias[out_col];
-        C[(ulong)(token_base + token) * N + out_col] = half(value);
-    }
-}
-
-kernel void qwen_gemm_batched_metal4_f16_direct_128x48(
-    device half*                 C            [[buffer(0)]],
-    device half*                 A            [[buffer(1)]],
-    device half*                 W            [[buffer(2)]],
-    constant uint&               M            [[buffer(3)]],
-    constant uint&               N            [[buffer(4)]],
-    constant uint&               K            [[buffer(5)]],
-    device const float*          bias         [[buffer(6)]],
-    constant uint&               has_bias     [[buffer(7)]],
-    threadgroup char*            shared       [[threadgroup(0)]],
-    uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    ushort                       tid          [[thread_index_in_threadgroup]]
-) {
-    constexpr uint TOKEN_TILE = 128;
-    constexpr uint OUTPUT_TILE = 48;
-    constexpr uint K_TILE = 32;
-    constexpr uint THREADS = 128;
-
-    uint token_base = tg_pos.x * TOKEN_TILE;
-    uint output_base = tg_pos.y * OUTPUT_TILE;
-    uint token_count = min(TOKEN_TILE, M - token_base);
-    uint output_count = min(OUTPUT_TILE, N - output_base);
-    threadgroup float* shared_output = (threadgroup float*)shared;
-
-    auto weights_shape = tensor(W + (ulong)output_base * K,
-                                dextents<int32_t, 2>(K, output_count),
-                                array<int, 2>({1, int(K)}));
-    auto activations_shape = tensor(A + (ulong)token_base * K,
-                                    dextents<int32_t, 2>(K, token_count),
-                                    array<int, 2>({1, int(K)}));
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<4>> multiply;
-    auto result = multiply.get_destination_cooperative_tensor<
-        decltype(activations_shape), decltype(weights_shape), float>();
-
-    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
-        uint k_count = min(K_TILE, K - k_base);
-        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
-                                   dextents<int32_t, 2>(k_count, output_count),
-                                   array<int, 2>({1, int(K)}));
-        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
-                                       dextents<int32_t, 2>(k_count, token_count),
-                                       array<int, 2>({1, int(K)}));
-        multiply.run(activations_tile, weights_tile, result);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-        shared_output, dextents<int32_t, 2>(output_count, token_count),
-        array<int, 2>({1, int(OUTPUT_TILE)}));
-    result.store(output_tile);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < token_count * output_count; i += THREADS) {
-        uint token = i / output_count;
-        uint row = i % output_count;
-        uint out_col = output_base + row;
-        float value = shared_output[token * OUTPUT_TILE + row];
-        if (has_bias) value += bias[out_col];
-        C[(ulong)(token_base + token) * N + out_col] = half(value);
-    }
-}
-
-kernel void qwen_gemm_batched_metal4_f16_direct_128x64(
-    device half*                 C            [[buffer(0)]],
-    device half*                 A            [[buffer(1)]],
-    device half*                 W            [[buffer(2)]],
-    constant uint&               M            [[buffer(3)]],
-    constant uint&               N            [[buffer(4)]],
-    constant uint&               K            [[buffer(5)]],
-    device const float*          bias         [[buffer(6)]],
-    constant uint&               has_bias     [[buffer(7)]],
-    threadgroup char*            shared       [[threadgroup(0)]],
-    uint2                        tg_pos       [[threadgroup_position_in_grid]],
-    ushort                       tid          [[thread_index_in_threadgroup]]
-) {
-    constexpr uint TOKEN_TILE = 128;
-    constexpr uint OUTPUT_TILE = 64;
-    constexpr uint K_TILE = 32;
-    constexpr uint THREADS = 128;
-
-    uint token_base = tg_pos.x * TOKEN_TILE;
-    uint output_base = tg_pos.y * OUTPUT_TILE;
-    uint token_count = min(TOKEN_TILE, M - token_base);
-    uint output_count = min(OUTPUT_TILE, N - output_base);
-    threadgroup float* shared_output = (threadgroup float*)shared;
-
-    auto weights_shape = tensor(W + (ulong)output_base * K,
-                                dextents<int32_t, 2>(K, output_count),
-                                array<int, 2>({1, int(K)}));
-    auto activations_shape = tensor(A + (ulong)token_base * K,
-                                    dextents<int32_t, 2>(K, token_count),
-                                    array<int, 2>({1, int(K)}));
-
-    mpp::tensor_ops::matmul2d<
-        mpp::tensor_ops::matmul2d_descriptor(
-            TOKEN_TILE, OUTPUT_TILE, static_cast<int>(dynamic_extent), false, true, true,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
-        execution_simdgroups<4>> multiply;
-    auto result = multiply.get_destination_cooperative_tensor<
-        decltype(activations_shape), decltype(weights_shape), float>();
-
-    for (uint k_base = 0; k_base < K; k_base += K_TILE) {
-        uint k_count = min(K_TILE, K - k_base);
-        auto weights_tile = tensor(W + (ulong)output_base * K + k_base,
-                                   dextents<int32_t, 2>(k_count, output_count),
-                                   array<int, 2>({1, int(K)}));
-        auto activations_tile = tensor(A + (ulong)token_base * K + k_base,
-                                       dextents<int32_t, 2>(k_count, token_count),
-                                       array<int, 2>({1, int(K)}));
-        multiply.run(activations_tile, weights_tile, result);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    auto output_tile = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
-        shared_output, dextents<int32_t, 2>(output_count, token_count),
-        array<int, 2>({1, int(OUTPUT_TILE)}));
-    result.store(output_tile);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint i = tid; i < token_count * output_count; i += THREADS) {
-        uint token = i / output_count;
-        uint row = i % output_count;
-        uint out_col = output_base + row;
-        float value = shared_output[token * OUTPUT_TILE + row];
-        if (has_bias) value += bias[out_col];
-        C[(ulong)(token_base + token) * N + out_col] = half(value);
-    }
-}
+GEMM_F16_DIRECT_KERNEL(qwen_gemm_batched_metal4_f16_direct, 64, 64)
+GEMM_F16_DIRECT_KERNEL(qwen_gemm_batched_metal4_f16_direct_128x32, 128, 32)
+GEMM_F16_DIRECT_KERNEL(qwen_gemm_batched_metal4_f16_direct_128x48, 128, 48)
+GEMM_F16_DIRECT_KERNEL(qwen_gemm_batched_metal4_f16_direct_128x64, 128, 64)
 
 kernel void qwen_gemm_q4_k_m_batched_metal4(
     device half*                 C            [[buffer(0)]],

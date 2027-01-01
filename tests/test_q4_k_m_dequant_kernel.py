@@ -165,7 +165,7 @@ class DequantKernelTests(unittest.TestCase):
     def test_the_decode_product_of_q6_k_blocks(self):
         self.check_gemv(Q6_K, 210, (208,), decode_q6_k, 29, 512)
 
-    def direct_f16_gemm(self, kernel, token_tile, output_tile):
+    def direct_f16_gemm(self, kernel, token_tile, output_tile, free_running=False):
         root = Path(self.directory.name)
         a_path, w_path, result_path = root / "a.bin", root / "w.bin", root / "c.bin"
         rng = np.random.default_rng(20261230)
@@ -184,24 +184,25 @@ class DequantKernelTests(unittest.TestCase):
              "--const", "4:" + struct.pack("<I", n).hex(),
              "--const", "5:" + struct.pack("<I", k).hex(),
              "--buf", f"6:-:{n * 4}", "--const", "7:" + struct.pack("<I", 0).hex(),
+             "--const", "8:" + struct.pack("<I", int(free_running)).hex(),
              "--tgmem", f"0:{token_tile * output_tile * 4}",
              "--dump", f"0:{result_path}"],
             capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
-        return np.frombuffer(result_path.read_bytes(), np.float16)[:m * n].reshape(m, n)
+        result = np.frombuffer(result_path.read_bytes(), np.float16)[:m * n].reshape(m, n)
+        return result, a.astype(np.float64) @ w.astype(np.float64).T
 
     def test_predecoded_f16_tiles_match_64_by_64(self):
-        original = self.direct_f16_gemm(
-            "qwen_gemm_batched_metal4_f16_direct", 64, 64)
-        wide = self.direct_f16_gemm(
-            "qwen_gemm_batched_metal4_f16_direct_128x32", 128, 32)
-        np.testing.assert_array_equal(wide, original)
-        deep = self.direct_f16_gemm(
-            "qwen_gemm_batched_metal4_f16_direct_128x48", 128, 48)
-        np.testing.assert_array_equal(deep, original)
-        deepest = self.direct_f16_gemm(
-            "qwen_gemm_batched_metal4_f16_direct_128x64", 128, 64)
-        np.testing.assert_array_equal(deepest, original)
+        original, product = self.direct_f16_gemm("qwen_gemm_batched_metal4_f16_direct", 64, 64)
+        np.testing.assert_allclose(original.astype(np.float64), product, rtol=0, atol=2e-3)
+        # 129 x 65 leaves every tile shape whole tiles and partial ones.
+        for suffix, token_tile, output_tile in (("", 64, 64), ("_128x32", 128, 32), ("_128x48", 128, 48),
+                                                ("_128x64", 128, 64)):
+            for free_running in (False, True):
+                with self.subTest(tile=f"{token_tile}x{output_tile}", free_running=free_running):
+                    result, _ = self.direct_f16_gemm(
+                        "qwen_gemm_batched_metal4_f16_direct" + suffix, token_tile, output_tile, free_running)
+                    np.testing.assert_array_equal(result, original)
 
 if __name__ == "__main__":
     unittest.main()

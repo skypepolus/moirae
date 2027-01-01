@@ -356,6 +356,53 @@ kernel, `test_granite_kivi` compares the two bit for bit on five shapes
 (aligned and unaligned starts, full and partial query tiles), and the five
 Granite oracles and three checkpoint tests pass.
 
+The predecoded FP16 product no longer holds its SIMD groups in step on
+every K tile. The four direct kernels had a threadgroup barrier after each
+32-value step of K, inherited from the staged kernel. Nothing in that loop
+is shared: the operands are read-only and the partial sums are the
+cooperative tensor's, private to each thread. The barrier after the result
+is stored to threadgroup memory remains. The kernels are now one template,
+`gemm_f16_direct`, with a free-running instance and one that keeps the
+barrier, and whole tiles take static shapes. Standalone, five dispatches
+each, with identical output bytes in every pair:
+
+| Product (tokens × outputs × K), tile | Barrier | Free-running |
+| --- | ---: | ---: |
+| Granite gate/up, 4,096 × 32,768 × 4,096, 128×64 | 22.11 ms | 18.88 ms |
+| Granite down, 4,096 × 4,096 × 32,768, 128×64 | 24.33 ms | 29.44 ms (20.4-33.4) |
+| Qwen gate/up, 8,192 × 17,408 × 5,120, 128×48 | 27.25 ms | 24.09 ms |
+| Qwen down, 8,192 × 5,120 × 17,408, 128×48 | 28.91 ms | 25.98 ms |
+| Muse gate/up, 4,096 × 19,968 × 6,656, 128×32 | 19.39 ms | 19.24 ms |
+| Muse down, 4,096 × 6,656 × 19,968, 128×32 | 24.22 ms | 22.84 ms |
+
+With 4,096 tokens and outputs, free-running gained 10-15% at K of 8,192,
+16,384 and 24,576 and lost 3-7%, unevenly, at 32,768, so the bridge keeps
+the barrier above 24,576, which is Granite's MLP down projection only.
+`MOIRAE_QWEN_F16_PREFILL_FREE_K` moves that boundary and 0 restores the
+barrier everywhere. Two variants were measured and left out. Skipping the
+barrier at run time inside one loop gave the free-running product none of
+the gain (20.6 ms on Granite gate/up), which is why there are two
+instances. Putting the output tiles along the grid's x was 3% faster still
+for Granite's 4,096-token chunks but 24-45% slower for Qwen's 8,192.
+
+Cooled pairs with `MOIRAE_QWEN_F16_PREFILL_FREE_K=0` as the reference:
+
+| Engine, prompt | Pairs | Barrier | Free-running | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Granite, 32,768 | 3 | 63.477 s (76.28%) | **60.493 s (80.04%)** | -4.7% |
+| Muse, 32,768 | 2 | 54.503 s (78.54%) | 53.840 s (79.51%) | -1.2% |
+| Qwen, 8,192 | 3 | 12.204 s | 11.442 s | -6.2% |
+| Muse, 8,192 | 3 | 10.640 s | 10.486 s | -1.4% |
+
+Granite's 8K prefill fell from 13.87 s to 12.21 s in a single pair, so the
+gain at 32K is smaller than the products' own: four of the six 32K Granite
+runs ended at thermal pressure level 1. Six repeated dispatches of three of
+the products gave one SHA-256 each with and without the barrier, the
+completed-turn cache of an 8K prefill is byte-identical in both modes on
+all three engines, and the tile test now requires equal bytes from all
+four tiles in both modes and checks them against a double-precision
+product.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
