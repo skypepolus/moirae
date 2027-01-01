@@ -619,6 +619,77 @@ Qwen KIVI caches temporal-group K scales, vectorizes and unrolls packed V
 reconstruction, and enables the already-tested word-wise Q4_K weight path.
 Neither change alters the cache or checkpoint format.
 
+#### Prefill ceiling: multiply-adds, not the memory bus
+
+The prefill percentages above divide a fixed reference workload by the
+measured time: the bytes the 64×64 predecoded path would move for the same
+prompt. They are not the share of the memory bus in use, and 100% is not a
+limit. The 128-row tiles read each weight half as often, so for the 32K
+Muse check the benchmark models 13.40 TB of actual traffic against 26.28 TB
+of reference: 260.7 GB/s, 42.5% of 614 GB/s, while the metric reads 83.29%.
+
+What limits a batch is arithmetic. Every weight of a projection takes part
+in one multiply-add per token, so a prompt costs two FLOP per weight and
+token whatever the tile. On the predecoded FP16 path the products above,
+as the bridge dispatches them, run at 45 to 61 TFLOP/s standalone, by
+shape: Granite 58.2 for gate/up and 45.2 for down, Qwen 60.6 and 56.2, Muse
+56.6 and 47.7. Over a whole 32K Qwen prompt they averaged 52.8 TFLOP/s
+(1.594 PFLOP in 30.2 s of GPU time), and Granite's 47.0 before the K-tile
+barrier went. For a 32K prompt:
+
+| Engine | Dense products | Products alone at 50 TFLOP/s | At 60 TFLOP/s | Measured, everything |
+| --- | ---: | ---: | ---: | ---: |
+| Granite 4.2 30B | 1.865 PFLOP | 37.3 s, 879 tok/s (130%) | 31.1 s, 1,054 tok/s (156%) | 60.493 s, 542 tok/s (80.04%) |
+| Muse Glimmer 1.5 30B | 1.649 PFLOP | 33.0 s, 993 tok/s (130%) | 27.5 s, 1,192 tok/s (156%) | 51.395 s, 638 tok/s (83.29%) |
+| Qwen3.8 27B | 1.594 PFLOP | 31.9 s, 1,028 tok/s (129%) | 26.6 s, 1,233 tok/s (154%) | 47.137 s, 695 tok/s (86.94%) |
+
+The percentages are the same reference metric. The two middle columns are
+ceilings, not forecasts: they give attention, the DeltaNet scan,
+dequantization and every small kernel no time at all, and on the measured
+Qwen prompt those take 16.8 of 47.0 s of GPU time.
+
+Meta's chart for Muse Glimmer 1.5 on an M5 Max shows 1.4K, 1.5K, 1.4K,
+1.3K, 1.2K and 812 tok/s of prefill at 128, 512, 2K, 8K, 32K and 128K input
+tokens, at batch size 1
+([announcement](https://research.meta.ai/blog/muse-glimmer-1-5)); it does
+not name the checkpoint or the machine's memory. At 32K that is 27.3 s:
+157% on the reference metric, and 60.4 TFLOP/s on the dense products alone
+if nothing else took time. The FP16 path would need its best standalone
+rate on every product and everything else at no cost. Meta's Metal
+checkpoint does not take that path:
+
+- **INT8 activations on INT4 weights.** Its INT4 scheme quantizes the input
+  of every linear layer to INT8 per token and multiplies it by INT4 weights
+  of group size 256, on what the
+  [model card](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B#optimized-for-local-deployments)
+  calls the native INT8 operations of the M5's Neural Accelerators. The
+  model was trained for this by quantization-aware distillation, and Meta
+  reports a 2.0% average accuracy loss against full precision over 16
+  benchmarks. Moirae serves the same trained INT4 weights, as Q4_K, with
+  FP16 activations, which the card lists for runtimes without INT8
+  activation acceleration. Four-bit weights are also a quarter of the bytes
+  of the FP16 expansion that Moirae multiplies.
+- **Fused projections.** Q, K, V and the output gate are one product, and
+  the MLP's gate and up another
+  ([model.py](https://github.com/pytorch/executorch/blob/1ed82c696d58d829bb9761f6a80b3b8a7b063504/examples/models/muse-glimmer/model/model.py)).
+  The arithmetic is the same; Moirae dispatches them separately.
+- **A BF16 K/V cache outside the graph**
+  ([provenance](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch/blob/main/metal-int4-text/provenance/provenance.json)),
+  so attention dequantizes nothing, at twice the cache memory of KIVI-8.
+
+The two engines therefore sit at different points of one trade between
+speed, numerical precision and memory. Up to the FP16 ceiling, speed is
+engineering and costs no precision: fused projections and cheaper attention
+are of that kind. Past it the products themselves must get cheaper, which
+means narrower operands, and Meta pays for those in training and in the
+2.0% above. The same trade appeared in small in Qwen's tensor attention,
+where 32- and 64-key softmax tiles were 4% and 7% faster with 0.74% and
+1.27% more error and were not adopted. Neither the INT8 tensor products nor
+Meta's figures have been measured on this machine; the only figure at hand
+for INT8 products is the MLX lead under
+[External benchmark context](#external-benchmark-context), about 1.2× for
+large batches.
+
 ### RWKV-7 1.5B recurrent Metal decoder
 
 The 1.5B FP16 and selective Q8_0 paths were measured on the same M5 Max with
@@ -1583,6 +1654,10 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
 - **Separate prefill and decode.** Decode remains largely memory-bandwidth
   bound; tensor-core GEMM changes that help large batches do not necessarily
   improve single-token generation.
+- **Read a prefill bandwidth score as throughput, not occupancy.** Prefill
+  is bound by multiply-adds: at 83% on the reference metric the Muse path
+  moves 42% of what the bus can carry, and the ceiling is the 50 to 60
+  TFLOP/s of the FP16 products.
 - **Precision rankings are phase-dependent.** In the 954-token comparison,
   Q4_K_M prefill was about 2.8× slower than FP16, but decode was about 1.5×
   faster. Compare both phases when choosing a format; Q8_0's prefill ranking
@@ -1610,6 +1685,13 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   1.18–1.20× gains on M5 Max for sufficiently large batches, but its affine
   quantization and group-size assumptions differ from Moirae's symmetric
   Q8_0 blocks. This is a research lead, not a directly transferable result.
+- **Meta muse-inference:** Meta's chart for Muse Glimmer 1.5 on an M5 Max
+  shows 1.2K tok/s of prefill at 32K input tokens, against 638 tok/s for
+  Moirae's KIVI profile. Its Metal checkpoint multiplies INT8 activations by
+  INT4 weights, which the model was distilled for, fuses projections and
+  keeps a BF16 K/V cache; Moirae serves the same weights with FP16
+  activations and an 8-bit cache. The figure was not reproduced here. See
+  [Prefill ceiling](#prefill-ceiling-multiply-adds-not-the-memory-bus).
 
 ## Optimization priorities
 
