@@ -403,6 +403,114 @@ all three engines, and the tile test now requires equal bytes from all
 four tiles in both modes and checks them against a double-precision
 product.
 
+Qwen KIVI prefill attention now runs on the Metal 4 tensor products.
+Committed one dispatch at a time, a 32K Qwen prompt spent 36.3 s of its
+78.4 s of GPU time (46%) in `q35_kivi_flash`, 33.6 s (43%) in weight
+products and 5.1 s (7%) in the DeltaNet scan. That kernel gave 32 queries
+of a head and half of its 256 output coordinates to four SIMD groups, so it
+formed QK twice a head on the SIMD-group matrices, and every threadgroup
+dequantized the packed K/V of every tile it read.
+
+`q35_attention_flash_tensor` gives 32 queries of a head and all 256
+coordinates to eight SIMD groups. QK is one product over 64 keys. The
+online softmax and PV keep the 16-key steps and the FP16 weights relative
+to the running maximum. The accumulator is the PV product's cooperative
+tensor, as in Granite's kernel: a thread rescales the elements it owns when
+a query's maximum grows, and tiles that precede every query of a full block
+take static shapes and no mask. The kernel reads dense FP16 K/V, so
+`q35_kivi_expand` expands a layer's packed history once a layer and chunk
+and `q35_attn_prep` writes the chunk's rows after it.
+
+Standalone on the last 2,048 queries of a 32K prompt with dense FP16 K/V,
+`q35_attention_flash_256` (the same SIMD-group kernel without the
+dequantization) took 257 ms a dispatch and the tensor kernel 54.7 ms. The
+first tensor version took 67 ms. Larger softmax tiles were faster and less
+accurate: 32 keys took 53 ms with 0.74% more RMS error against a
+double-precision reference and 64 keys 51 ms with 1.27% more, so the steps
+stayed at 16. FP32 probabilities cost 7% more error with a relaxed PV
+product and 72 ms with a strict one. 128-key QK tiles took 95 ms, four SIMD
+groups 80 ms and sixteen about the same as eight.
+
+The results are not those of `q35_kivi_flash` bit for bit, unlike the
+Granite attention and the product changes above.
+`simdgroup_multiply_accumulate` adds one term at a time and the tensor
+products add in blocks of 16; tensor products of one term at a time
+reproduce the old sums and are far too slow. The kernel was accepted on
+equal error instead:
+
+| Case | Outputs that differ | Largest difference | RMS error, SIMD | RMS error, tensor | Largest error, both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Seven shapes of 1-129 queries starting at 0-4,096 | 1.82% | 4.88e-04 | 3.0683e-05 | 3.0682e-05 | 9.752e-04 |
+| 2,048 queries at 30,720-32,767 | 8.82% | 1.53e-05 | 1.4682e-06 | 1.4675e-06 | 1.537e-05 |
+
+Errors are against a double-precision reference on the same FP16 inputs;
+the 32K errors come from three 64-query slices. Where the two kernels
+differ at 32K, 89% of the values are adjacent halves.
+
+Three cooled 32K pairs with `MOIRAE_QWEN_KIVI_FLASH=simd` as the reference,
+nominal pressure before every run:
+
+| Trial | `q35_kivi_flash` | Tensor products |
+| ---: | ---: | ---: |
+| 1 | 76.497 s | 47.134 s |
+| 2 | 75.797 s | 47.137 s |
+| 3 | 76.481 s | 47.752 s |
+| Median | 76.481 s (53.58%) | **47.137 s (533.8 GB/s, 86.94%)** |
+
+The SIMD kernel ended two of its runs at pressure level 1 and the tensor
+kernel all three at nominal. Nine cooled 32K runs of the tensor kernel span
+47.13-48.56 s (84.40-86.95%); an earlier set of three pairs, with the dense
+copy as two Metal allocations, measured 48.267 s (84.91%) against 76.610 s.
+Two 8K pairs measured 9.755 s against 11.393 s. A 255-token prompt after a
+restored 32K history prefilled in 1.17 s against 1.74 s. Decode is
+unchanged: three cooled runs at 32,768 tokens gave 27.50 tok/s, 75.24%
+(75.09-75.24%). The first token after every prefill was the same with both
+kernels, and the 96 sampled tokens of the decode benchmark were the same
+whether the SIMD or the tensor kernel had built the 32K cache. Committed
+one dispatch at a time again, attention fell from 36.3 s to 8.1 s of GPU
+time and the prompt from 78.4 s to 47.0 s, of which weight products are
+30.2 s (64%) and the DeltaNet scan 5.3 s (11%).
+
+The dense copy takes 2 KiB a position for each of K and V: 2 GiB at 512K.
+Metal wires a buffer whole, and so makes every page of it physical, when a
+dispatch first takes it, whatever the dispatch reads or writes. A 4 GiB
+buffer of which a kernel wrote 64 MiB took 4.1 GiB of free memory and
+62-65 ms of kernel time on first use as a Metal allocation, as an anonymous
+private mapping and as a sparse file mapped shared, the last two bound
+without a copy. Later uses cost nothing until the GPU had been idle (about
+1.2 s is enough), after which wiring cost 21-23 ms again. GPU reads ran at the
+same speed from all three, and only the Metal allocation appeared in the
+process footprint (4,214 MiB against 118 MiB). Binding the first 128 MiB of
+a 2 GiB mapping made 128 MiB physical.
+
+The copy is therefore a sparse file in the backends' scratch directory
+(`MOIRAE_TMP`), mapped shared and unlinked at once, and it is bound to
+Metal 32,768 positions (64 MiB a plane) at a time as prompts reach them.
+The anonymous mapping showed no advantage over the file in time or memory.
+System-wide free memory fell by 19.50 GiB during an 8K prefill with the
+SIMD kernel, by 21.41 GiB with the copy as two 1 GiB Metal allocations and
+by 19.63 GiB with the file-backed binding; a 32K prefill took 19.69 GiB.
+Most of that is not the prompt's: the backend's 16.5 GiB cache reservation
+is bound whole, so it is physical from the first dispatch that takes it,
+which spends about 0.28 s wiring it. The budget check counts the copy's
+2 GiB, and a machine without room for it keeps `q35_kivi_flash`, as does a
+library without the Metal 4 kernels or a cooperative tensor laid out other
+than the kernel assumes (`q35_attention_flash_tensor_layout` reports it at
+startup).
+
+Every wired page counts as modified, so a file-backed buffer can reach the
+disk whole: `msync` after the GPU had been idle wrote 2,048 MiB for 64 MiB
+of data, and `msync` while the pages were wired wrote nothing. Left alone,
+nothing was written in ten idle minutes, nor after the process exited when
+the file had been unlinked. A build that bound 4,096 positions at a time,
+and so bound again on nearly every pass, saved byte-identical caches for an
+8K prompt in 2K chunks and for a 36,864-token prompt, and the file-backed
+copy saved the same 4K cache as the Metal allocations. `test_qwen3_5_kernels`
+compares the tensor kernel with the reference and with the SIMD kernel on
+five shapes, requires its RMS error to stay within 1% of the SIMD kernel's
+and runs an expanded packed history through it; the three Qwen KIVI
+checkpoint tests pass.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
@@ -413,13 +521,13 @@ GPU time in the profiling build, not physical DRAM transactions:
 | Muse Glimmer 1.5 30B | 12.79 s | 80.7% | 4.3% | 13.1% | <0.1% |
 | Qwen3.8 27B | 14.03 s | 66.6% | 3.7% | 16.4% KIVI flash + 9.4% DeltaNet scan | <0.1% |
 
-The weight products are still compute-heavy, and the largest remaining
-fresh-prompt cost is attention. Qwen's flash path is the first candidate for
-more work because it dequantizes packed K/V into threadgroup tiles. Granite's
-incremental prefill deserves a separate benchmark: unlike Muse and Qwen, it
-expands one layer's packed prior K/V into a dense per-layer staging buffer.
-That path is invisible in a fresh prompt with no prior history and is
-probably the largest long-context, short-follow-up opportunity left.
+This table predates the Granite and Qwen attention kernels and the
+free-running products above. At 32K the weight products are now the largest
+cost on both engines (30.2 s of 47.0 s on Qwen), followed by attention and,
+on Qwen, the DeltaNet scan. Granite's incremental prefill deserves a
+separate benchmark: like Qwen now, and unlike Muse, it expands one layer's
+packed prior K/V into a dense per-layer staging buffer. That path is
+invisible in a fresh prompt with no prior history.
 
 #### Muse KIVI single-token decode
 

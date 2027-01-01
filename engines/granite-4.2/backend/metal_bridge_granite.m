@@ -792,6 +792,10 @@ void* metal_bind_buffer_no_copy(void* host_ptr, size_t length) {
     return (__bridge_retained void*)buffer;
 }
 
+void metal_unbind_buffer(void* buffer) {
+    if (buffer) (void)(__bridge_transfer id<MTLBuffer>)buffer;
+}
+
 void* metal_allocate_buffer(size_t length) {
     if (!device) return NULL;
     id<MTLBuffer> buffer = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
@@ -1043,6 +1047,14 @@ void metal_dispatch_custom(const char* kernel, const MetalBinding* bindings, uin
     }
     [active_encoder dispatchThreadgroups:MTLSizeMake(groups[0], groups[1], groups[2])
                    threadsPerThreadgroup:MTLSizeMake(threads[0], threads[1], threads[2])];
+}
+
+int metal_prepare_kernel(const char* kernel) {
+    NSString* name = [NSString stringWithUTF8String:kernel];
+    if (!custom_library || ![custom_library.functionNames containsObject:name]) return 0;
+    if (!custom_pipelines) custom_pipelines = [NSMutableDictionary dictionary];
+    if (!custom_pipelines[name]) custom_pipelines[name] = load_pipeline(device, custom_library, name);
+    return 1;
 }
 
 void metal_dispatch_swiglu(void* out, void* gate, void* up, uint32_t dim) {

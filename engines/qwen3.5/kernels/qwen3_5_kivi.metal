@@ -73,6 +73,20 @@ static inline half4 q35_kivi_read4(
     return half4(x * range.x + range.y);
 }
 
+/* Dense FP16 keys and values of the `first_position` positions before a prefill chunk, as attention reads
+ * them (q35_kivi_read4): a threadgroup to a position, a thread to four channels of both planes. */
+kernel void q35_kivi_expand(
+    device half4 *dense_keys [[buffer(0)]], device half4 *dense_values [[buffer(1)]],
+    device const half *keys [[buffer(2)]], device const half *values [[buffer(3)]],
+    constant Q35CacheAppendParams &p [[buffer(4)]],
+    uint position [[threadgroup_position_in_grid]], uint four [[thread_index_in_threadgroup]]) {
+    const uint width = p.kv_heads * p.head_dim;
+    if (four >= width / 4) return;
+    const ulong at = (ulong)position * (width / 4) + four;
+    dense_keys[at] = q35_kivi_read4<true>(keys, keys, p.first_position, position, width, four * 4);
+    dense_values[at] = q35_kivi_read4<false>(values, values, p.first_position, position, width, four * 4);
+}
+
 template <bool Key>
 static inline uint4 q35_kivi_read8(
     device const half *cache, device const half *incoming, uint prior, uint t,

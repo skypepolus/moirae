@@ -1,5 +1,9 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if defined(QWEN_METAL_USE_TENSOR)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 using namespace metal;
 
 #include "qwen3_5_kivi.metal"
@@ -881,3 +885,233 @@ kernel void q35_kivi_flash(
     attention_flash_body<256, 2, true>(
         out, q, keys, values, gate, new_keys, new_values, p, group, tid, simd, lane, kv, scores, weights, diagonals);
 }
+
+#if defined(QWEN_METAL_USE_TENSOR)
+/*
+ * q35_attention_flash_256 on the Metal 4 tensor products, for dense FP16 keys and values
+ * [position][kv_heads][256]: the packed history of a KIVI cache expanded by q35_kivi_expand, with the chunk's
+ * own rows after it. Eight SIMD groups take 32 queries of a head and all 256 output dimensions, so S is
+ * formed once a head. S = Q K^T is taken 64 keys at a time; the online softmax and P V keep the 16-key steps
+ * of q35_attention_flash, so a weight is rounded to half against the same running maximum. The accumulator
+ * is the P V product's cooperative tensor: a thread rescales the elements it owns when a query's maximum
+ * grew and divides them by the query's sum at the end. Tiles that precede every query of a full block take
+ * static shapes and no mask.
+ *
+ * The products add in blocks of 16 where the SIMD-group matrices add one term at a time, so the results are
+ * not those of q35_attention_flash bit for bit: two values in a hundred on a short prompt and nine in a
+ * hundred at 32K positions differ, nearly all by a unit in the last place of a half, and the error against a
+ * double-precision reference is the same.
+ *
+ * The layout of a cooperative tensor is the implementation's. q35_attention_flash_tensor_layout reports it,
+ * and the host uses this kernel only where a thread owns its elements in runs of four that share a query.
+ */
+#define FLASH_TENSOR_DIM 256
+#define FLASH_TENSOR_QUERIES 32
+#define FLASH_TENSOR_KEYS 64  /* keys to a tile of S */
+#define FLASH_TENSOR_STEP 16  /* keys to a softmax and P V step */
+#define FLASH_TENSOR_SIMDS 8
+#define FLASH_TENSOR_OWNED (FLASH_TENSOR_QUERIES * FLASH_TENSOR_DIM / (32 * FLASH_TENSOR_SIMDS))
+
+typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> FlashEdgeTile;
+typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> FlashEdgeWeights;
+typedef execution_simdgroups<FLASH_TENSOR_SIMDS> FlashTensorScope;
+/* One descriptor for every P V product: they all accumulate into the same cooperative tensor. */
+typedef mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(FLASH_TENSOR_QUERIES, FLASH_TENSOR_DIM, static_cast<int>(dynamic_extent),
+                                         false, false, true,
+                                         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+    FlashTensorScope> FlashValueProduct;
+
+/* For each thread, the query << 16 | channel of every P V element it owns, or UINT_MAX. One threadgroup. */
+kernel void q35_attention_flash_tensor_layout(device uint *layout [[buffer(0)]],
+                                              ushort tid [[thread_index_in_threadgroup]]) {
+    FlashValueProduct product;
+    auto owned = product.get_destination_cooperative_tensor<FlashEdgeWeights, FlashEdgeTile, float>();
+    for (uint16_t i = 0; i < FLASH_TENSOR_OWNED; i++) {
+        uint at = UINT_MAX;
+        if (owned.get_capacity() == FLASH_TENSOR_OWNED && owned.is_valid_element(i)) {
+            auto index = owned.get_multidimensional_index(i);
+            at = uint(index[1]) << 16 | uint(index[0]);
+        }
+        layout[tid * FLASH_TENSOR_OWNED + i] = at;
+    }
+}
+
+struct FlashTensorState {
+    float running_max, running_sum;
+};
+
+/* The softmax of 16 keys for a lane: eight lanes serve a query and a lane takes two keys. The weights are
+ * relative to the running maximum as it stands after these keys; the factor returned brings what was
+ * accumulated before them to that scale. `first` is the position of the first of the 16. */
+template <bool Masked>
+static inline float flash_tensor_softmax(thread FlashTensorState &state, threadgroup const float *scores,
+                                         threadgroup half *weights, uint row, uint part, float scale,
+                                         bool active, uint first, uint position) {
+    const uint base = part * 2;
+    float x[2], tile_max = -INFINITY;
+    #pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; e++) {
+        const bool visible = !Masked || (active && first + base + e <= position);
+        x[e] = visible ? scores[row * FLASH_TENSOR_KEYS + base + e] * scale : -INFINITY;
+        tile_max = max(tile_max, x[e]);
+    }
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+    tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
+    const float new_max = max(state.running_max, tile_max);
+    const float reference = new_max == -INFINITY ? 0.0f : new_max;  /* a row with nothing to see yet */
+    const float correction = exp2(state.running_max - reference);
+    state.running_max = new_max;
+    float sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint e = 0; e < 2; e++) {
+        const float weight = exp2(x[e] - reference);
+        sum += weight;
+        weights[row * FLASH_TENSOR_STEP + base + e] = half(weight);
+    }
+    state.running_sum = state.running_sum * correction + sum;  /* this lane's share of the query's sum */
+    return correction;
+}
+
+kernel void q35_attention_flash_tensor(
+    device half *out [[buffer(0)]], device half *q [[buffer(1)]],
+    device half *k_cache [[buffer(2)]], device half *v_cache [[buffer(3)]],
+    device const half *gate [[buffer(4)]], constant AttnParams &p [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr uint HD = FLASH_TENSOR_DIM, QUERIES = FLASH_TENSOR_QUERIES, KEYS = FLASH_TENSOR_KEYS;
+    constexpr uint STEP = FLASH_TENSOR_STEP, OWNED = FLASH_TENSOR_OWNED;
+    constexpr uint SIMD_ROWS = QUERIES / FLASH_TENSOR_SIMDS;  /* queries a SIMD group normalizes */
+    typedef tensor<device half, extents<int32_t, HD, QUERIES>, tensor_inline> QueryTile;
+    typedef tensor<device half, extents<int32_t, HD, KEYS>, tensor_inline> KeyTile;
+    typedef tensor<device half, extents<int32_t, HD, STEP>, tensor_inline> ValueTile;
+    typedef tensor<threadgroup float, extents<int32_t, KEYS, QUERIES>, tensor_inline> ScoreTile;
+    typedef tensor<threadgroup half, extents<int32_t, STEP, QUERIES>, tensor_inline> WeightTile;
+    typedef mpp::tensor_ops::matmul2d_descriptor::mode mode;
+    threadgroup float scores[QUERIES * KEYS];
+    threadgroup half weights[KEYS / STEP * QUERIES * STEP];  /* a buffer to each step of a tile */
+    threadgroup float factors[KEYS / STEP * QUERIES];
+
+    const uint head = group.y, kv_head = head / (p.heads / p.kv_heads);
+    const uint block_first = group.x * QUERIES;
+    if (block_first >= p.tokens) return;
+    const uint query_count = min(QUERIES, p.tokens - block_first);
+    const uint simd = tid / 32, lane = tid % 32;
+    const uint row = simd * SIMD_ROWS + lane / 8, part = lane % 8;
+    const bool active = block_first + row < p.tokens;
+    const uint position = p.first_position + block_first + row;  /* a query sees the cache up to here */
+    const ulong stride = (ulong)p.kv_heads * HD;
+    const uint block_last = p.first_position + block_first + query_count - 1;
+    const float scale = 1.4426950408889634f / sqrt(float(HD));  /* softmax runs in base 2 */
+
+    FlashValueProduct value_product;
+    auto accumulator = value_product.get_destination_cooperative_tensor<FlashEdgeWeights, FlashEdgeTile, float>();
+    uint owners[OWNED / 4];  /* the query of each run of four elements this thread owns */
+    #pragma clang loop unroll(full)
+    for (uint16_t run = 0; run < OWNED / 4; run++)
+        owners[run] = uint(accumulator.get_multidimensional_index(run * 4)[1]);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < OWNED; i++) accumulator[i] = 0.0f;
+
+    device half *q_ptr = q + ((ulong)block_first * p.heads + head) * HD;
+    FlashTensorState state = {-INFINITY, 0.0f};
+
+    /* Interior tiles: every key precedes every query of a full block. */
+    const uint interior_end = query_count == QUERIES ? (p.first_position + block_first) / KEYS * KEYS : 0;
+    for (uint first = 0; first < interior_end; first += KEYS) {
+        const ulong offset = first * stride + kv_head * HD;
+        QueryTile query_tile(q_ptr, extents<int32_t, HD, QUERIES>(), array<int, 2>({1, int(p.heads * HD)}));
+        KeyTile key_tile(k_cache + offset, extents<int32_t, HD, KEYS>(), array<int, 2>({1, int(stride)}));
+        mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(QUERIES, KEYS, HD, false, true, true,
+                                                                       mode::multiply_accumulate),
+                                  FlashTensorScope> score_product;
+        auto qk = score_product.get_destination_cooperative_tensor<QueryTile, KeyTile, float>();
+        score_product.run(query_tile, key_tile, qk);
+        ScoreTile score_tile(scores, extents<int32_t, KEYS, QUERIES>(), array<int, 2>({1, int(KEYS)}));
+        qk.store(score_tile);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint step = 0; step < KEYS / STEP; step++) {
+            threadgroup half *step_weights = weights + step * QUERIES * STEP;
+            threadgroup float *step_factors = factors + step * QUERIES;
+            const float correction = flash_tensor_softmax<false>(
+                state, scores + step * STEP, step_weights, row, part, scale, true, first + step * STEP, position);
+            if (part == 0) step_factors[row] = correction;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t run = 0; run < OWNED / 4; run++) {
+                const float factor = step_factors[owners[run]];
+                if (factor != 1.0f) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = run * 4; i < run * 4 + 4; i++) accumulator[i] = accumulator[i] * factor;
+                }
+            }
+            ValueTile value_tile(v_cache + offset + step * STEP * stride, extents<int32_t, HD, STEP>(),
+                                 array<int, 2>({1, int(stride)}));
+            WeightTile weight_tile(step_weights, extents<int32_t, STEP, QUERIES>(), array<int, 2>({1, int(STEP)}));
+            value_product.run(weight_tile, value_tile, accumulator);
+        }
+    }
+
+    /* Edge tiles: the keys among the block's own queries, and every tile of a partial block. */
+    FlashEdgeTile query_shape(q_ptr, dextents<int32_t, 2>(HD, query_count), array<int, 2>({1, int(p.heads * HD)}));
+    for (uint first = interior_end; first <= block_last; first += KEYS) {
+        const uint key_count = min(KEYS, block_last + 1 - first);
+        const ulong offset = first * stride + kv_head * HD;
+        FlashEdgeTile key_shape(k_cache + offset, dextents<int32_t, 2>(HD, key_count), array<int, 2>({1, int(stride)}));
+        mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(QUERIES, KEYS, static_cast<int>(dynamic_extent),
+                                                                       false, true, true, mode::multiply_accumulate),
+                                  FlashTensorScope> score_product;
+        auto qk = score_product.get_destination_cooperative_tensor<FlashEdgeTile, FlashEdgeTile, float>();
+        score_product.run(query_shape, key_shape, qk);
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> score_tile(
+            scores, dextents<int32_t, 2>(key_count, query_count), array<int, 2>({1, int(KEYS)}));
+        qk.store(score_tile);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint step_first = 0; step_first < key_count; step_first += STEP) {
+            const uint step_count = min(STEP, key_count - step_first);
+            threadgroup half *step_weights = weights + step_first / STEP * QUERIES * STEP;
+            threadgroup float *step_factors = factors + step_first / STEP * QUERIES;
+            const float correction = flash_tensor_softmax<true>(
+                state, scores + step_first, step_weights, row, part, scale, active, first + step_first, position);
+            if (part == 0) step_factors[row] = correction;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t run = 0; run < OWNED / 4; run++) {
+                const float factor = step_factors[owners[run]];
+                if (factor != 1.0f) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = run * 4; i < run * 4 + 4; i++) accumulator[i] = accumulator[i] * factor;
+                }
+            }
+            FlashEdgeTile value_shape(v_cache + offset + step_first * stride, dextents<int32_t, 2>(HD, step_count),
+                                      array<int, 2>({1, int(stride)}));
+            FlashEdgeWeights weight_shape(step_weights, dextents<int32_t, 2>(step_count, query_count),
+                                          array<int, 2>({1, int(STEP)}));
+            value_product.run(weight_shape, value_shape, accumulator);
+        }
+    }
+
+    /* The eight lanes of a query add their shares of its sum; its reciprocal scales the output. */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = state.running_sum;
+    total += simd_shuffle_xor(total, 1);
+    total += simd_shuffle_xor(total, 2);
+    total += simd_shuffle_xor(total, 4);
+    if (part == 0) factors[row] = active ? 1.0f / total : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < OWNED; i++) {
+        auto index = accumulator.get_multidimensional_index(i);
+        const uint owner = uint(index[1]);
+        if (owner < query_count) {
+            const ulong at = ((ulong)(block_first + owner) * p.heads + head) * HD + uint(index[0]);
+            out[at] = half(accumulator[i] * factors[owner] * sigmoid(float(gate[at])));
+        }
+    }
+}
+#endif

@@ -3,8 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "metal_bridge.h"
+#include "moirae_memory.h"
 #include "qwen3_5_config.h"
 #include "qwen_model_config.h"
 #ifdef Q35_KIVI
@@ -41,6 +43,15 @@ struct Q35Forward {
     /* Recurrent state, per Gated DeltaNet layer. */
     void *conv_state;                          /* FP32 [layer][channel][taps - 1] */
     void *delta_state;                         /* FP32 [layer][v heads][v dim][k dim] */
+#ifdef Q35_KIVI
+    /* The dense copy that q35_attention_flash_tensor reads, a layer's history and the chunk's rows: FP16
+     * [context][kv width] keys, then as many values, in a file-backed shared mapping. dense_k and dense_v
+     * are Metal buffers over the first dense_rows positions of the two. dense_map is NULL where that
+     * kernel cannot be used. */
+    void *dense_map, *dense_k, *dense_v;
+    size_t dense_plane;
+    uint32_t dense_rows;
+#endif
 };
 
 #define HALF 2u
@@ -74,6 +85,89 @@ size_t q35_kv_bytes(uint32_t context) {
 static void *activation(size_t values_per_row, size_t width) {
     return metal_allocate_buffer(values_per_row * ROWS * width);
 }
+
+static void custom(const char *kernel, const MetalBinding *bindings, uint32_t count, const void *params,
+                   uint32_t size, uint32_t gx, uint32_t gy, uint32_t tx);
+
+#ifdef Q35_KIVI
+/* q35_attention_flash_tensor: eight SIMD groups take 32 queries of a head, and a thread owns 32 elements of
+ * the 32 x 256 P V product. */
+#define FLASH_TENSOR_QUERIES 32u
+#define FLASH_TENSOR_THREADS 256u
+#define FLASH_TENSOR_OWNED (FLASH_TENSOR_QUERIES * Q35_HEAD_DIM / FLASH_TENSOR_THREADS)
+
+/* Whether batches can take q35_attention_flash_tensor: the library has it (Metal 4) and every thread owns
+ * its P V elements in runs of four that share a query, which together cover a block once.
+ * MOIRAE_QWEN_KIVI_FLASH=simd keeps q35_kivi_flash. */
+static int tensor_flash_supported(void) {
+    const char *setting = getenv("MOIRAE_QWEN_KIVI_FLASH");
+    if (setting && *setting && strcmp(setting, "simd") && strcmp(setting, "tensor")) {
+        fprintf(stderr, "[Backend] Invalid MOIRAE_QWEN_KIVI_FLASH; expected simd or tensor.\n");
+        exit(1);
+    }
+    if ((setting && !strcmp(setting, "simd")) || !metal_prepare_kernel("q35_attention_flash_tensor") ||
+        !metal_prepare_kernel("q35_attention_flash_tensor_layout") || !metal_prepare_kernel("q35_kivi_expand")) {
+        return 0;
+    }
+    void *layout = metal_allocate_buffer(FLASH_TENSOR_THREADS * FLASH_TENSOR_OWNED * sizeof(uint32_t));
+    if (!layout) return 0;
+    custom("q35_attention_flash_tensor_layout", (MetalBinding[]){{layout, 0}}, 1, NULL, 0, 1, 1,
+           FLASH_TENSOR_THREADS);
+    metal_commit_and_wait();
+    const uint32_t *owned = metal_buffer_contents(layout);
+    uint8_t seen[FLASH_TENSOR_QUERIES][Q35_HEAD_DIM] = {{0}};
+    int supported = 1;
+    for (uint32_t i = 0; i < FLASH_TENSOR_THREADS * FLASH_TENSOR_OWNED; i++) {
+        const uint32_t query = owned[i] >> 16, channel = owned[i] & 0xffff;
+        if (query >= FLASH_TENSOR_QUERIES || channel >= Q35_HEAD_DIM || seen[query][channel]++ ||
+            query != owned[i - i % 4] >> 16) {
+            supported = 0;
+            break;
+        }
+    }
+    metal_release_buffer(layout);
+    return supported;
+}
+
+/* shared/shm_utils.c */
+int prepare_temp_kv_cache_path(uint64_t session_id, char *path, size_t path_size);
+void *create_temp_kv_cache(const char *path, size_t size, int *created);
+
+/* Maps the dense copy for `context` positions: a sparse file in the backends' scratch directory, without a
+ * name once it is mapped, so that nothing is left behind. A page is zero-filled when Metal first wires it. */
+static void dense_map(Q35Forward *f, uint32_t context) {
+    const size_t plane = moirae_page_round((size_t)context * Q35_KV_WIDTH * HALF);
+    char path[4096];
+    int created = 0;
+    if (prepare_temp_kv_cache_path(0, path, sizeof path) != 0) return;
+    void *map = create_temp_kv_cache(path, 2 * plane, &created);
+    if (created) unlink(path);
+    if (!map) return;
+    f->dense_map = map;
+    f->dense_plane = plane;
+}
+
+/* Metal wires a buffer whole, so the dense copy is bound as far as prompts have reached, DENSE_STEP
+ * positions (64 MiB a plane) at a time. Called before a pass encodes anything. Where the binding fails the
+ * copy is given up, and batches go back to q35_kivi_flash. */
+#define DENSE_STEP 32768u
+static void dense_cover(Q35Forward *f, uint32_t rows) {
+    if (rows <= f->dense_rows) return;
+    uint32_t cover = (rows + DENSE_STEP - 1) / DENSE_STEP * DENSE_STEP;
+    if (cover > f->context) cover = f->context;
+    const size_t bytes = moirae_page_round((size_t)cover * Q35_KV_WIDTH * HALF);
+    metal_commit_and_wait();  /* earlier passes may still read the shorter buffers */
+    metal_unbind_buffer(f->dense_k);
+    metal_unbind_buffer(f->dense_v);
+    f->dense_k = metal_bind_buffer_no_copy(f->dense_map, bytes);
+    f->dense_v = metal_bind_buffer_no_copy((uint8_t *)f->dense_map + f->dense_plane, bytes);
+    f->dense_rows = cover;
+    if (f->dense_k && f->dense_v) return;
+    fprintf(stderr, "[Backend] Cannot bind %u positions of dense K/V; prefill attention reads the packed cache.\n",
+            cover);
+    q35_release_mapped(f);
+}
+#endif
 
 Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv_buffer, uint32_t context) {
     Q35Forward *f = calloc(1, sizeof *f);
@@ -117,8 +211,34 @@ Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv
             return NULL;
         }
     }
+#ifdef Q35_KIVI
+    if (tensor_flash_supported()) dense_map(f, context);
+#endif
     q35_reset(f);
     return f;
+}
+
+size_t q35_mapped_bytes(const Q35Forward *f) {
+#ifdef Q35_KIVI
+    return f->dense_map ? 2 * f->dense_plane : 0;
+#else
+    (void)f;
+    return 0;
+#endif
+}
+
+void q35_release_mapped(Q35Forward *f) {
+#ifdef Q35_KIVI
+    if (!f->dense_map) return;
+    metal_commit_and_wait();
+    metal_unbind_buffer(f->dense_k);
+    metal_unbind_buffer(f->dense_v);
+    munmap(f->dense_map, 2 * f->dense_plane);
+    f->dense_map = f->dense_k = f->dense_v = NULL;
+    f->dense_rows = 0;
+#else
+    (void)f;
+#endif
 }
 
 void *q35_hidden(const Q35Forward *f) { return f->hidden; }
@@ -273,9 +393,15 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         Q35_YARN_LOW, Q35_YARN_HIGH, Q35_YARN_MSCALE
     };
 #ifdef Q35_KIVI
-    // YaRN uses the immutable position buffer; packed cache input starts at scratch row zero.
+    /* A batch's prepared rows go after the layer's history in the dense copy that the tensor kernel reads;
+     * otherwise they stay in place. Either way the rotary positions come from the position buffer, so the
+     * rows start at the binding. */
+    const int dense = tokens > SPLIT_MAX_TOKENS && f->dense_k && kv_start + tokens <= f->dense_rows;
+    const uint64_t chunk_rows = (uint64_t)kv_start * Q35_KV_WIDTH * HALF;
     prep.first_position = 0;
-    const MetalBinding prepared_keys = {f->k_raw, 0}, prepared_values = {f->v_raw, 0};
+    const MetalBinding prepared_keys = dense ? (MetalBinding){f->dense_k, chunk_rows} : (MetalBinding){f->k_raw, 0};
+    const MetalBinding prepared_values = dense ? (MetalBinding){f->dense_v, chunk_rows}
+                                               : (MetalBinding){f->v_raw, 0};
 #else
     const MetalBinding prepared_keys = {f->kv, keys}, prepared_values = {f->kv, values};
 #endif
@@ -306,7 +432,7 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
 #ifdef Q35_KIVI
         metal_dispatch_custom("q35_kivi_split",
                               (MetalBinding[]){{f->partials, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values},
-                                               {f->k_raw, 0}, {f->v_raw, 0}},
+                                               prepared_keys, prepared_values},
                               6, &split, sizeof split, groups, threads);
 #else
         char name[48];
@@ -321,11 +447,28 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
         /* A batch (prefill): 32 queries of a head to a threadgroup of four SIMD groups, on the matrix units. */
         AttnParams attention = {Q35_HEADS, Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
 #ifdef Q35_KIVI
-        const uint32_t groups[3] = {(tokens + 31) / 32, Q35_HEADS * FLASH_DSPLIT, 1}, threads[3] = {128, 1, 1};
-        metal_dispatch_custom("q35_kivi_flash",
-                              (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values},
-                                               {f->gate, 0}, {f->k_raw, 0}, {f->v_raw, 0}},
-                              7, &attention, sizeof attention, groups, threads);
+        if (dense) {
+            /* The packed history becomes FP16 once a layer and chunk, not in every tile of every head. */
+            if (kv_start) {
+                const uint32_t history[] = {Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, 0};
+                custom("q35_kivi_expand",
+                       (MetalBinding[]){{f->dense_k, 0}, {f->dense_v, 0}, {f->kv, keys}, {f->kv, values}}, 4,
+                       history, sizeof history, kv_start, 1, Q35_KV_WIDTH / 4);
+                metal_barrier();
+            }
+            const uint32_t groups[3] = {(tokens + FLASH_TENSOR_QUERIES - 1) / FLASH_TENSOR_QUERIES, Q35_HEADS, 1};
+            const uint32_t threads[3] = {FLASH_TENSOR_THREADS, 1, 1};
+            metal_dispatch_custom("q35_attention_flash_tensor",
+                                  (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->dense_k, 0}, {f->dense_v, 0},
+                                                   {f->gate, 0}},
+                                  5, &attention, sizeof attention, groups, threads);
+        } else {
+            const uint32_t groups[3] = {(tokens + 31) / 32, Q35_HEADS * FLASH_DSPLIT, 1}, threads[3] = {128, 1, 1};
+            metal_dispatch_custom("q35_kivi_flash",
+                                  (MetalBinding[]){{f->attn_out, 0}, {f->q, 0}, {f->kv, keys}, {f->kv, values},
+                                                   {f->gate, 0}, prepared_keys, prepared_values},
+                                  7, &attention, sizeof attention, groups, threads);
+        }
 #else
         char name[48];
         snprintf(name, sizeof name, "q35_attention_flash_%u", Q35_HEAD_DIM);
@@ -340,12 +483,12 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
     const uint32_t completed = length / KIVI_GROUP - kv_start / KIVI_GROUP;
     const uint32_t append[] = {Q35_KV_HEADS, Q35_HEAD_DIM, kv_start, tokens};
     if (completed) {
-        custom("q35_kivi_pack_keys", (MetalBinding[]){{f->kv, keys}, {f->k_raw, 0}},
+        custom("q35_kivi_pack_keys", (MetalBinding[]){{f->kv, keys}, prepared_keys},
                2, append, sizeof append, Q35_KV_WIDTH, completed, 32);
         metal_barrier();
     }
     custom("q35_kivi_append",
-           (MetalBinding[]){{f->kv, keys}, {f->kv, values}, {f->k_raw, 0}, {f->v_raw, 0}},
+           (MetalBinding[]){{f->kv, keys}, {f->kv, values}, prepared_keys, prepared_values},
            4, append, sizeof append, tokens, Q35_KV_WIDTH / KIVI_GROUP, 32);
     metal_barrier();
 #endif
@@ -354,6 +497,9 @@ static void gated_attention(Q35Forward *f, uint32_t layer, uint32_t tokens, uint
 
 int q35_forward_with_progress(Q35Forward *f, uint32_t tokens, uint32_t kv_start,
                               const int32_t *positions, int (*completed)(void *, uint32_t), void *context) {
+#ifdef Q35_KIVI
+    if (tokens > SPLIT_MAX_TOKENS && f->dense_map) dense_cover(f, kv_start + tokens);
+#endif
     memcpy(metal_buffer_contents(f->positions), positions, (size_t)tokens * 3 * sizeof *positions);
     rms_norm(f, f->norm, f->hidden, &f->w->layers[0].attn_norm, tokens);
     metal_barrier();

@@ -1570,7 +1570,7 @@ $$($(1)_$(3))/qwen3_5_kernels_metal4.metallib: Makefile $$(GRANITE_KERNEL_DIR)/c
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $$($(1)_$(3))/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $$($(1)_$(3))/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(GRANITE_KERNEL_DIR)/$(3)/granite_gemm.metal -o $$($(1)_$(3))/granite_gemm_metal4.air
-	xcrun -sdk macosx metal -std=metal4.0 $$($(1)_$(3)_METAL) -c $$(QWEN35_KERNELS) -o $$($(1)_$(3))/qwen3_5_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $$($(1)_$(3)_METAL) -c $$(QWEN35_KERNELS) -o $$($(1)_$(3))/qwen3_5_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $$($(1)_$(3)_METAL) -c $$(QWEN35_VISION_KERNELS) -o $$($(1)_$(3))/qwen3_5_vision_metal4.air
 	xcrun -sdk macosx metallib $$($(1)_$(3))/granite_attention_metal4.air $$($(1)_$(3))/granite_gemm_common_metal4.air \
 		$$($(1)_$(3))/granite_gemm_metal4.air $$($(1)_$(3))/qwen3_5_metal4.air $$($(1)_$(3))/qwen3_5_vision_metal4.air -o $$@

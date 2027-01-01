@@ -11,7 +11,11 @@ extern "C" {
 // Device & Memory Lifecycle
 int   metal_init(void);
 int   metal_build_pipelines(const char* metallib_path);
+/* Metal wires the whole range, and so makes every page of it physical, when a dispatch first takes the
+ * buffer: bind what is in use, not what is reserved. */
 void* metal_bind_buffer_no_copy(void* host_ptr, size_t length);
+/* Gives up a completed buffer returned by metal_bind_buffer_no_copy. The memory stays the caller's. */
+void  metal_unbind_buffer(void* buffer);
 void* metal_allocate_buffer(size_t length);
 /* Releases a completed buffer returned by metal_allocate_buffer. */
 void  metal_release_buffer(void* buffer);
@@ -73,6 +77,10 @@ typedef struct {
 void metal_dispatch_custom(const char* kernel, const MetalBinding* bindings, uint32_t binding_count,
                            const void* params, uint32_t params_size, const uint32_t groups[3],
                            const uint32_t threads[3]);
+/* Builds the pipeline of a kernel metal_dispatch_custom will take, so that its first dispatch does not
+ * compile it. Returns 0 where the library the pipelines came from lacks the kernel: its Metal 4 build may
+ * have more. */
+int metal_prepare_kernel(const char* kernel);
 void metal_dispatch_residual_add(void* a, void* b, uint32_t dim);
 void metal_dispatch_argmax(void* out_token, void* logits, uint32_t vocab_size);
 

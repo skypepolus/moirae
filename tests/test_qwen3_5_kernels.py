@@ -55,16 +55,26 @@ class KernelTests(unittest.TestCase):
             raise unittest.SkipTest("the Metal toolchain is not available: %s" % error)
         cls.library, cls.runner = root / "k.metallib", root / "metal_run"
         cls.counter = 0
+        # The Metal 4 build also has the tensor kernels; without that toolchain their tests are skipped.
+        cls.tensor_library = root / "k4.metallib"
+        try:
+            subprocess.run(["xcrun", "-sdk", "macosx", "metal", "-std=metal4.0", "-DQWEN_METAL_USE_TENSOR", "-O3",
+                            "-c", str(ROOT / "engines/qwen3.5/kernels/qwen3_5.metal"), "-o", str(root / "k4.air")],
+                           check=True, capture_output=True)
+            subprocess.run(["xcrun", "-sdk", "macosx", "metallib", str(root / "k4.air"), "-o",
+                            str(cls.tensor_library)], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            cls.tensor_library = None
 
     @classmethod
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def run_kernel(self, kernel, grid, threads, buffers, constants, dump):
+    def run_kernel(self, kernel, grid, threads, buffers, constants, dump, library=None):
         """Runs `kernel`; buffers maps an index to an array (or a byte count of zeros), constants an index to
         bytes; returns the dumped buffers as bytes."""
         root = Path(self.directory.name)
-        command = [str(self.runner), str(self.library), kernel, "--grid", ",".join(map(str, grid)),
+        command = [str(self.runner), str(library or self.library), kernel, "--grid", ",".join(map(str, grid)),
                    "--threads", ",".join(map(str, threads))]
         for index, content in buffers.items():
             if isinstance(content, int):
@@ -355,6 +365,43 @@ class KernelTests(unittest.TestCase):
         tiny = dict(SMALL, heads=4, kv_heads=2, head_dim=32)
         self.check_flash_attention(tiny, 50, 7, 29)
 
+    def tensor_flash(self, q, keys, values, gate, first):
+        """q35_attention_flash_tensor over dense keys and values [position][4][256]."""
+        if self.tensor_library is None:
+            self.skipTest("the Metal 4 tensor kernels did not compile")
+        tokens = len(q)
+        result = self.run_kernel(
+            "q35_attention_flash_tensor", ((tokens + 31) // 32, 24, 1), (256, 1, 1),
+            {0: q.size * 2, 1: q.astype(np.float16), 2: keys.astype(np.float16), 3: values.astype(np.float16),
+             4: gate.astype(np.float16)},
+            {5: struct.pack("<IIIII", 24, 4, 256, first, tokens)}, [0], library=self.tensor_library)
+        return np.frombuffer(result[0], np.float16)[:q.size].astype(np.float32).reshape(q.shape)
+
+    def test_tensor_flash_attention_is_as_close_to_the_reference_as_the_simd_kernel(self):
+        # A full block with unmasked tiles, partial blocks, keys among the queries and unaligned starts.
+        for tokens, first, seed in ((40, 100, 30), (129, 0, 31), (33, 37, 32), (1, 16, 33), (70, 4160, 34)):
+            with self.subTest(tokens=tokens, first=first):
+                rng = np.random.default_rng(seed)
+                total = first + tokens
+                q = half(rng.normal(0, 1, (tokens, 24, 256)))
+                keys = half(rng.normal(0, 1, (total, 4, 256)))
+                values = half(rng.normal(0, 1, (total, 4, 256)))
+                gate = half(rng.normal(0, 1, (tokens, 24, 256)))
+                expected = reference.attend(q, keys, values, gate, first)
+                actual = self.tensor_flash(q, keys, values, gate, first)
+                np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
+                result = self.run_kernel(
+                    "q35_attention_flash_256", ((tokens + 31) // 32, 48, 1), (128, 1, 1),
+                    {0: expected.size * 2, 1: q.astype(np.float16), 2: keys.astype(np.float16),
+                     3: values.astype(np.float16), 4: gate.astype(np.float16)},
+                    {5: struct.pack("<IIIII", 24, 4, 256, first, tokens)}, [0])
+                simd = np.frombuffer(result[0], np.float16)[:expected.size].astype(np.float32).reshape(expected.shape)
+                # The two add their products in a different order: about a unit in the last place of a half
+                # apart where they differ, and no further from the reference.
+                np.testing.assert_allclose(actual, simd, rtol=2.0 ** -10, atol=1e-4)
+                error = np.sqrt(np.mean((actual - expected) ** 2)), np.sqrt(np.mean((simd - expected) ** 2))
+                self.assertLessEqual(error[0], error[1] * 1.01)
+
     def check_split_attention(self, d, tokens, first, chunk, seed):
         """q35_attention_split and q35_attention_merge give what the reference gives."""
         rng = np.random.default_rng(seed)
@@ -502,6 +549,21 @@ class KernelTests(unittest.TestCase):
                         {7: struct.pack("<IIIII", 24, 4, 256, first, tokens)}, [0])
                 actual = np.frombuffer(result[0], np.float16).astype(np.float32).reshape(expected.shape)
                 np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
+                if tokens > 8 and self.tensor_library is not None:
+                    # The batch path: the packed history expanded once, the chunk's rows after it.
+                    dense = self.run_kernel(
+                        "q35_kivi_expand", (first, 1, 1), (256, 1, 1),
+                        {0: (first + tokens) * 1024 * 2, 1: (first + tokens) * 1024 * 2, 2: cache[0], 3: cache[1]},
+                        {4: struct.pack("<IIII", 4, 256, first, 0)}, [0, 1])
+                    dense = [np.frombuffer(dense[i], np.float16)[:(first + tokens) * 1024].copy() for i in (0, 1)]
+                    for plane, quantized, incoming in ((0, quantized_k, keys), (1, quantized_v, values)):
+                        history = dense[plane][:first * 1024].astype(np.float32).reshape(first, 4, 256)
+                        # Metal may fuse the affine product and sum: a unit in the last place of a half.
+                        np.testing.assert_allclose(history, quantized[:first], rtol=1.1e-3, atol=1e-4)
+                        dense[plane][first * 1024:] = incoming[first:].astype(np.float16).reshape(-1)
+                    staged = [x.astype(np.float32).reshape(first + tokens, 4, 256) for x in dense]
+                    actual = self.tensor_flash(q, staged[0], staged[1], gate, first)
+                    np.testing.assert_allclose(actual, expected, rtol=3e-3, atol=3e-3)
 
 
 if __name__ == "__main__":

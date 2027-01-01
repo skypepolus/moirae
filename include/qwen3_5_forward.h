@@ -26,6 +26,15 @@ size_t q35_kv_bytes(uint32_t context);
  */
 Q35Forward *q35_create(const Q35Weights *weights, void *weights_buffer, void *kv_buffer, uint32_t context);
 
+/*
+ * Bytes q35_create mapped besides its Metal buffers, for the memory budget: in a KIVI build whose prefill
+ * attention takes the Metal 4 tensor products, the file-backed dense copy of a layer's keys and values at
+ * `context` positions. Only the positions a conversation has reached are bound to Metal and physical.
+ */
+size_t q35_mapped_bytes(const Q35Forward *f);
+/* Gives that mapping up, for a machine without room for its worst case: batches then read the packed cache. */
+void q35_release_mapped(Q35Forward *f);
+
 /* The row the embeddings of the next tokens go in (FP16 [Q35_MAX_TOKENS][hidden]). */
 void *q35_hidden(const Q35Forward *f);
 /* The final-norm output of the last pass (FP16 [tokens][hidden]); the logits are computed from a row of it. */

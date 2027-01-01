@@ -761,9 +761,19 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[Backend] Failed to allocate Metal activation buffers.\n");
         return 1;
     }
-    if (moirae_budget_check("Backend", weights_size,
-                            kv_pool_size + metal_reserved_bytes() +
-                            q4_prefill_scratch_bytes()) != 0) return 1;
+    const uint64_t reserved = kv_pool_size + metal_reserved_bytes() + q4_prefill_scratch_bytes();
+    /* The dense copy of prefill attention is kept only where its worst case fits as well. */
+    if (q35_mapped_bytes(forward) && !moirae_fits_in_memory(weights_size + reserved + q35_mapped_bytes(forward))) {
+        printf("[Backend] No room for %.2f GiB of dense K/V.\n",
+               (double)q35_mapped_bytes(forward) / (1024 * 1024 * 1024));
+        q35_release_mapped(forward);
+    }
+#ifdef Q35_KIVI
+    printf("[Backend] KIVI prefill attention: %s.\n",
+           q35_mapped_bytes(forward) ? "Metal 4 tensor products over a file-backed dense copy of the layer's K/V"
+                                     : "SIMD-group matrices over the packed cache");
+#endif
+    if (moirae_budget_check("Backend", weights_size, reserved + q35_mapped_bytes(forward)) != 0) return 1;
     uint32_t prefill_chunk_limit = Q35_DEFAULT_PREFILL_TOKENS;
 #ifdef Q35_KIVI
     int prefill_chunk_configured = 0;

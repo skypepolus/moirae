@@ -32,6 +32,15 @@ static inline void moirae_unreserve(void *memory, size_t bytes) {
     if (memory) munmap(memory, moirae_page_round(bytes));
 }
 
+/* Whether `bytes` fit in physical memory; 1 where that is unknown. */
+static inline int moirae_fits_in_memory(uint64_t bytes) {
+    uint64_t physical = 0;
+    size_t length = sizeof(physical);
+    if (sysctlbyname("hw.memsize", &physical, &length, NULL, 0) != 0)
+        return 1;
+    return physical == 0 || bytes <= physical;
+}
+
 /*
  * A reservation always succeeds, even beyond physical memory, so the
  * worst case must be compared with the machine explicitly.
