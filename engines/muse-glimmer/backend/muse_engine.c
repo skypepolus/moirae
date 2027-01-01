@@ -172,6 +172,10 @@ static int parse_prefill_limit(uint32_t *limit) {
 }
 
 static uint64_t q4_prefill_scratch_bytes(void) {
+#ifdef MUSE_W4A8
+    /* No FP16 expansion of a matrix: the W4A8 scratch is reserved with the activations. */
+    return 0;
+#endif
     return strcmp(qwen_weight_format, "q4_k") == 0
         ? (uint64_t)MUSE_HIDDEN * MUSE_MLP * sizeof(uint16_t)
         : 0;

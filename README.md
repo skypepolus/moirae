@@ -157,6 +157,7 @@ all five native greedy oracle cases.
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
 | Muse Glimmer 1.5 30B KIVI-8 G128 | packed global K/V, FP16 sliding attention; same multimodal assets | `muse-glimmer` | `muse_kivi8_g128_q4_k` | Q4_K | 1M prompt history |
+| Muse Glimmer 1.5 30B W4A8 | INT8 activations on the INT4 weights, as Meta's engine multiplies them; FP16 K/V; a build for comparison, not a gateway model | `muse-glimmer` | `muse_w4a8_q4_k` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -281,6 +282,75 @@ limitations](PERFORMANCE.md#muse-glimmer-15-kivi-8-g128).
 make test_muse_kivi                         # both Metal paths, no model assets
 make MUSE_KIVI8_G128=1 test_muse_checkpoint test_muse_oracle
 make muse_kivi8_g128_q4_k                  # restore normal sampling after greedy tests
+```
+
+#### Muse W4A8
+
+`make muse_w4a8_q4_k` builds a third profile under
+`build/muse-glimmer-1.5-30b-w4a8/q4_k/`: the ordinary backend and FP16 K/V
+cache, with the arithmetic of Meta's Metal engine in the linear layers. It
+exists to compare that arithmetic with Moirae's on the same machine and the
+same weights. It reads the ordinary Muse assets and has its own session
+tools, backend and Metal libraries, but it is a Moirae build only: Moirai
+and the dashboard do not list it. It does not include Meta's DFlash-2
+decoding.
+
+Muse's Q4_K weights are Meta's INT4 weights. Every 256-weight block has
+eight sub-block scales of 1 and one minimum, so a weight is `d q - dmin m`
+with a 4-bit code `q`. Meta trained the model, by quantization-aware
+distillation, to have the input of every linear layer rounded to INT8 with
+one scale per token, and its engine multiplies those codes by the weight
+codes in integers. The other Moirae profiles multiply FP16 activations by
+the weights expanded to FP16. W4A8 does what Meta's engine does, in every
+projection of the text model and in the output head:
+
+```text
+scale = FP16(max(amax * FP32(1/127), 2^-24))  amax: the largest magnitude in the token's row
+code  = clamp(rint(x / scale), -127, 127)     IEEE division, ties to even
+y[r]  = FP16(scale * sum over blocks g of (d[r][g] * sum_k code[k] q[r][k] - dmin[r][g] m[r][g] * sum_k code[k]))
+```
+
+- **A prompt** takes the sums of each 256-weight block in integers on the
+  Metal 4 tensor product (INT8 by packed INT4 to INT32, 128 tokens by 32
+  outputs to a threadgroup) and folds them into FP32 with the block's two
+  factors. A matrix is repacked once per chunk into signed nibbles in weight
+  order, a quarter of the bytes of the FP16 expansion it replaces. Every
+  step is defined to the bit, and `make test_muse_w4a8_kernels` compares the
+  kernels with NumPy exactly.
+- **A single token** multiplies its codes by the weights in FP32. That
+  agrees with the prompt's product to the rounding of an FP32 sum: 99.9% of
+  outputs are equal and the rest differ in the last place.
+- The vision tower, attention, normalization, K/V cache and checkpoint
+  format are the ordinary profile's. A session belongs to the profile that
+  made it.
+
+It differs from Meta's engine in three ways. Activations between layers are
+FP16 here and BF16 there, so Meta's correction of the scale for the BF16
+rounding of `code * scale` has no counterpart. Projections that share an
+input are separate products on the same codes, where Meta fuses them. And a
+single token's weights stay in FP32, where Meta rounds them to FP16.
+
+The backend needs the Metal 4 tensor products and stops without them. At
+start it checks every block of the linear layers and refuses weights that
+are not one scale and one minimum per block.
+
+INT8 rounding makes the output depend on the path. The prompt and
+single-token kernels of attention and normalization differ in the last
+place; rounding to INT8 turns some of those differences into whole code
+steps, and after 52 layers a history that was decoded a token at a time and
+the same history replayed as a prompt give logits as far apart as W4A8 and
+FP16 activations are. A replay, after an invalid checkpoint or in a fresh
+session, can therefore continue differently at a close call. Restoring a
+checkpoint does not replay and continues as the uninterrupted session
+would. See [the measurements](PERFORMANCE.md#muse-glimmer-15-w4a8-int8-activations-on-the-int4-weights).
+
+```sh
+make test_muse_w4a8_kernels                 # bit-exact against NumPy, no model assets
+make MUSE_W4A8=1 test_muse_checkpoint test_muse_oracle
+make muse_w4a8_q4_k                         # restore normal sampling after greedy tests
+python3 tests/benchmark_muse_w4a8.py        # paired prefill and decode against FP16 activations
+make muse_logits && make MUSE_W4A8=1 muse_logits
+python3 tests/compare_muse_logits.py        # next-token logits against FP16 activations
 ```
 
 Reference coverage differs by model and is documented in each section.

@@ -684,11 +684,163 @@ are of that kind. Past it the products themselves must get cheaper, which
 means narrower operands, and Meta pays for those in training and in the
 2.0% above. The same trade appeared in small in Qwen's tensor attention,
 where 32- and 64-key softmax tiles were 4% and 7% faster with 0.74% and
-1.27% more error and were not adopted. Neither the INT8 tensor products nor
-Meta's figures have been measured on this machine; the only figure at hand
-for INT8 products is the MLX lead under
-[External benchmark context](#external-benchmark-context), about 1.2× for
-large batches.
+1.27% more error and were not adopted. Meta's engine has not been run on
+this machine, but its arithmetic has: the
+[W4A8 profile](#muse-glimmer-15-w4a8-int8-activations-on-the-int4-weights)
+below multiplies INT8 activations by the INT4 weights inside the Muse
+backend, and measures both what that buys and what it costs.
+
+### Muse Glimmer 1.5 W4A8: INT8 activations on the INT4 weights
+
+Apple M5 Max, Metal 4, 2027-01-01. `make muse_w4a8_q4_k` builds the ordinary
+Muse backend and FP16 K/V cache with the arithmetic of Meta's Metal engine
+in its linear layers ([what it computes](README.md#muse-w4a8)), to compare
+that arithmetic with FP16 activations on the same weights, the same machine
+and the same engine. It has no DFlash-2. The profiles below are builds of
+one tree and read the same Q4_K file.
+
+#### Prefill and decode
+
+`tests/benchmark_muse_w4a8.py` takes a fresh session through the real
+frontends and backend for every run. Profiles alternate; each row is the
+median of three runs, every one at nominal thermal pressure before and after
+and with no other engine on the GPU. Cooling between runs was 120 s at 32K,
+60 s at 8K and 45 s at 512 tokens. The builds were greedy, and the replies
+of a profile were identical across its runs. The percentage is the
+reference metric of the KIVI prefill checks, which is a speed on a common
+scale and not the traffic of a W4A8 run.
+
+| Prompt | Profile | Prefill | Rate | Reference metric | Decode after it |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 512 | FP16 activations | 1.018 s | 503 tok/s | 74.7% | 32.16 tok/s over 256 |
+| 512 | W4A8 | 0.666 s | 769 tok/s | 114.2% | 31.89 tok/s |
+| 8,192 | FP16 activations | 10.066 s | 814 tok/s | 106.3% | 29.00 tok/s over 128 |
+| 8,192 | KIVI-8 G128 | 9.879 s | 829 tok/s | 108.3% | 30.65 tok/s |
+| 8,192 | W4A8 | 6.668 s | **1,229 tok/s** | 160.5% | 30.32 tok/s |
+| 32,768 | FP16 activations | 52.101 s | 629 tok/s | 82.2% | 27.47 tok/s over 64 |
+| 32,768 | W4A8 | 36.032 s | **909 tok/s** | 118.8% | 27.81 tok/s |
+
+W4A8 prefills 1.53, 1.51 and 1.45 times as fast as FP16 activations at the
+three lengths. Decode does not pay for it: a token takes 209 more small
+dispatches to quantize the inputs of its linear layers, and the W4A8
+matrix-vector kernel, which has one scale and one minimum to decode per
+block, makes up for them.
+
+A backend starts for every run above, so the 512-token rows include what
+only a first prompt pays. Short prompts are better measured on a backend
+that has already answered. With `--followups 128,512,2048` one backend
+takes a 300-token prompt and then each follow-up size twice; these are
+medians of six turns from three sessions of each profile, 45 s apart:
+
+| Follow-up turn | FP16 activations | W4A8 |
+| ---: | ---: | ---: |
+| 128 tokens | 0.441 s, 291 tok/s | 0.168 s, 762 tok/s |
+| 512 tokens | 0.689 s, 743 tok/s | 0.430 s, **1,191 tok/s** |
+| 2,048 tokens | 2.499 s, 820 tok/s | 1.668 s, **1,228 tok/s** |
+
+Below 256 tokens the FP16 path multiplies without expanding the weights,
+which costs more per token. W4A8 takes every prompt through the same
+product, and repacks every matrix whatever the prompt's length: about 50 ms
+of the 128-token turn's 168.
+
+Meta's chart shows 1.4K, 1.5K, 1.4K, 1.3K and 1.2K tok/s at 128, 512, 2K,
+8K and 32K tokens. W4A8 here reaches 0.76K, 1.19K and 1.23K on the warm
+follow-ups and 1.23K and 0.91K on the 8K and 32K prompts. The 32K gap is
+not in the products alone. The linear layers took 16 s less than with FP16
+activations; by the kernel rates below they are about 19 s of the 36 s that
+remain. The other 17 s are what W4A8 leaves alone, above all FP16 attention
+over 32K positions in the 13 global layers, whose cost grows with the square
+of the prompt: four times the 8K prompt's time is 26.7 s.
+
+#### Kernels
+
+The same matrices as standalone kernels, 4,096 tokens, each kernel run back
+to back after a warm-up (medians of three runs of five dispatches):
+
+| Matrix, outputs × inputs | FP16 expand | FP16 product | W4A8 quantize | W4A8 repack | W4A8 product | INT8 × INT4 alone |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MLP gate, up: 19,968 × 6,656 | 0.99 ms | 18.60 ms, 58.5 TFLOP/s | 0.16 ms | 0.29 ms | 11.80 ms, 92.3 TFLOP/s | 10.51 ms, 103.6 TFLOP/s |
+| MLP down: 6,656 × 19,968 | 0.75 ms | 21.88 ms, 49.8 TFLOP/s | 0.50 ms | 0.30 ms | 12.39 ms, 87.9 TFLOP/s | 10.85 ms, 100.3 TFLOP/s |
+| Q, gate: 4,096 × 6,656 | 0.12 ms | 3.84 ms, 58.1 TFLOP/s | 0.17 ms | 0.04 ms | 2.40 ms, 93.0 TFLOP/s | |
+| Output: 6,656 × 4,096 | 0.23 ms | 3.80 ms, 58.7 TFLOP/s | 0.09 ms | 0.04 ms | 2.33 ms, 96.0 TFLOP/s | |
+
+The Metal 4 tensor product on INT8 and packed INT4 operands runs at 100 to
+104 TFLOP/s here, 1.8 to 2.0 times the FP16 product. Folding every
+256-weight block into FP32 with its scale and offset, which the weights'
+per-block scales require, adds 12 to 14% to its time, and the complete
+product is 1.58 to 1.77 times as fast as the FP16 one. Quantizing a layer's
+input is shared by the projections that read it. The scratch a prompt needs
+falls from 253.5 to 146 MiB.
+
+Shapes of the product that were measured and not kept, on the gate/up
+matrix: tiles from 64×64 to 256×128 tokens by outputs on 4 to 32 SIMD
+groups, all within 2% of the 128×32 default; a product to each SIMD group
+(32×32 equal, 16×64 and 32×64 slower); folding the difference of running
+sums instead of resetting them (13% slower); keeping two or four blocks in
+separate sums before folding (slower, 12% and 52%); and reading the Q4_K
+blocks in place as UINT8 × UINT4 with biased codes (12.36 ms against 10.47
+ms alone). An INT32 destination is the only one the product accepts for
+integer operands without scale planes, and its scale planes are powers of
+two over 32 weights, so the per-block FP16 scales cannot ride in the product.
+
+Standalone kernels must run back to back to be timed. With 0.7 s of idle
+between runs the GPU has slowed down by the time each starts: the gate/up
+FP16 product then measures 21.9 ms instead of 18.6, and the 3.8 ms products
+7.0 ms.
+
+#### Fidelity
+
+W4A8 is not a faster way to the same numbers. The model was trained to have
+its activations rounded, and Moirae's other profiles do not round them, so
+the two disagree by design. `tests/compare_muse_logits.py` takes one token
+history through each build's prompt path and compares the next-token logits
+with those of FP16 activations; KIVI-8, the repository's other lossy
+profile, is the yardstick. On the first 16,384 tokens of this repository's
+README as of `1b41779`, at every sixteenth position:
+
+| Against FP16 activations, 1,024 positions | W4A8 | KIVI-8 G128 |
+| --- | ---: | ---: |
+| Same first choice | 95.3% | 99.8% |
+| Reference margin where the choice differs, median and largest | 0.17 and 1.20 logits | 0.008 and 0.016 |
+| Divergence of the distribution, mean | 0.0146 nats | 0.00004 nats |
+| Difference of the reference's ten largest logits, RMS | 0.72 | 0.06 |
+| Log-likelihood of the text per token (FP16: -1.4616) | -1.4703 | -1.4612 |
+
+The first 16,384 tokens of this file at the same commit give 94.8% and
+99.9% for the first choice, 0.018 and 0.00004 nats, and 0.51 and 0.03 for
+the logits. INT8 activations move the logits twelve to sixteen times as far
+as the 8-bit cache does, and change one choice in twenty, at close calls.
+The likelihood of the text falls by 0.009 and 0.017 nats per token on the
+two texts, with standard errors of 0.006 and 0.008: small, and in the
+direction of the 2.0% average accuracy loss Meta reports for the scheme
+over 16 benchmarks. Against the Hugging Face captures, which used FP16
+activations, the greedy oracle finds three of seven cases exact and four
+that part at a near-tie after 23 to 39 tokens (oracle margins of 0.08 to
+0.23 logits); FP16 activations give six exact and one near-tie after 111
+tokens (0.03).
+
+The second cost is that the output depends on the path. The same 768 tokens
+taken one at a time, as decoding does, and as one prompt:
+
+| One token at a time against one prompt, 192 positions | FP16 activations | KIVI-8 G128 | W4A8 |
+| --- | ---: | ---: | ---: |
+| Same first choice | 99.0% | 100% | 92.7% |
+| Divergence of the distribution, mean | 0.00002 nats | 0.00002 nats | 0.024 nats |
+| Difference of the ten largest logits, RMS | 0.016 | 0.022 | 0.72 |
+
+The single-token and prompt kernels of attention and normalization differ
+in the last place of an FP16 value. Rounding to INT8 turns a share of those
+differences into whole code steps, layer after layer, and the two paths end
+with different rounding noise: as far from each other as either is from FP16
+activations. It is not the W4A8 matrix-vector kernel, which agrees with the
+prompt's product in 99.9% of outputs and to the last place in the rest:
+taking single tokens through the prompt's own product left the difference at
+0.64. A W4A8 history that is replayed as a prompt can therefore continue
+differently from the session that decoded it, and `make MUSE_W4A8=1
+test_muse_checkpoint` accepts that after a full replay where the other
+profiles must reproduce the reply. The prompt path itself is deterministic:
+a 2,048-token prompt taken whole and in chunks of 512 and 128 tokens gave
+the same logits bit for bit, in W4A8 and with FP16 activations.
 
 ### RWKV-7 1.5B recurrent Metal decoder
 
@@ -1658,6 +1810,14 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   is bound by multiply-adds: at 83% on the reference metric the Muse path
   moves 42% of what the bus can carry, and the ceiling is the 50 to 60
   TFLOP/s of the FP16 products.
+- **Narrower operands buy speed with fidelity, not for free.** INT8
+  activations on INT4 weights multiply at 100 TFLOP/s and prefill Muse 1.5
+  times as fast, but move the logits twelve to sixteen times as far as the
+  8-bit K/V cache does and make the output depend on whether a history was
+  decoded or replayed.
+- **Time standalone kernels back to back.** A GPU left idle for a fraction
+  of a second slows down, and a kernel timed after a pause reads 15 to 80%
+  long, the short ones most.
 - **Precision rankings are phase-dependent.** In the 954-token comparison,
   Q4_K_M prefill was about 2.8× slower than FP16, but decode was about 1.5×
   faster. Compare both phases when choosing a format; Q8_0's prefill ranking
@@ -1686,12 +1846,16 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   quantization and group-size assumptions differ from Moirae's symmetric
   Q8_0 blocks. This is a research lead, not a directly transferable result.
 - **Meta muse-inference:** Meta's chart for Muse Glimmer 1.5 on an M5 Max
-  shows 1.2K tok/s of prefill at 32K input tokens, against 638 tok/s for
-  Moirae's KIVI profile. Its Metal checkpoint multiplies INT8 activations by
-  INT4 weights, which the model was distilled for, fuses projections and
-  keeps a BF16 K/V cache; Moirae serves the same weights with FP16
-  activations and an 8-bit cache. The figure was not reproduced here. See
-  [Prefill ceiling](#prefill-ceiling-multiply-adds-not-the-memory-bus).
+  shows 1.3K and 1.2K tok/s of prefill at 8K and 32K input tokens, against
+  829 and 638 tok/s for Moirae's KIVI profile. Its Metal checkpoint
+  multiplies INT8 activations by INT4 weights, which the model was distilled
+  for, fuses projections and keeps a BF16 K/V cache; Moirae serves the same
+  weights with FP16 activations and an 8-bit cache. Meta's engine was not run
+  here. Moirae's W4A8 build, which takes the same arithmetic into the Muse
+  backend, reaches 1.23K and 0.91K tok/s, and 1.19K on a warm 512-token
+  turn against Meta's 1.5K. See
+  [Prefill ceiling](#prefill-ceiling-multiply-adds-not-the-memory-bus) and
+  [W4A8](#muse-glimmer-15-w4a8-int8-activations-on-the-int4-weights).
 
 ## Optimization priorities
 
@@ -1723,6 +1887,9 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   SIMD-group GEMM.
 - Muse prefill uses 4,096-token chunks by default; set
   `MOIRAE_MUSE_PREFILL_CHUNK=2048` to restore the former boundary.
+- The Muse W4A8 build takes every prompt of two tokens or more through the
+  INT8 × INT4 tensor product, in 128×32 tiles, and has no legacy path: it
+  stops where Metal 4 is missing or `MOIRAE_QWEN_DISABLE_METAL4=1` is set.
 - For `M >= 256`, Q4_K and Q4_K_M decode a matrix once into private FP16
   scratch and use the direct-read MPP product. Muse Q4_K uses the 128×32
   direct tile by default; `MOIRAE_QWEN_F16_PREFILL_TILE=64x64` selects the

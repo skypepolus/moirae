@@ -27,6 +27,8 @@ import numpy as np
 MOIRAE = Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
 MUSE = "muse-glimmer-1.5-30b"
 MUSE_KIVI = MUSE + "-kivi8-g128"
+MUSE_W4A8 = MUSE + "-w4a8"
+MUSE_PROFILES = {MUSE: "", MUSE_KIVI: " MUSE_KIVI8_G128=1", MUSE_W4A8: " MUSE_W4A8=1"}
 
 # engine -> build directory, binary prefix, backend path, AOT directory holding
 # the oracles, and (for engines with several precisions) the weights variable.
@@ -35,6 +37,8 @@ ENGINES = {
                backend=f"build/{MUSE}/q4_k/muse_glimmer_backend", aot=MUSE),
     MUSE_KIVI: dict(build=f"build/{MUSE_KIVI}/q4_k", prefix="muse",
                     backend=f"build/{MUSE_KIVI}/q4_k/muse_glimmer_backend", aot=MUSE),
+    MUSE_W4A8: dict(build=f"build/{MUSE_W4A8}/q4_k", prefix="muse",
+                    backend=f"build/{MUSE_W4A8}/q4_k/muse_glimmer_backend", aot=MUSE),
     "deepseek-v2": dict(build="build/deepseek-v2-lite-chat", prefix="deepseek_v2",
                         backend="build/deepseek-v2-lite-chat/{precision}/deepseek_v2_backend",
                         aot="deepseek-v2-lite-chat"),
@@ -340,8 +344,7 @@ def run_muse_case(name, case, fixtures, weights, timeout, engine=MUSE):
 
         text = log.read_text()
         if "Sampling: temperature" in text:
-            profile = " MUSE_KIVI8_G128=1" if engine == MUSE_KIVI else ""
-            raise RuntimeError("rebuild the greedy backend with make test_muse_oracle" + profile)
+            raise RuntimeError("rebuild the greedy backend with make test_muse_oracle" + MUSE_PROFILES[engine])
         prefill = re.search(r"Prefill complete: (\d+) tokens", text)
         decode = re.search(r"Generation complete: (\d+) tokens in ([\d.]+) s", text)
         if not prefill or not decode:
@@ -570,8 +573,8 @@ def main():
     args = parser.parse_args()
     if args.all:
         sys.exit(0 if run_suite(args.timeout) else 1)
-    muse = args.engine in (MUSE, MUSE_KIVI)
-    if args.compare_engine in (MUSE, MUSE_KIVI) or (muse and args.compare_engine):
+    muse = args.engine in MUSE_PROFILES
+    if args.compare_engine in MUSE_PROFILES or (muse and args.compare_engine):
         parser.error("Muse uses the matched INT4 oracle, not a comparison engine")
     args.precision = args.precision or ("q4_k" if muse else "fp16")
     if muse != (args.precision == "q4_k"):

@@ -5,6 +5,9 @@
 #include <stdlib.h>
 
 #include "metal_bridge.h"
+#ifdef MUSE_W4A8
+#include "muse_w4a8.h"
+#endif
 
 #define HALF 2u
 
@@ -76,6 +79,27 @@ typedef struct {
     uint32_t width;
 } MuseCopyRowsParams;
 
+#ifdef MUSE_W4A8
+typedef struct {
+    uint32_t outputs;
+    uint32_t width;
+} MuseW4A8Matrix;
+
+typedef struct {
+    uint32_t tokens;
+    uint32_t outputs;
+    uint32_t width;
+} MuseW4A8Product;
+
+/* The product reads whole tiles of the prompt's codes, and the blocks and outputs of every matrix whole. */
+_Static_assert(MUSE_MAX_TOKENS % MUSE_W4A8_TOKEN_TILE == 0 &&
+               MUSE_HIDDEN % MUSE_W4A8_BLOCK == 0 && MUSE_MLP % MUSE_W4A8_BLOCK == 0 &&
+               MUSE_Q_WIDTH % MUSE_W4A8_BLOCK == 0 &&
+               MUSE_HIDDEN % MUSE_W4A8_OUTPUT_TILE == 0 && MUSE_MLP % MUSE_W4A8_OUTPUT_TILE == 0 &&
+               MUSE_Q_WIDTH % MUSE_W4A8_OUTPUT_TILE == 0 && MUSE_KV_WIDTH % MUSE_W4A8_OUTPUT_TILE == 0,
+               "Muse W4A8 tiles must divide the model's widths");
+#endif
+
 enum {
     MUSE_SPLIT_MAX_TOKENS = 8,
     MUSE_SPLIT_BATCH_RANGES = 128,
@@ -110,6 +134,15 @@ struct MuseForward {
     void *q;
     void *attn_out;
     void *partials;
+#ifdef MUSE_W4A8
+    void *codes;    /* INT8 [token][width]: the input the products of a prompt share */
+    void *sums;     /* INT16 [token][block]: the codes of each block added up */
+    void *scales;   /* FP32 [token] */
+    void *nibbles;  /* one matrix as the product reads it */
+    void *factors;  /* and its two planes of block factors */
+    void *coded;    /* FP16 [width]: one token's codes */
+    void *coded_scale; /* FP32: its scale */
+#endif
 };
 
 static void *activation(size_t values_per_row) {
@@ -158,6 +191,108 @@ static void custom(
         kernel, bindings, count, params, size, groups, threads);
 }
 
+#ifdef MUSE_W4A8
+/* Whether every thread of the product owns its sums in runs of four consecutive rows of one token, and
+ * the threads together own a tile once: the fold and the output are written for that layout. */
+static int w4a8_layout_supported(void) {
+    enum { THREADS = MUSE_W4A8_THREADS, OWNED = MUSE_W4A8_OWNED,
+           TOKENS = MUSE_W4A8_TOKEN_TILE, OUTPUTS = MUSE_W4A8_OUTPUT_TILE };
+    void *layout = metal_allocate_buffer(THREADS * OWNED * sizeof(uint32_t));
+    if (!layout) return 0;
+    custom("muse_w4a8_layout", (MetalBinding[]){{layout, 0}}, 1, NULL, 0, 1, 1, 1, THREADS, 1, 1);
+    metal_commit_and_wait();
+    const uint32_t *owned = metal_buffer_contents(layout);
+    uint8_t seen[TOKENS][OUTPUTS] = {{0}};
+    int supported = 1;
+    for (uint32_t i = 0; i < THREADS * OWNED && supported; i++) {
+        const uint32_t row = owned[i] >> 16, token = owned[i] & 0xffff;
+        supported = row < OUTPUTS && token < TOKENS && !seen[token][row]++ &&
+                    owned[i] == owned[i - i % 4] + ((i % 4) << 16);
+    }
+    metal_release_buffer(layout);
+    return supported;
+}
+
+/* Queues a count of the matrix's Q4_K blocks that are not one scale and one minimum. */
+static int w4a8_check(const MuseForward *forward, void *failures, const TensorRef *matrix) {
+    if (matrix->ggml_type != 12 || matrix->size_bytes % MUSE_W4A8_BLOCK_BYTES) return -1;
+    const uint32_t blocks = (uint32_t)(matrix->size_bytes / MUSE_W4A8_BLOCK_BYTES);
+    custom("muse_w4a8_check",
+           (MetalBinding[]){{failures, 0}, {forward->weights_buffer, matrix->offset}}, 2,
+           &blocks, sizeof blocks, (blocks + 255) / 256, 1, 1, 256, 1, 1);
+    return 0;
+}
+
+/* Such blocks among the linear layers and the output head, or -1 if a matrix is not Q4_K. */
+static int64_t w4a8_unsupported_blocks(const MuseForward *forward) {
+    void *failures = metal_allocate_buffer(sizeof(uint32_t));
+    if (!failures) return -1;
+    *(uint32_t *)metal_buffer_contents(failures) = 0;
+    int invalid = w4a8_check(forward, failures, &forward->weights->lm_head);
+    for (uint32_t layer = 0; layer < MUSE_LAYERS; layer++) {
+        const MuseLayer *weights = &forward->weights->layers[layer];
+        const TensorRef *matrices[] = {
+            &weights->q, &weights->gate, &weights->k, &weights->v, &weights->output,
+            &weights->ffn_gate, &weights->ffn_up, &weights->ffn_down,
+        };
+        for (size_t index = 0; index < sizeof matrices / sizeof matrices[0]; index++)
+            invalid |= w4a8_check(forward, failures, matrices[index]);
+    }
+    metal_commit_and_wait();
+    const int64_t result = invalid ? -1 : *(const uint32_t *)metal_buffer_contents(failures);
+    metal_release_buffer(failures);
+    return result;
+}
+
+static int w4a8_prepare(MuseForward *forward) {
+    static const char *const kernels[] = {
+        "muse_w4a8_quantize", "muse_w4a8_quantize_one", "muse_w4a8_repack", "muse_w4a8_product",
+        "muse_w4a8_gemv", "muse_w4a8_layout", "muse_w4a8_check",
+    };
+    for (size_t index = 0; index < sizeof kernels / sizeof kernels[0]; index++) {
+        if (!metal_prepare_kernel(kernels[index])) {
+            fprintf(stderr,
+                    "[Backend] Muse W4A8 needs the Metal 4 tensor products with INT8 operands; "
+                    "this Metal library has no %s.\n", kernels[index]);
+            return -1;
+        }
+    }
+    if (!w4a8_layout_supported()) {
+        fprintf(stderr,
+                "[Backend] Muse W4A8 does not know this GPU's layout of an INT8 tensor product.\n");
+        return -1;
+    }
+    const int64_t unsupported = w4a8_unsupported_blocks(forward);
+    if (unsupported) {
+        if (unsupported < 0)
+            fprintf(stderr, "[Backend] Muse W4A8 needs Q4_K weights in every linear layer.\n");
+        else
+            fprintf(stderr,
+                    "[Backend] Muse W4A8 needs Q4_K blocks of one scale and one minimum; "
+                    "%lld blocks of these weights are not.\n", (long long)unsupported);
+        return -1;
+    }
+    const size_t blocks = MUSE_MLP / MUSE_W4A8_BLOCK;
+    forward->codes = metal_allocate_buffer((size_t)MUSE_MAX_TOKENS * MUSE_MLP);
+    forward->sums = metal_allocate_buffer((size_t)MUSE_MAX_TOKENS * blocks * sizeof(int16_t));
+    forward->scales = metal_allocate_buffer((size_t)MUSE_MAX_TOKENS * sizeof(float));
+    /* The MLP's matrices are the largest either way round: MUSE_MLP x MUSE_HIDDEN weights. */
+    forward->nibbles = metal_allocate_buffer((size_t)MUSE_MLP * MUSE_HIDDEN / 2);
+    forward->factors = metal_allocate_buffer(
+        (size_t)MUSE_MLP * MUSE_HIDDEN / MUSE_W4A8_BLOCK * 2 * sizeof(float));
+    forward->coded = metal_allocate_buffer((size_t)MUSE_MLP * sizeof(uint16_t));
+    forward->coded_scale = metal_allocate_buffer(sizeof(float));
+    if (!forward->codes || !forward->sums || !forward->scales || !forward->nibbles ||
+        !forward->factors || !forward->coded || !forward->coded_scale) {
+        fprintf(stderr, "[Backend] Failed to allocate the Muse W4A8 buffers.\n");
+        return -1;
+    }
+    printf("[Backend] Muse W4A8: INT8 activations on the INT4 weights, %ux%u product tiles.\n",
+           MUSE_W4A8_TOKEN_TILE, MUSE_W4A8_OUTPUT_TILE);
+    return 0;
+}
+#endif
+
 MuseForward *muse_create(
     const MuseWeights *weights, void *weights_buffer, void *kv_buffer,
     uint32_t context) {
@@ -198,6 +333,12 @@ MuseForward *muse_create(
             return NULL;
         }
     }
+#ifdef MUSE_W4A8
+    if (w4a8_prepare(forward)) {
+        free(forward);
+        return NULL;
+    }
+#endif
     return forward;
 }
 
@@ -233,6 +374,7 @@ void muse_copy_rows(
         1, 1, 256, 1, 1);
 }
 
+#ifndef MUSE_W4A8
 static void q4_decode_gemv(
     const MuseForward *forward, void *out, void *in, uint64_t in_offset,
     const TensorRef *weight, uint32_t n, uint32_t k) {
@@ -246,10 +388,82 @@ static void q4_decode_gemv(
         3, &params, sizeof params,
         (n + 3) / 4, 1, 1, 128, 1, 1);
 }
+#endif
+
+#ifdef MUSE_W4A8
+static void w4a8_quantize(
+    const MuseForward *forward, void *in, uint64_t in_offset, uint32_t tokens, uint32_t width) {
+    if (tokens == 1) {
+        custom("muse_w4a8_quantize_one",
+               (MetalBinding[]){{forward->coded, 0}, {forward->coded_scale, 0}, {in, in_offset}}, 3,
+               &width, sizeof width, 1, 1, 1, 1024, 1, 1);
+    } else {
+        custom("muse_w4a8_quantize",
+               (MetalBinding[]){
+                   {forward->codes, 0}, {forward->sums, 0}, {forward->scales, 0}, {in, in_offset},
+               },
+               4, &width, sizeof width, tokens, 1, 1, 1024, 1, 1);
+    }
+    metal_barrier();
+}
+
+/* One token's product, on the codes w4a8_quantize left. */
+static void w4a8_gemv(
+    const MuseForward *forward, void *out, const TensorRef *weight, uint32_t n, uint32_t k) {
+    const MuseW4A8Matrix matrix = {n, k};
+    custom("muse_w4a8_gemv",
+           (MetalBinding[]){
+               {out, 0}, {forward->coded, 0}, {forward->coded_scale, 0},
+               {forward->weights_buffer, weight->offset},
+           },
+           4, &matrix, sizeof matrix, (n + 3) / 4, 1, 1, 128, 1, 1);
+}
+#endif
+
+/* Under W4A8 a linear layer multiplies the INT8 form of its input, taken here once for the projections
+ * that share it. The other profiles multiply the input itself. */
+static void quantize(const MuseForward *forward, void *in, uint32_t tokens, uint32_t width) {
+#ifdef MUSE_W4A8
+    w4a8_quantize(forward, in, 0, tokens, width);
+#else
+    (void)forward;
+    (void)in;
+    (void)tokens;
+    (void)width;
+#endif
+}
 
 static void project(
     const MuseForward *forward, void *out, const void *in,
     const TensorRef *weight, uint32_t tokens, uint32_t n, uint32_t k) {
+#ifdef MUSE_W4A8
+    /* `in` was quantized. */
+    (void)in;
+    if (tokens == 1) {
+        w4a8_gemv(forward, out, weight, n, k);
+        return;
+    }
+    const MuseW4A8Matrix matrix = {n, k};
+    const uint32_t chunks = n * (k / MUSE_W4A8_BLOCK) * 4;
+    custom("muse_w4a8_repack",
+           (MetalBinding[]){
+               {forward->nibbles, 0}, {forward->factors, 0},
+               {forward->weights_buffer, weight->offset},
+           },
+           3, &matrix, sizeof matrix, (chunks + 63) / 64, 1, 1, 64, 1, 1);
+    metal_barrier();
+    const MuseW4A8Product product = {tokens, n, k};
+    custom("muse_w4a8_product",
+           (MetalBinding[]){
+               {out, 0}, {forward->codes, 0}, {forward->nibbles, 0}, {forward->factors, 0},
+               {forward->sums, 0}, {forward->scales, 0},
+           },
+           6, &product, sizeof product,
+           (tokens + MUSE_W4A8_TOKEN_TILE - 1) / MUSE_W4A8_TOKEN_TILE, n / MUSE_W4A8_OUTPUT_TILE, 1,
+           MUSE_W4A8_THREADS, 1, 1);
+    /* The next matrix takes the same scratch. */
+    metal_barrier();
+#else
     if (tokens == 1) {
         if (weight->ggml_type == 12) {
             q4_decode_gemv(
@@ -264,14 +478,21 @@ static void project(
             out, (void *)in, forward->weights_buffer, weight->offset,
             tokens, n, k, 0, 0, weight->ggml_type);
     }
+#endif
 }
 
 void muse_lm_head(
     MuseForward *forward, void *logits, uint32_t row) {
+#ifdef MUSE_W4A8
+    w4a8_quantize(
+        forward, muse_norm(forward), (uint64_t)row * MUSE_HIDDEN * sizeof(uint16_t), 1, MUSE_HIDDEN);
+    w4a8_gemv(forward, logits, &forward->weights->lm_head, MUSE_VOCAB, MUSE_HIDDEN);
+#else
     q4_decode_gemv(
         forward, logits, muse_norm(forward),
         (uint64_t)row * MUSE_HIDDEN * sizeof(uint16_t),
         &forward->weights->lm_head, MUSE_VOCAB, MUSE_HIDDEN);
+#endif
 }
 
 static void rms_norm(
@@ -329,6 +550,7 @@ static void gated_attention(
     MuseForward *forward, uint32_t layer, uint32_t tokens,
     uint32_t kv_start) {
     const MuseLayer *weights = &forward->weights->layers[layer];
+    quantize(forward, forward->norm, tokens, MUSE_HIDDEN);
     project(
         forward, forward->q_raw, forward->norm, &weights->q, tokens,
         MUSE_Q_WIDTH, MUSE_HIDDEN);
@@ -462,6 +684,7 @@ static void gated_attention(
         4, &append, sizeof append, tokens,
         MUSE_KV_HEADS, 1, 32, 1, 1);
     metal_barrier();
+    quantize(forward, forward->attn_out, tokens, MUSE_Q_WIDTH);
     project(
         forward, forward->mix, forward->attn_out, &weights->output, tokens,
         MUSE_HIDDEN, MUSE_Q_WIDTH);
@@ -482,6 +705,7 @@ int muse_forward_with_progress(
             forward, forward->mix, &weights->post_attention_norm,
             &weights->ffn_norm, tokens);
         metal_barrier();
+        quantize(forward, forward->norm, tokens, MUSE_HIDDEN);
         project(
             forward, forward->gate_mlp, forward->norm,
             &weights->ffn_gate, tokens, MUSE_MLP, MUSE_HIDDEN);
@@ -493,6 +717,7 @@ int muse_forward_with_progress(
             forward->inter, forward->gate_mlp, forward->up_mlp,
             tokens * MUSE_MLP);
         metal_barrier();
+        quantize(forward, forward->inter, tokens, MUSE_MLP);
         project(
             forward, forward->down, forward->inter,
             &weights->ffn_down, tokens, MUSE_HIDDEN, MUSE_MLP);

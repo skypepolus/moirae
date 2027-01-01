@@ -983,10 +983,22 @@ muse_tokenizer_cli: tests/muse_tokenizer_cli.c $(ANANKE_BPE) \
 # history ABI.
 MUSE_MODEL = muse-glimmer-1.5-30b
 MUSE_KIVI_MODEL = muse-glimmer-1.5-30b-kivi8-g128
+MUSE_W4A8_MODEL = muse-glimmer-1.5-30b-w4a8
 ifeq ($(MUSE_KIVI8_G128),1)
 MUSE_MODEL = $(MUSE_KIVI_MODEL)
 MUSE_CACHE_FLAGS = -DMUSE_KIVI -DMOIRAE_SESSION_LINK_SIZE=\"30b-kivi8-g128\"
 MUSE_CACHE_DEPS = include/kivi_g128.h $(MUSE_SRC)/kernels/muse_kivi.metal
+endif
+# W4A8: INT8 activations on the INT4 weights, with the ordinary FP16 K/V cache. Its kernels need the
+# Metal 4 tensor products, so only that library has them.
+ifeq ($(MUSE_W4A8),1)
+ifeq ($(MUSE_KIVI8_G128),1)
+$(error MUSE_W4A8 keeps the FP16 K/V cache; build it without MUSE_KIVI8_G128)
+endif
+MUSE_MODEL = $(MUSE_W4A8_MODEL)
+MUSE_CACHE_FLAGS = -DMUSE_W4A8 -DMOIRAE_SESSION_LINK_SIZE=\"30b-w4a8\"
+MUSE_CACHE_DEPS = include/muse_w4a8.h $(MUSE_SRC)/kernels/muse_w4a8.metal
+MUSE_W4A8_AIR = $(MUSE_DIR)/muse_w4a8_metal4.air
 endif
 MUSE_DIR = build/$(MUSE_MODEL)/q4_k
 MUSE_SRC = engines/muse-glimmer
@@ -1101,9 +1113,10 @@ $(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal -o $(MUSE_DIR)/granite_gemm_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c engines/qwen3.5/kernels/qwen3_5_vision.metal -o $(MUSE_DIR)/muse_vision_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_DIR)/muse_glimmer_metal4.air
+	$(if $(MUSE_W4A8_AIR),xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_w4a8.metal -o $(MUSE_W4A8_AIR))
 	xcrun -sdk macosx metallib $(MUSE_DIR)/granite_attention_metal4.air $(MUSE_DIR)/granite_gemm_common_metal4.air \
 		$(MUSE_DIR)/granite_gemm_metal4.air $(MUSE_DIR)/muse_vision_metal4.air \
-		$(MUSE_DIR)/muse_glimmer_metal4.air -o $@
+		$(MUSE_DIR)/muse_glimmer_metal4.air $(MUSE_W4A8_AIR) -o $@
 
 $(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
 		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
@@ -1120,6 +1133,14 @@ muse_all: muse_frontends muse_backend
 .PHONY: muse_kivi8_g128_q4_k
 muse_kivi8_g128_q4_k: $(SAMPLING_STAMP)
 	$(MAKE) muse_all MUSE_KIVI8_G128=1 SAMPLING="$(SAMPLING)"
+
+.PHONY: muse_w4a8_q4_k
+muse_w4a8_q4_k: $(SAMPLING_STAMP)
+	$(MAKE) muse_all MUSE_W4A8=1 SAMPLING="$(SAMPLING)"
+
+test_muse_w4a8_kernels:
+	$(PYTHON) -m unittest tests.test_muse_w4a8_kernels
+.PHONY: test_muse_w4a8_kernels
 
 test_muse_frontends: muse_frontends
 	$(PYTHON) tests/test_muse_frontends.py
@@ -1233,6 +1254,24 @@ $(MUSE_DIR)/test_muse_vision: tests/test_muse_vision.c \
 		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m \
 		$(SRC_SHARED)/shm_utils.c $(LDFLAGS) -o $@
 
+# Next-token logits along a token history, for tests/compare_muse_logits.py.
+$(MUSE_DIR)/muse_logits: tests/muse_logits.c \
+		$(MUSE_SRC)/backend/muse_weights.c $(MUSE_SRC)/backend/muse_forward.c \
+		$(MUSE_SRC)/backend/muse_precision_q4_k.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m $(SRC_SHARED)/shm_utils.c \
+		$(MUSE_HEADERS) $(MUSE_DIR)/muse_glimmer_kernels.metallib \
+		$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib
+	$(CC) $(CFLAGS) $(MUSE_CFLAGS) \
+		-DMOIRAE_METALLIB_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels.metallib\" \
+		-DMOIRAE_METALLIB_METAL4_PATH=\"$(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib\" \
+		tests/muse_logits.c $(MUSE_SRC)/backend/muse_weights.c \
+		$(MUSE_SRC)/backend/muse_forward.c $(MUSE_SRC)/backend/muse_precision_q4_k.c \
+		$(MUSE_GRANITE_SRC)/backend/metal_bridge_granite.m \
+		$(SRC_SHARED)/shm_utils.c $(LDFLAGS) -o $@
+
+muse_logits: $(MUSE_DIR)/muse_logits
+.PHONY: muse_logits
+
 .PHONY: test_muse_forward
 test_muse_forward: $(MUSE_TINY_DIR)/test_muse_forward \
 		build/muse_tiny/test_muse_weight_map $(MUSE_DIR)/test_muse_full_kernels \
@@ -1255,7 +1294,7 @@ test_muse_oracle: muse_all $(MUSE_DIR)/test_muse_vision
 .PHONY: test_muse_checkpoint
 test_muse_checkpoint: override SAMPLING = -DMOIRAE_TEMPERATURE=0
 test_muse_checkpoint: muse_all
-	MUSE_KIVI8_G128=$(MUSE_KIVI8_G128) $(PYTHON) -m unittest tests.test_muse_checkpoint
+	MUSE_KIVI8_G128=$(MUSE_KIVI8_G128) MUSE_W4A8=$(MUSE_W4A8) $(PYTHON) -m unittest tests.test_muse_checkpoint
 
 # FP16 backends against Hugging Face greedy oracles captured with
 # tools/qwen_export/capture_hf_oracle.py (needs local weights and oracles).

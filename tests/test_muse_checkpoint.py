@@ -13,7 +13,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 KIVI = os.environ.get("MUSE_KIVI8_G128") == "1"
-PROFILE = "muse-glimmer-1.5-30b" + ("-kivi8-g128" if KIVI else "")
+W4A8 = os.environ.get("MUSE_W4A8") == "1"   # the ordinary cache and checkpoint, other activations
+PROFILE = "muse-glimmer-1.5-30b" + ("-kivi8-g128" if KIVI else "-w4a8" if W4A8 else "")
 BUILD = ROOT / "build" / PROFILE / "q4_k"
 MODELS = (
     Path(os.environ.get("MOIRAE_PATH") or Path.home() / ".moirae")
@@ -215,7 +216,16 @@ class MuseCheckpointTests(unittest.TestCase):
             "does not belong to this history", fallback_log,
             fallback_log)
         self.assertIn(b"\x0e", fallback_wire)
-        self.assertEqual(history(directory), expected)
+        if W4A8:
+            # The replay takes the earlier replies as a prompt, where they were decoded a token at a
+            # time. Those kernels differ in the last place, which INT8 rounding can turn into a code
+            # step, so the new reply may part from the uninterrupted one at a close call.
+            replayed = int(re.search(r"Prefill complete: (\d+) tokens", fallback_log)[1])
+            self.assertGreater(replayed, len(resumed))
+            self.assertEqual(history(directory)[:replayed], expected[:replayed])
+            self.assertGreater(len(history(directory)), replayed)
+        else:
+            self.assertEqual(history(directory), expected)
 
     def test_in_process_checkpoint_rolls_back_one_rejected_turn(self):
         identifier = self.tool(
