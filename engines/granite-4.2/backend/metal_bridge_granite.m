@@ -57,6 +57,10 @@ static id<MTLComputePipelineState> pso_rope_batched = nil;
 static id<MTLComputePipelineState> pso_kv_append_batched = nil;
 static id<MTLComputePipelineState> pso_causal_gqa_batched = nil;
 static id<MTLComputePipelineState> pso_causal_gqa_batched_metal4 = nil;
+#if GRANITE_KIVI
+/* Set when the cooperative tensor layout is the one granite_kivi_causal_gqa_batched accumulates in. */
+static id<MTLComputePipelineState> pso_causal_gqa_kivi = nil;
+#endif
 static id<MTLComputePipelineState> pso_fused_res_rmsnorm_batched = nil;
 
 static BOOL qwen_uses_q4_blocks(void) {
@@ -167,6 +171,43 @@ static id<MTLComputePipelineState> load_pipeline(id<MTLDevice> dev, id<MTLLibrar
     return pso;
 }
 
+#if GRANITE_KIVI
+/* Whether every thread owns its PV elements in runs of four that share a query, the same for the static
+ * and the edge product, and together they cover a 64-query tile once. */
+static BOOL kivi_attention_layout_supported(id<MTLLibrary> lib) {
+    enum { THREADS = GRANITE_KIVI_ATTENTION_THREADS, OWNED = GRANITE_KIVI_ATTENTION_OWNED,
+           QUERIES = GRANITE_KIVI_QUERY_TILE, CHANNELS = 128 };
+    id<MTLComputePipelineState> probe = load_pipeline(device, lib, @"granite_kivi_gqa_layout");
+    id<MTLBuffer> layout = [device newBufferWithLength:THREADS * 2 * OWNED * sizeof(uint32_t)
+                                               options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> commands = [command_queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+    if (!layout || !commands || !encoder) return NO;
+    [encoder setComputePipelineState:probe];
+    [encoder setBuffer:layout offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(THREADS, 1, 1)];
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.status != MTLCommandBufferStatusCompleted) return NO;
+
+    const uint32_t* owned = layout.contents;
+    uint8_t seen[QUERIES][CHANNELS] = {{0}};
+    for (uint32_t thread = 0; thread < THREADS; thread++) {
+        const uint32_t* interior = owned + thread * 2 * OWNED;
+        const uint32_t* edge = interior + OWNED;
+        for (uint32_t i = 0; i < OWNED; i++) {
+            uint32_t query = interior[i] >> 16, channel = interior[i] & 0xFFFF;
+            if (interior[i] != edge[i] || query >= QUERIES || channel >= CHANNELS ||
+                seen[query][channel]++ || query != interior[i - i % 4] >> 16) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+#endif
+
 int metal_build_pipelines(const char* metallib_path) {
     if (!device) return -1;
 
@@ -265,6 +306,11 @@ int metal_build_pipelines(const char* metallib_path) {
     if (use_metal4) {
         pso_causal_gqa_batched_metal4 =
             load_pipeline(device, lib, @"qwen_causal_gqa_batched_metal4");
+#if GRANITE_KIVI
+        if (kivi_attention_layout_supported(lib)) {
+            pso_causal_gqa_kivi = load_pipeline(device, lib, @"granite_kivi_causal_gqa_batched");
+        }
+#endif
     }
     pso_fused_res_rmsnorm_batched = load_pipeline(device, lib, @"qwen_fused_residual_rmsnorm_batched");
 
@@ -427,15 +473,34 @@ void metal_dispatch_causal_gqa_batched_split(
                              (mpp_attention_setting
                                   ? strcmp(mpp_attention_setting, "1") == 0
                                   : mpp_attention_default);
+    BOOL use_register_attention = NO;
+#if GRANITE_KIVI
+    /* 64 selects the kernel that accumulates in registers (the default where the layout allows it), 32 the
+     * kernel it reproduces. */
+    const char* query_tile_setting = getenv("MOIRAE_GRANITE_ATTENTION_QUERY_TILE");
+    BOOL has_query_tile_setting = query_tile_setting && *query_tile_setting;
+    if (has_query_tile_setting && strcmp(query_tile_setting, "32") != 0 &&
+        strcmp(query_tile_setting, "64") != 0) {
+        NSLog(@"[Metal Bridge] Invalid MOIRAE_GRANITE_ATTENTION_QUERY_TILE=%s; expected 32 or 64",
+              query_tile_setting);
+        exit(1);
+    }
+    use_register_attention = use_mpp_attention && pso_causal_gqa_kivi != nil &&
+                             !(has_query_tile_setting && strcmp(query_tile_setting, "32") == 0);
+#endif
     static BOOL logged_attention_dispatch = NO;
     if (!logged_attention_dispatch) {
         NSLog(@"[Metal Bridge] Batched attention dispatch: %@ (M=%u)",
+              use_register_attention ? @"Metal 4 tiled MPP, 64 queries accumulated in registers" :
               use_mpp_attention ? @"Metal 4 tiled MPP" : @"legacy SIMD", M);
         logged_attention_dispatch = YES;
     }
-    [active_encoder setComputePipelineState:use_mpp_attention
-                                                ? pso_causal_gqa_batched_metal4
-                                                : pso_causal_gqa_batched];
+    id<MTLComputePipelineState> attention_pipeline =
+        use_mpp_attention ? pso_causal_gqa_batched_metal4 : pso_causal_gqa_batched;
+#if GRANITE_KIVI
+    if (use_register_attention) attention_pipeline = pso_causal_gqa_kivi;
+#endif
+    [active_encoder setComputePipelineState:attention_pipeline];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)attn_out offset:0 atIndex:0];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)q_heads offset:0 atIndex:1];
     [active_encoder setBuffer:(__bridge id<MTLBuffer>)key_pool offset:0 atIndex:2];
@@ -447,7 +512,11 @@ void metal_dispatch_causal_gqa_batched_split(
 
     MTLSize tg;
     MTLSize tg_count;
-    if (use_mpp_attention) {
+    if (use_register_attention) {
+        [active_encoder setThreadgroupMemoryLength:GRANITE_KIVI_ATTENTION_SHARED_BYTES atIndex:0];
+        tg = MTLSizeMake(GRANITE_KIVI_ATTENTION_THREADS, 1, 1);
+        tg_count = MTLSizeMake(GRANITE_HEADS, (M + GRANITE_KIVI_QUERY_TILE - 1) / GRANITE_KIVI_QUERY_TILE, 1);
+    } else if (use_mpp_attention) {
         [active_encoder setThreadgroupMemoryLength:mpp_attention_shared_memory_size atIndex:0];
         tg = MTLSizeMake(128, 1, 1);
         tg_count = MTLSizeMake(GRANITE_HEADS, (M + GRANITE_MPP_QUERY_TILE - 1) / GRANITE_MPP_QUERY_TILE, 1);

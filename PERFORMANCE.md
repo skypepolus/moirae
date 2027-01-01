@@ -301,6 +301,61 @@ softmax state. It matched the quantized partial-tail reference, but the
 32K pipeline measured 78.170 s against 78.479 s (0.4%) and ended above
 nominal thermal pressure, so the kernel was removed.
 
+Granite KIVI prefill attention now accumulates in registers. Committing
+every dispatch separately at 32K showed where a fresh Granite prompt goes:
+39.7 s of GPU time in weight products (54.7%) and 30.2 s in attention
+(41.6%), against 81.4% and 12.5% at 8K. The attention kernel ran at about
+18.6 TFLOP/s while the products reached 47. Pointing every K/V read at one
+32-position tile made the kernel only 8% faster, so it was not waiting on
+memory. Taking its stages out one at a time on the last 4,096-token chunk
+of a 32K prompt (114 ms a dispatch) put 29% in the step that read each PV
+product back from threadgroup memory and rescaled it, 29% in the QK
+product, 22% in PV and 21% in the softmax.
+
+`granite_kivi_causal_gqa_batched` keeps the 32-key tiles, the softmax
+groups and the arithmetic of `qwen_causal_gqa_batched_metal4`, and changes
+how the work is laid out:
+
+| Step, standalone on that chunk | Time a dispatch |
+| --- | ---: |
+| 32 queries, product stored and read back (previous kernel) | 111.6 ms |
+| Each thread accumulates the PV elements it owns in the cooperative tensor | 72.6 ms |
+| No barrier at the end of a tile | 70.7 ms |
+| Static shapes and no mask for tiles that precede every query | 62.9 ms |
+| Tile maxima and sums leave the softmax loop in registers | 60.9 ms |
+| Running softmax state in registers for those tiles | 58.7 ms |
+| Eight SIMD groups and 64 queries to a threadgroup | 52.1 ms |
+
+Every row produced the same bytes as the previous kernel. Two, four and
+sixteen SIMD groups (16, 32 and 128 queries) took 82.0, 59.0 and 64.2 ms;
+six and ten groups place the elements differently and are not used. Reading
+one element at a time with a scale factor loaded for each was slower than
+the previous kernel (157 ms): a thread owns its 32 elements in runs of four
+that share a query, and the kernel loads the two factors once a run. That
+layout is the implementation's, so `granite_kivi_gqa_layout` reports it
+when the pipelines are built and the bridge keeps the previous kernel
+wherever the runs, the static and edge products, or the coverage of a
+64-query tile differ. `MOIRAE_GRANITE_ATTENTION_QUERY_TILE=32` selects the
+previous kernel.
+
+Three paired 32K prefills, 75 seconds of cooling, nominal pressure before
+every run:
+
+| Trial | Previous kernel | Register accumulation |
+| ---: | ---: | ---: |
+| 1 | 78.740 s | 64.239 s |
+| 2 | 78.552 s | 63.800 s |
+| 3 | 80.511 s | 62.854 s |
+| Median | 78.740 s (61.49%) | **63.800 s (465.98 GB/s, 75.89%)** |
+
+The previous kernel ended all three runs at pressure level 1 and the new
+one at nominal. The three results span 75.37-77.03%, so the pass is narrow.
+Committed separately again, attention fell to 15.8 s. The completed-turn
+cache of an 8K and of a 32K greedy prefill has the same SHA-256 with either
+kernel, `test_granite_kivi` compares the two bit for bit on five shapes
+(aligned and unaligned starts, full and partial query tiles), and the five
+Granite oracles and three checkpoint tests pass.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:

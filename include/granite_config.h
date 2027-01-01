@@ -109,6 +109,13 @@
 #define GRANITE_GROUP (GRANITE_HEADS / GRANITE_KV_HEADS)
 #define GRANITE_KV_WIDTH (GRANITE_KV_HEADS * 128)
 #define GRANITE_MPP_QUERY_TILE (GRANITE_KIVI ? 32 : 16)
+/* KIVI prefill attention that accumulates in registers (granite_kivi_causal_gqa_batched): eight SIMD groups
+ * take 64 queries of a head, and a thread owns 32 elements of a PV product. Its threadgroup memory holds a
+ * 32-key tile of FP32 scores and FP16 probabilities and six floats a query. */
+#define GRANITE_KIVI_QUERY_TILE 64
+#define GRANITE_KIVI_ATTENTION_THREADS (GRANITE_KIVI_QUERY_TILE / 8 * 32)
+#define GRANITE_KIVI_ATTENTION_OWNED (GRANITE_KIVI_QUERY_TILE * 128 / GRANITE_KIVI_ATTENTION_THREADS)
+#define GRANITE_KIVI_ATTENTION_SHARED_BYTES (GRANITE_KIVI_QUERY_TILE * (32 * (4 + 2) + 6 * 4))
 
 #if GRANITE_TRANSMLA
 #define GRANITE_MLA_QK_NOPE 128

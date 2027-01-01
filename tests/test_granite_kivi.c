@@ -105,23 +105,40 @@ static void check_prefill(GraniteKivi *cache, unsigned prior, unsigned rows, voi
     }
 }
 
+/* The kernel that accumulates in registers reproduces the 32-query kernel bit for bit. */
+static void check_prefill_kernels(GraniteKivi *cache, unsigned prior, unsigned rows,
+                                  void *q, void *out, void *reference) {
+    setenv("MOIRAE_GRANITE_ATTENTION_QUERY_TILE", "32", 1);
+    metal_dispatch_causal_gqa_batched_split(reference, q, cache->prefill_k, cache->prefill_v,
+                                             0, prior, prior + rows, rows);
+    setenv("MOIRAE_GRANITE_ATTENTION_QUERY_TILE", "64", 1);
+    metal_dispatch_causal_gqa_batched_split(out, q, cache->prefill_k, cache->prefill_v,
+                                             0, prior, prior + rows, rows);
+    metal_commit_and_wait();
+    unsetenv("MOIRAE_GRANITE_ATTENTION_QUERY_TILE");
+    assert(memcmp(metal_buffer_contents(out), metal_buffer_contents(reference),
+                  rows * GRANITE_HIDDEN * sizeof(_Float16)) == 0);
+}
+
 int main(void) {
     const unsigned n = MOIRAE_ACTIVE_CONTEXT_LIMIT;
     const unsigned rows = 69;  /* Metal 4 prefill with partial query and key tiles. */
+    const unsigned most = 325; /* Five 64-query tiles and a partial one. */
     assert(granite_kivi_live_bytes(127) == 127ull * 64 * 1024 * 4);
     assert(granite_kivi_live_bytes(128) == 64ull * (8 * 16896 + 128 * 2048));
     assert(2 * granite_kivi_plane_bytes(n) == 70900514816ull);
     assert(metal_init() == 0 && metal_build_pipelines(qwen_metallib_path) == 0);
     void *keys = metal_allocate_buffer(2 * granite_kivi_layer_bytes(n));
     void *values = metal_allocate_buffer(2 * granite_kivi_layer_bytes(n));
-    void *q = metal_allocate_buffer(rows * GRANITE_HIDDEN * sizeof(_Float16));
+    void *q = metal_allocate_buffer(most * GRANITE_HIDDEN * sizeof(_Float16));
     void *k = metal_allocate_buffer(GRANITE_KV_WIDTH * sizeof(_Float16));
     void *v = metal_allocate_buffer(GRANITE_KV_WIDTH * sizeof(_Float16));
-    void *out = metal_allocate_buffer(rows * GRANITE_HIDDEN * sizeof(_Float16));
-    assert(keys && values && q && k && v && out);
+    void *out = metal_allocate_buffer(most * GRANITE_HIDDEN * sizeof(_Float16));
+    void *reference = metal_allocate_buffer(most * GRANITE_HIDDEN * sizeof(_Float16));
+    assert(keys && values && q && k && v && out && reference);
     GraniteKivi cache;
     assert(granite_kivi_init(&cache, keys, values, n) == 0);
-    for (unsigned i = 0; i < rows * GRANITE_HIDDEN; ++i)
+    for (unsigned i = 0; i < most * GRANITE_HIDDEN; ++i)
         ((_Float16 *)metal_buffer_contents(q))[i] = (_Float16)(((int)(i * 19 % 43) - 21) * 0.75f);
     decode(&cache, 0, q, k, v, out);
     append(&cache, 1, 126);
@@ -132,6 +149,13 @@ int main(void) {
     append(&cache, 130, 257);
     decode(&cache, 387, q, k, v, out);
     append(&cache, 388, n - 389);
+    /* Full query tiles whose earlier keys take the unmasked tiles, from aligned and unaligned positions. */
+    check_prefill(&cache, 1000, 133, q, out);
+    check_prefill_kernels(&cache, 0, 64, q, out, reference);
+    check_prefill_kernels(&cache, 58, rows, q, out, reference);
+    check_prefill_kernels(&cache, 77, 100, q, out, reference);
+    check_prefill_kernels(&cache, 1000, most, q, out, reference);
+    check_prefill_kernels(&cache, 4096, 256, q, out, reference);
     decode(&cache, n - 1, q, k, v, out);
     puts("Granite KIVI-8 G128 packing, rollover and grouped attention passed");
 }

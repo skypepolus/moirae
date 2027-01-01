@@ -1321,4 +1321,272 @@ kernel void qwen_causal_gqa_batched_metal4(
     }
 #endif
 }
+
+#if GRANITE_KIVI
+/* KIVI prefill attention over the dense single-layer staging buffers. It keeps the 32-key tiles, the
+ * softmax groups and the arithmetic of qwen_causal_gqa_batched_metal4, so its results are bit-identical,
+ * but a thread accumulates the PV elements it owns in the cooperative tensor instead of reading the
+ * product back from threadgroup memory, and the key tiles that precede every query of a full query tile
+ * take static shapes and no mask. Eight SIMD groups take 64 queries of a head.
+ *
+ * The layout of a cooperative tensor is the implementation's. granite_kivi_gqa_layout reports it, and the
+ * host dispatches this kernel only where a thread's elements come in runs of four that share a query. */
+typedef tensor<device half, extents<int32_t, 128, GRANITE_KIVI_QUERY_TILE>, tensor_inline> KiviQueryTile;
+typedef tensor<device half, extents<int32_t, 128, 32>, tensor_inline> KiviKeyTile;
+typedef tensor<threadgroup float, extents<int32_t, 32, GRANITE_KIVI_QUERY_TILE>, tensor_inline> KiviScoreTile;
+typedef tensor<threadgroup half, extents<int32_t, 32, GRANITE_KIVI_QUERY_TILE>, tensor_inline> KiviProbabilityTile;
+typedef tensor<device half, dextents<int32_t, 2>, tensor_inline> KiviEdgeTile;
+typedef tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> KiviEdgeScores;
+typedef tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> KiviEdgeProbabilities;
+typedef execution_simdgroups<GRANITE_KIVI_ATTENTION_THREADS / 32> KiviAttentionScope;
+typedef matmul2d<matmul2d_descriptor(GRANITE_KIVI_QUERY_TILE, 32, 128, false, true, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 KiviAttentionScope> KiviScoreProduct;
+typedef matmul2d<matmul2d_descriptor(GRANITE_KIVI_QUERY_TILE, 32, static_cast<int>(dynamic_extent), false, true, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 KiviAttentionScope> KiviEdgeScoreProduct;
+typedef matmul2d<matmul2d_descriptor(GRANITE_KIVI_QUERY_TILE, 128, 32, false, false, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 KiviAttentionScope> KiviValueProduct;
+typedef matmul2d<matmul2d_descriptor(GRANITE_KIVI_QUERY_TILE, 128, static_cast<int>(dynamic_extent), false, false, true,
+                                     matmul2d_descriptor::mode::multiply_accumulate),
+                 KiviAttentionScope> KiviEdgeValueProduct;
+
+/* For each thread, the query << 16 | channel of every PV element it owns, for the static product and then
+ * for the edge product; UINT_MAX where an element is not valid. One threadgroup. */
+kernel void granite_kivi_gqa_layout(
+    device uint*                 layout       [[buffer(0)]],
+    ushort                       tid          [[thread_index_in_threadgroup]]
+) {
+    constexpr uint OWNED = GRANITE_KIVI_ATTENTION_OWNED;
+    KiviValueProduct interior_product;
+    KiviEdgeValueProduct edge_product;
+    auto interior = interior_product.get_destination_cooperative_tensor<KiviProbabilityTile, KiviKeyTile, float>();
+    auto edge = edge_product.get_destination_cooperative_tensor<KiviEdgeProbabilities, KiviEdgeTile, float>();
+    for (uint16_t i = 0; i < OWNED; ++i) {
+        uint first = UINT_MAX, second = UINT_MAX;
+        if (interior.get_capacity() == OWNED && interior.is_valid_element(i)) {
+            auto at = interior.get_multidimensional_index(i);
+            first = uint(at[1]) << 16 | uint(at[0]);
+        }
+        if (edge.get_capacity() == OWNED && edge.is_valid_element(i)) {
+            auto at = edge.get_multidimensional_index(i);
+            second = uint(at[1]) << 16 | uint(at[0]);
+        }
+        layout[tid * 2 * OWNED + i] = first;
+        layout[(tid * 2 + 1) * OWNED + i] = second;
+    }
+}
+
+/* Folds a 32-key tile into a query's running softmax, and returns the factors that rescale what was
+ * accumulated before the tile and the tile's own product. */
+static inline float2 kivi_gqa_merge(thread float& state_max, thread float& state_sum,
+                                    float tile_max, float tile_sum) {
+    if (tile_sum == 0.0f) return float2(1.0f, 0.0f);
+    if (state_sum == 0.0f) {
+        state_max = tile_max;
+        state_sum = tile_sum;
+        return float2(0.0f, 1.0f);
+    }
+    float merged = max(state_max, tile_max);
+    float2 scale = float2(exp(state_max - merged), exp(tile_max - merged));
+    state_max = merged;
+    state_sum = state_sum * scale.x + tile_sum * scale.y;
+    return scale;
+}
+
+kernel void granite_kivi_causal_gqa_batched(
+    device half*                 attn_out     [[buffer(0)]],
+    device half*                 q_heads      [[buffer(1)]],
+    device half*                 keys         [[buffer(2)]],
+    device half*                 values       [[buffer(3)]],
+    constant uint&               layer_idx    [[buffer(4)]],
+    constant uint&               base_pos     [[buffer(5)]],
+    constant uint&               max_seq_len  [[buffer(6)]],
+    constant uint&               M            [[buffer(7)]],
+    threadgroup char*            shared       [[threadgroup(0)]],
+    uint2                        tg_pos       [[threadgroup_position_in_grid]],
+    ushort                       tid          [[thread_index_in_threadgroup]]
+) {
+    constexpr uint QUERY_TILE = GRANITE_KIVI_QUERY_TILE;
+    constexpr uint KEY_TILE = 32;
+    constexpr uint HEAD_DIM = 128;
+    constexpr uint SIMD_GROUPS = GRANITE_KIVI_ATTENTION_THREADS / 32;
+    constexpr uint SOFTMAX_ROWS = QUERY_TILE / SIMD_GROUPS;  /* queries a SIMD group normalizes */
+    constexpr uint OWNED = GRANITE_KIVI_ATTENTION_OWNED;
+    constexpr uint SEQ_STRIDE = GRANITE_KV_HEADS * HEAD_DIM;
+    constexpr float Q_SCALE = GRANITE_ATTENTION_SCALE;
+
+    uint head_idx = tg_pos.x;
+    uint query_base = tg_pos.y * QUERY_TILE;
+    if (head_idx >= GRANITE_HEADS || query_base >= M) return;
+
+    uint kv_head_idx = head_idx / GRANITE_GROUP;
+    uint query_count = min(QUERY_TILE, M - query_base);
+    uint key_end = base_pos + query_base + query_count;
+    ulong layer_offset = (ulong)layer_idx * max_seq_len * SEQ_STRIDE;
+    uint simd_group = tid / 32;
+    uint lane = tid % 32;
+
+    threadgroup float* scores = (threadgroup float*)shared;
+    threadgroup half* probabilities = (threadgroup half*)(scores + QUERY_TILE * KEY_TILE);
+    threadgroup float* running_max = (threadgroup float*)(probabilities + QUERY_TILE * KEY_TILE);
+    threadgroup float* running_sum = running_max + QUERY_TILE;
+    threadgroup float* chunk_max = running_sum + QUERY_TILE;
+    threadgroup float* chunk_sum = chunk_max + QUERY_TILE;
+    threadgroup float* alpha = chunk_sum + QUERY_TILE;
+    threadgroup float* beta = alpha + QUERY_TILE;
+
+    if (tid < QUERY_TILE) {
+        running_max[tid] = -INFINITY;
+        running_sum[tid] = 0.0f;
+        alpha[tid] = 1.0f;
+        beta[tid] = 0.0f;
+    }
+
+    /* The query of each run of four elements this thread owns in a PV product. */
+    uint rows[OWNED / 4];
+    {
+        KiviValueProduct product;
+        auto owned = product.get_destination_cooperative_tensor<KiviProbabilityTile, KiviKeyTile, float>();
+        #pragma clang loop unroll(full)
+        for (uint16_t run = 0; run < OWNED / 4; ++run)
+            rows[run] = uint(owned.get_multidimensional_index(run * 4)[1]);
+    }
+    float accumulator[OWNED] = {};
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device half* q_ptr = q_heads + (ulong)query_base * GRANITE_HEADS * HEAD_DIM + head_idx * HEAD_DIM;
+
+    /* Interior tiles. Lane j < SOFTMAX_ROWS of a SIMD group keeps the running softmax of query
+     * simd_group + SIMD_GROUPS * j in registers. */
+    uint interior_end = query_count == QUERY_TILE ? (base_pos + query_base) / KEY_TILE * KEY_TILE : 0;
+    float state_max = -INFINITY, state_sum = 0.0f;
+    for (uint key_base = 0; key_base < interior_end; key_base += KEY_TILE) {
+        ulong offset = layer_offset + (ulong)key_base * SEQ_STRIDE + kv_head_idx * HEAD_DIM;
+        KiviQueryTile query_tile(q_ptr, extents<int32_t, HEAD_DIM, QUERY_TILE>(),
+                                 array<int, 2>({1, int(GRANITE_HEADS * HEAD_DIM)}));
+        KiviKeyTile key_tile(keys + offset, extents<int32_t, HEAD_DIM, KEY_TILE>(),
+                             array<int, 2>({1, int(SEQ_STRIDE)}));
+        KiviScoreProduct score_product;
+        auto qk = score_product.get_destination_cooperative_tensor<KiviQueryTile, KiviKeyTile, float>();
+        score_product.run(query_tile, key_tile, qk);
+        KiviScoreTile score_tile(scores, extents<int32_t, KEY_TILE, QUERY_TILE>(),
+                                 array<int, 2>({1, int(KEY_TILE)}));
+        qk.store(score_tile);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float tile_max = 0.0f, tile_sum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < SOFTMAX_ROWS; ++j) {
+            uint row = simd_group + SIMD_GROUPS * j;
+            float score = scores[row * KEY_TILE + lane] * Q_SCALE;
+            float row_max = simd_max(score);
+            half p = half(exp(score - row_max));
+            float row_sum = simd_sum(float(p));
+            probabilities[row * KEY_TILE + lane] = p;
+            tile_max = lane == j ? row_max : tile_max;
+            tile_sum = lane == j ? row_sum : tile_sum;
+        }
+        if (lane < SOFTMAX_ROWS) {
+            uint row = simd_group + SIMD_GROUPS * lane;
+            float2 scale = kivi_gqa_merge(state_max, state_sum, tile_max, tile_sum);
+            alpha[row] = scale.x;
+            beta[row] = scale.y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        KiviKeyTile value_tile(values + offset, extents<int32_t, HEAD_DIM, KEY_TILE>(),
+                               array<int, 2>({1, int(SEQ_STRIDE)}));
+        KiviProbabilityTile probability_tile(probabilities, extents<int32_t, KEY_TILE, QUERY_TILE>(),
+                                             array<int, 2>({1, int(KEY_TILE)}));
+        KiviValueProduct value_product;
+        auto pv = value_product.get_destination_cooperative_tensor<KiviProbabilityTile, KiviKeyTile, float>();
+        value_product.run(probability_tile, value_tile, pv);
+        #pragma clang loop unroll(full)
+        for (uint16_t run = 0; run < OWNED / 4; ++run) {
+            float a = alpha[rows[run]], b = beta[rows[run]];
+            #pragma clang loop unroll(full)
+            for (uint16_t i = run * 4; i < run * 4 + 4; ++i)
+                accumulator[i] = accumulator[i] * a + pv[i] * b;
+        }
+    }
+    if (interior_end != 0) {
+        if (lane < SOFTMAX_ROWS) {
+            uint row = simd_group + SIMD_GROUPS * lane;
+            running_max[row] = state_max;
+            running_sum[row] = state_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Edge tiles: the keys among the queries themselves, and every tile of a partial query tile. */
+    KiviEdgeTile query_shape(q_ptr, dextents<int32_t, 2>(HEAD_DIM, query_count),
+                             array<int, 2>({1, int(GRANITE_HEADS * HEAD_DIM)}));
+    for (uint key_base = interior_end; key_base < key_end; key_base += KEY_TILE) {
+        uint key_count = min(KEY_TILE, key_end - key_base);
+        ulong offset = layer_offset + (ulong)key_base * SEQ_STRIDE + kv_head_idx * HEAD_DIM;
+        KiviEdgeTile key_shape(keys + offset, dextents<int32_t, 2>(HEAD_DIM, key_count),
+                               array<int, 2>({1, int(SEQ_STRIDE)}));
+        KiviEdgeScoreProduct score_product;
+        auto qk = score_product.get_destination_cooperative_tensor<KiviEdgeTile, KiviEdgeTile, float>();
+        score_product.run(query_shape, key_shape, qk);
+        KiviEdgeScores score_tile(scores, dextents<int32_t, 2>(key_count, query_count),
+                                  array<int, 2>({1, int(KEY_TILE)}));
+        qk.store(score_tile);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint row = simd_group; row < query_count; row += SIMD_GROUPS) {
+            uint query_pos = base_pos + query_base + row;
+            bool valid = lane < key_count && key_base + lane <= query_pos;
+            float score = valid ? scores[row * KEY_TILE + lane] * Q_SCALE : -INFINITY;
+            float row_max = simd_max(score);
+            half p = half(valid ? exp(score - row_max) : 0.0f);
+            float row_sum = simd_sum(float(p));
+            probabilities[row * KEY_TILE + lane] = p;
+            if (lane == 0) {
+                chunk_max[row] = row_max;
+                chunk_sum[row] = row_sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < query_count) {
+            float merged_max = running_max[tid], merged_sum = running_sum[tid];
+            float2 scale = kivi_gqa_merge(merged_max, merged_sum, chunk_max[tid], chunk_sum[tid]);
+            running_max[tid] = merged_max;
+            running_sum[tid] = merged_sum;
+            alpha[tid] = scale.x;
+            beta[tid] = scale.y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        KiviEdgeTile value_shape(values + offset, dextents<int32_t, 2>(HEAD_DIM, key_count),
+                                 array<int, 2>({1, int(SEQ_STRIDE)}));
+        KiviEdgeProbabilities probability_shape(probabilities, dextents<int32_t, 2>(key_count, query_count),
+                                                array<int, 2>({1, int(KEY_TILE)}));
+        KiviEdgeValueProduct value_product;
+        auto pv = value_product.get_destination_cooperative_tensor<KiviEdgeProbabilities, KiviEdgeTile, float>();
+        value_product.run(probability_shape, value_shape, pv);
+        #pragma clang loop unroll(full)
+        for (uint16_t run = 0; run < OWNED / 4; ++run) {
+            float a = alpha[rows[run]], b = beta[rows[run]];
+            #pragma clang loop unroll(full)
+            for (uint16_t i = run * 4; i < run * 4 + 4; ++i)
+                accumulator[i] = accumulator[i] * a + pv[i] * b;
+        }
+    }
+
+    KiviValueProduct product;
+    auto owned = product.get_destination_cooperative_tensor<KiviProbabilityTile, KiviKeyTile, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < OWNED; ++i) {
+        auto at = owned.get_multidimensional_index(i);
+        uint row = uint(at[1]);
+        if (row < query_count)
+            attn_out[(ulong)(query_base + row) * GRANITE_HEADS * HEAD_DIM + head_idx * HEAD_DIM + uint(at[0])] =
+                half(accumulator[i] / (running_sum[row] + 1e-6f));
+    }
+}
+#endif
 #endif
