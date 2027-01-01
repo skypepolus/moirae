@@ -535,6 +535,12 @@ each; a file watched for 15 minutes after its process exited still held
 nothing. The scratch volume needs the cache's size and 1 GiB free when a
 KIVI backend starts, which the anonymous mapping did not.
 
+Muse's three-run 32K check (`tests/benchmark_muse_kivi_prefill.py` with 120
+seconds of cooling and `--require-75`), repeated at these commits, measured
+51.395, 51.567 and 51.350 s: a 51.395-second median, 511.4 GB/s by the
+64×64 reference traffic, **83.29%**, against 55.499 s (77.13%) before the
+free-running products. The three reply hashes matched.
+
 The same 8K run shape, with every dispatch committed separately for kernel
 timing, gives the following useful composition. These percentages describe
 GPU time in the profiling build, not physical DRAM transactions:
