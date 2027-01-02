@@ -157,7 +157,7 @@ all five native greedy oracle cases.
 | Qwen3.5-27B | the same engine, built under its own name | `qwen3.5` | `qwen3_5_v35_all` | FP16, Q4_K_M (Q8_0 builds, no weights installed) | 16K to 256K, per precision, from the Mac's memory (build option) |
 | Muse Glimmer 1.5 30B | dense GQA, 3 sliding + 1 global; gated attention; pictures and videos | `muse-glimmer` | `muse_all` | Q4_K | 1M prompt history |
 | Muse Glimmer 1.5 30B KIVI-8 G128 | packed global K/V, FP16 sliding attention; same multimodal assets | `muse-glimmer` | `muse_kivi8_g128_q4_k` | Q4_K | 1M prompt history |
-| Muse Glimmer 1.5 30B W4A8 | INT8 activations on the INT4 weights, as Meta's engine multiplies them; FP16 K/V; a build for comparison, not a gateway model | `muse-glimmer` | `muse_w4a8_q4_k` | Q4_K | 1M prompt history |
+| Muse Glimmer 1.5 30B W4A8 | INT8 activations on the INT4 weights, as Meta's engine multiplies them; FP16 K/V; faster prompts, further from the reference | `muse-glimmer` | `muse_w4a8_q4_k` | Q4_K | 1M prompt history |
 
 Where FP16 is missing, the FP16 weights do not fit this machine's memory.
 Each model has its own section below with conversion and run commands, and
@@ -313,9 +313,11 @@ make muse_kivi8_g128_q4_k                  # restore normal sampling after greed
 `build/muse-glimmer-1.5-30b-w4a8/q4_k/`: the ordinary backend and FP16 K/V
 cache, with the arithmetic of Meta's Metal engine in the linear layers. It
 exists to compare that arithmetic with Moirae's on the same machine and the
-same weights. It reads the ordinary Muse assets and has its own session
-tools, backend and Metal libraries, but it is a Moirae build only: Moirai
-and the dashboard do not list it. It does not include Meta's DFlash-2
+same weights. The gateway ID is `muse-glimmer-1.5-30b-w4a8-q4_k`. It reads
+the ordinary Muse text, vocabulary and vision assets, so nothing more is
+converted, and has its own session tools, backend and Metal libraries. It
+keeps 1,048,576 active positions and compacts managed conversations at
+524,288, as the other two profiles do. It does not include Meta's DFlash-2
 decoding.
 
 Muse's Q4_K weights are Meta's INT4 weights. Every 256-weight block has
