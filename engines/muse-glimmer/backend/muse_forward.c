@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "metal_bridge.h"
 #ifdef MUSE_W4A8
@@ -134,6 +135,7 @@ struct MuseForward {
     void *q;
     void *attn_out;
     void *partials;
+    int tensor_flash;  /* prompts take muse_attention_flash_tensor in the layers whose cache is FP16 */
 #ifdef MUSE_W4A8
     void *codes;    /* INT8 [token][width]: the input the products of a prompt share */
     void *sums;     /* INT16 [token][block]: the codes of each block added up */
@@ -189,6 +191,42 @@ static void custom(
     const uint32_t threads[3] = {tx, ty, tz};
     metal_dispatch_custom(
         kernel, bindings, count, params, size, groups, threads);
+}
+
+/* Whether prompts can take muse_attention_flash_tensor: the library has it (Metal 4) and every thread
+ * owns its P V elements in runs of four that share a query, which together cover a block once.
+ * MOIRAE_MUSE_FLASH=simd keeps muse_attention_flash. The KIVI profile keeps it too, in the layers whose
+ * cache it does not pack, unless MOIRAE_MUSE_FLASH=tensor asks for the other. */
+static int tensor_flash_supported(void) {
+    enum { THREADS = MUSE_FLASH_TENSOR_THREADS, OWNED = MUSE_FLASH_TENSOR_OWNED,
+           QUERIES = MUSE_FLASH_TENSOR_QUERIES };
+    const char *setting = getenv("MOIRAE_MUSE_FLASH");
+    if (setting && *setting && strcmp(setting, "simd") && strcmp(setting, "tensor")) {
+        fprintf(stderr, "[Backend] Invalid MOIRAE_MUSE_FLASH; expected simd or tensor.\n");
+        exit(1);
+    }
+#ifdef MUSE_KIVI
+    const int wanted = setting && !strcmp(setting, "tensor");
+#else
+    const int wanted = !(setting && !strcmp(setting, "simd"));
+#endif
+    if (!wanted || !metal_prepare_kernel("muse_attention_flash_tensor") ||
+        !metal_prepare_kernel("muse_attention_flash_tensor_layout")) return 0;
+    void *layout = metal_allocate_buffer(THREADS * OWNED * sizeof(uint32_t));
+    if (!layout) return 0;
+    custom("muse_attention_flash_tensor_layout", (MetalBinding[]){{layout, 0}}, 1, NULL, 0,
+           1, 1, 1, THREADS, 1, 1);
+    metal_commit_and_wait();
+    const uint32_t *owned = metal_buffer_contents(layout);
+    uint8_t seen[QUERIES][MUSE_HEAD_DIM] = {{0}};
+    int supported = 1;
+    for (uint32_t i = 0; i < THREADS * OWNED && supported; i++) {
+        const uint32_t query = owned[i] >> 16, channel = owned[i] & 0xffff;
+        supported = query < QUERIES && channel < MUSE_HEAD_DIM && !seen[query][channel]++ &&
+                    query == owned[i - i % 4] >> 16;
+    }
+    metal_release_buffer(layout);
+    return supported;
 }
 
 #ifdef MUSE_W4A8
@@ -339,6 +377,9 @@ MuseForward *muse_create(
         return NULL;
     }
 #endif
+    forward->tensor_flash = tensor_flash_supported();
+    printf("[Backend] Muse prompt attention over FP16 keys: %s.\n",
+           forward->tensor_flash ? "Metal 4 tensor products" : "SIMD-group matrices");
     return forward;
 }
 
@@ -649,8 +690,9 @@ static void gated_attention(
         char kernel[48];
         snprintf(kernel, sizeof kernel, "muse_attention_flash_%u",
                  MUSE_HEAD_DIM);
+        const int tensor = forward->tensor_flash && !packed;
         custom(
-            packed ? "muse_kivi_flash" : kernel,
+            tensor ? "muse_attention_flash_tensor" : packed ? "muse_kivi_flash" : kernel,
             (MetalBinding[]){
                 {forward->attn_out, 0}, {forward->q, 0},
                 keys, values,
@@ -658,7 +700,8 @@ static void gated_attention(
                 {forward->k, 0}, {forward->v_raw, 0},
             },
             7, &attention, sizeof attention,
-            (tokens + 31) / 32, MUSE_HEADS, 1, 128, 1, 1);
+            tensor ? (tokens + MUSE_FLASH_TENSOR_QUERIES - 1) / MUSE_FLASH_TENSOR_QUERIES : (tokens + 31) / 32,
+            MUSE_HEADS, 1, tensor ? MUSE_FLASH_TENSOR_THREADS : 128, 1, 1);
     }
     metal_barrier();
     MuseCacheAppendParams append = {

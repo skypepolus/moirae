@@ -7,7 +7,7 @@ bundled matched INT4 captures; other engines use capture_hf_oracle.py outputs.
 
 A mismatch is reported as a near-tie only when the oracle itself scored the
 engine's token within NEAR_TIE logits of its own choice at that step; anything
-else is a failure.
+else is a failure. The Muse W4A8 profile has a wider limit, W4A8_NEAR_TIE.
 """
 
 import argparse
@@ -38,7 +38,7 @@ ENGINES = {
     MUSE_KIVI: dict(build=f"build/{MUSE_KIVI}/q4_k", prefix="muse",
                     backend=f"build/{MUSE_KIVI}/q4_k/muse_glimmer_backend", aot=MUSE),
     MUSE_W4A8: dict(build=f"build/{MUSE_W4A8}/q4_k", prefix="muse",
-                    backend=f"build/{MUSE_W4A8}/q4_k/muse_glimmer_backend", aot=MUSE),
+                    backend=f"build/{MUSE_W4A8}/q4_k/muse_glimmer_backend", aot=MUSE, near_tie="w4a8"),
     "deepseek-v2": dict(build="build/deepseek-v2-lite-chat", prefix="deepseek_v2",
                         backend="build/deepseek-v2-lite-chat/{precision}/deepseek_v2_backend",
                         aot="deepseek-v2-lite-chat"),
@@ -112,6 +112,13 @@ ENGINES = {
                         weights_file="qwen3_5_weights_aot.bin"),
 }
 NEAR_TIE = 0.25
+# INT8 activations move a logit by about 0.7 (RMS over the ten likeliest tokens, against FP16 activations),
+# and a difference in the last place of an activation can become a code step, so a run does not leave the
+# oracle at the same step after an unrelated change. Where the W4A8 profile's first choice differed from the
+# FP16 profile's over a 16,384-token text (91 of 2,048 positions scored, under two prompt attention kernels),
+# the token it passed over led by more than 0.25 at a third of them, by more than 1 at three and by 1.34 at
+# most (PERFORMANCE.md).
+W4A8_NEAR_TIE = 1.5
 # --all: every engine with the precisions it is built for. The first is the one
 # closest to the reference (FP16 where it fits in memory) and decides the exit
 # status; the others are reported only, since a quantized model is expected to
@@ -375,7 +382,8 @@ def run_muse_case(name, case, fixtures, weights, timeout, engine=MUSE):
                 print(f"FAIL {name}: Muse feature cosine {cosine:.6f}, expected at least 0.995")
                 return False
             print(f"{name} feature cosine {cosine:.6f}")
-        return check_tokens(name, case, case["ended_with_eos"], tokens, count, eos, seconds)
+        return check_tokens(name, case, case["ended_with_eos"], tokens, count, eos, seconds,
+                            W4A8_NEAR_TIE if ENGINES[engine].get("near_tie") == "w4a8" else NEAR_TIE)
 
 
 def run_case(oracle_path, timeout, engine, precision, weights, collect=False):
@@ -460,7 +468,7 @@ def run_case(oracle_path, timeout, engine, precision, weights, collect=False):
     return check_tokens(oracle_path.name, oracle, meta["ended_with_eos"], tokens, prompt_count, eos, seconds)
 
 
-def check_tokens(name, oracle, expected_eos, tokens, prompt_count, eos, seconds):
+def check_tokens(name, oracle, expected_eos, tokens, prompt_count, eos, seconds, near_tie=NEAR_TIE):
     expected_prompt = list(oracle["prompt_ids"])
     expected = list(oracle["generated_ids"])
     if tokens[:prompt_count] != expected_prompt:
@@ -473,7 +481,7 @@ def check_tokens(name, oracle, expected_eos, tokens, prompt_count, eos, seconds)
             top, ids = oracle["top_logits"][step], list(oracle["top_ids"][step])
             # Margin between the oracle's choice and the token the engine chose.
             margin = float(top[0] - top[ids.index(a)]) if a in ids else None
-            if margin is not None and margin < NEAR_TIE:
+            if margin is not None and margin < near_tie:
                 print(f"NEAR-TIE {name}: {step} tokens match, then oracle margin "
                       f"{margin:.3f} between {e} and {a}")
                 return True

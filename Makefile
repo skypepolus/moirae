@@ -1000,6 +1000,8 @@ MUSE_CACHE_FLAGS = -DMUSE_W4A8 -DMOIRAE_SESSION_LINK_SIZE=\"30b-w4a8\"
 MUSE_CACHE_DEPS = include/muse_w4a8.h $(MUSE_SRC)/kernels/muse_w4a8.metal
 MUSE_W4A8_AIR = $(MUSE_DIR)/muse_w4a8_metal4.air
 endif
+# Prompt attention on the Metal 4 tensor products, in the Metal 4 libraries only.
+MUSE_FLASH_TENSOR = $(MUSE_SRC)/kernels/muse_flash_tensor.metal
 MUSE_DIR = build/$(MUSE_MODEL)/q4_k
 MUSE_SRC = engines/muse-glimmer
 MUSE_GRANITE_SRC = engines/granite-4.2
@@ -1107,16 +1109,17 @@ $(MUSE_DIR)/muse_glimmer_kernels_metal4.metallib: \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal \
 		engines/qwen3.5/kernels/qwen3_5_vision.metal \
-		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_DIR)
+		$(MUSE_SRC)/kernels/muse_glimmer.metal $(MUSE_FLASH_TENSOR) | $(MUSE_DIR)
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_DIR)/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_DIR)/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/q4_k_m/granite_gemm.metal -o $(MUSE_DIR)/granite_gemm_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c engines/qwen3.5/kernels/qwen3_5_vision.metal -o $(MUSE_DIR)/muse_vision_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_DIR)/muse_glimmer_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_FLASH_TENSOR) -o $(MUSE_DIR)/muse_flash_tensor_metal4.air
 	$(if $(MUSE_W4A8_AIR),xcrun -sdk macosx metal -std=metal4.0 $(MUSE_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_w4a8.metal -o $(MUSE_W4A8_AIR))
 	xcrun -sdk macosx metallib $(MUSE_DIR)/granite_attention_metal4.air $(MUSE_DIR)/granite_gemm_common_metal4.air \
 		$(MUSE_DIR)/granite_gemm_metal4.air $(MUSE_DIR)/muse_vision_metal4.air \
-		$(MUSE_DIR)/muse_glimmer_metal4.air $(MUSE_W4A8_AIR) -o $@
+		$(MUSE_DIR)/muse_glimmer_metal4.air $(MUSE_DIR)/muse_flash_tensor_metal4.air $(MUSE_W4A8_AIR) -o $@
 
 $(MUSE_DIR)/muse_glimmer_backend: $(MUSE_BACKEND_SOURCES) $(MUSE_HEADERS) \
 		$(MUSE_DIR)/muse_glimmer_kernels.metallib \
@@ -1141,6 +1144,10 @@ muse_w4a8_q4_k: $(SAMPLING_STAMP)
 test_muse_w4a8_kernels:
 	$(PYTHON) -m unittest tests.test_muse_w4a8_kernels
 .PHONY: test_muse_w4a8_kernels
+
+test_muse_flash_tensor:
+	$(PYTHON) -m unittest tests.test_muse_flash_tensor
+.PHONY: test_muse_flash_tensor
 
 test_muse_frontends: muse_frontends
 	$(PYTHON) tests/test_muse_frontends.py
@@ -1191,13 +1198,15 @@ $(MUSE_TINY_DIR)/muse_glimmer_kernels_metal4.metallib: \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_types.metal \
 		$(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal \
-		$(MUSE_SRC)/kernels/muse_glimmer.metal | $(MUSE_TINY_DIR)
+		$(MUSE_SRC)/kernels/muse_glimmer.metal $(MUSE_FLASH_TENSOR) | $(MUSE_TINY_DIR)
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_attention.metal -o $(MUSE_TINY_DIR)/granite_attention_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/common/granite_gemm_common.metal -o $(MUSE_TINY_DIR)/granite_gemm_common_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 -DQWEN_METAL_USE_TENSOR $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_GRANITE_KERNEL_DIR)/fp16/granite_gemm.metal -o $(MUSE_TINY_DIR)/granite_gemm_metal4.air
 	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_SRC)/kernels/muse_glimmer.metal -o $(MUSE_TINY_DIR)/muse_glimmer_metal4.air
+	xcrun -sdk macosx metal -std=metal4.0 $(MUSE_TINY_METAL_FLAGS) -c $(MUSE_FLASH_TENSOR) -o $(MUSE_TINY_DIR)/muse_flash_tensor_metal4.air
 	xcrun -sdk macosx metallib $(MUSE_TINY_DIR)/granite_attention_metal4.air $(MUSE_TINY_DIR)/granite_gemm_common_metal4.air \
-		$(MUSE_TINY_DIR)/granite_gemm_metal4.air $(MUSE_TINY_DIR)/muse_glimmer_metal4.air -o $@
+		$(MUSE_TINY_DIR)/granite_gemm_metal4.air $(MUSE_TINY_DIR)/muse_glimmer_metal4.air \
+		$(MUSE_TINY_DIR)/muse_flash_tensor_metal4.air -o $@
 
 $(MUSE_TINY_DIR)/test_muse_forward: tests/test_muse_forward.c \
 		$(MUSE_SRC)/backend/muse_weights.c $(MUSE_SRC)/backend/muse_forward.c \

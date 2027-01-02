@@ -708,7 +708,10 @@ and with no other engine on the GPU. Cooling between runs was 120 s at 32K,
 60 s at 8K and 45 s at 512 tokens. The builds were greedy, and the replies
 of a profile were identical across its runs. The percentage is the
 reference metric of the KIVI prefill checks, which is a speed on a common
-scale and not the traffic of a W4A8 run.
+scale and not the traffic of a W4A8 run. Both profiles used the SIMD-group
+prompt attention, the only one at the time; the
+[tensor attention](#muse-glimmer-15-prompt-attention-on-the-metal-4-tensor-products)
+below shortens the prompts of both.
 
 | Prompt | Profile | Prefill | Rate | Reference metric | Decode after it |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -750,7 +753,8 @@ not in the products alone. The linear layers took 16 s less than with FP16
 activations; by the kernel rates below they are about 19 s of the 36 s that
 remain. The other 17 s are what W4A8 leaves alone, above all FP16 attention
 over 32K positions in the 13 global layers, whose cost grows with the square
-of the prompt: four times the 8K prompt's time is 26.7 s.
+of the prompt: four times the 8K prompt's time is 26.7 s. The tensor prompt
+attention below is the answer to that part.
 
 #### Kernels
 
@@ -817,7 +821,9 @@ over 16 benchmarks. Against the Hugging Face captures, which used FP16
 activations, the greedy oracle finds three of seven cases exact and four
 that part at a near-tie after 23 to 39 tokens (oracle margins of 0.08 to
 0.23 logits); FP16 activations give six exact and one near-tie after 111
-tokens (0.03).
+tokens (0.03). Those are the results with the SIMD-group prompt attention;
+[with the tensor kernel](#logits-and-replies) one W4A8 case parts at 0.33,
+which is as likely for this profile as not.
 
 The second cost is that the output depends on the path. The same 768 tokens
 taken one at a time, as decoding does, and as one prompt:
@@ -841,6 +847,255 @@ test_muse_checkpoint` accepts that after a full replay where the other
 profiles must reproduce the reply. The prompt path itself is deterministic:
 a 2,048-token prompt taken whole and in chunks of 512 and 128 tokens gave
 the same logits bit for bit, in W4A8 and with FP16 activations.
+
+### Muse Glimmer 1.5 prompt attention on the Metal 4 tensor products
+
+Apple M5 Max, Metal 4, 2027-01-01. With the W4A8 products in place, most of
+what a 32K prompt had left was attention: every 4,096-token chunk attends to
+all earlier positions in the 13 global layers, and `muse_attention_flash`
+did that by copying keys and values into threadgroup memory 16 at a time
+and multiplying 8×8 SIMD-group matrices. `muse_attention_flash_tensor` takes
+its place where the cache is FP16, which is every layer of the ordinary and
+W4A8 profiles. A threadgroup of four SIMD groups takes 32 queries of a head.
+S = Q Kᵀ is one tensor product over 64 keys, read in place; the online
+softmax keeps the 16-key steps and base-2 FP16 weights of the earlier
+kernel; and P V accumulates into the product's cooperative tensor, which a
+thread rescales where a query's maximum grew. Prompts of eight tokens or
+fewer and decoding take the split kernels, which are unchanged.
+
+The numbers are not the same. A tensor product adds its terms in another
+order than the SIMD-group matrices, so outputs differ in the last place,
+and the change was adopted on that understanding. `MOIRAE_MUSE_FLASH=simd`
+selects the earlier kernel, and the paired runs below are that switch on
+one build.
+
+#### Kernels
+
+One dispatch for all 32 heads, as the bridge issues it, run back to back
+after a warm-up (medians of three runs of five dispatches):
+
+| Dispatch | SIMD-group matrices | Tensor products | Ratio |
+| --- | ---: | ---: | ---: |
+| Global layer, 4,096 tokens after 28,672 | 192.5 ms | 46.9 ms | 4.1 |
+| Local layer (window of 2,048), 4,096 tokens after 28,672 | 12.8 ms | 3.4 ms | 3.7 |
+| Global layer, 4,096 tokens after 4,096 | 37.9 ms | 9.3 ms | 4.1 |
+| Global layer, the first 4,096 tokens | 12.7 ms | 3.3 ms | 3.8 |
+| Local layer, the first 4,096 tokens | 9.6 ms | 2.6 ms | 3.7 |
+| Global layer, 300 tokens after 28,672 | 15.6 ms | 4.2 ms | 3.7 |
+| Global layer, 40 tokens after 28,672 | 6.1 ms | 2.2 ms | 2.8 |
+| Global layer, 9 tokens after 28,672 | 6.4 ms | 2.5 ms | 2.5 |
+
+The SIMD-group kernel moves about 21 G query-key pairs a second whatever the
+shape. In the long global dispatch, 4.03 G pairs are 1.03 trillion
+floating-point operations in each of S and P V; alone, each product takes
+about 18.5 ms, 56 TFLOP/s, the rate of the FP16 weight products above. The
+softmax, the barriers and the tiles at a block's edges are the other 10 ms.
+Two things besides the products mattered:
+
+- **One P V product for a tile.** Where no query's maximum grew after a
+  tile's first 16 keys, which is most tiles of a long history, the 64
+  weights are on one scale and P V is one product instead of four. The
+  product adds its terms 16 at a time, so the result is the same to the
+  bit; the long global dispatch went from 56 to 47 ms.
+- **The softmax of a tile before one barrier.** Taking the four steps of
+  the softmax together and the products after them gave the same bits 11%
+  sooner than a barrier for every step.
+
+Shapes measured and not kept: 64 queries on 8 SIMD groups (45.9 against 47.1
+ms on the long global dispatch, slower in local layers and on short
+histories), and 32 on 8 and 64 on 16 (slower everywhere). Dispatches under
+about 2 ms are not timed reliably alone, and short prompts are decided by
+the engine's follow-up turns below.
+
+#### The same bits however a prompt is cut
+
+A tensor product taken in two runs does not add up to the same bits as one,
+unless the runs end at multiples of 16 keys: a 16-key P V product against
+two runs split at any of its 15 places differed every time, and a 64-key
+product equalled four of 16 and differed for every other split. A first
+version of the kernel cut its steps where the keys stop being next to each
+other in memory, at the first row of the chunk. It then gave the bits of
+the whole prompt only when the chunks began at multiples of 16 positions,
+and turns do not: a 2,100-token prompt taken 300 tokens at a time differed
+from the first 2,048 taken whole by 0.07 in the ten largest logits (RMS;
+0.006 at the median position) with FP16 activations and, through INT8
+rounding, by 0.56 and one first choice in sixteen under W4A8.
+
+The kernel therefore keeps tiles at multiples of 64 positions and steps at
+multiples of 16 whatever the chunk, the block and the window. S is taken
+piece by piece. A step that a chunk boundary or the lap of a ring cuts, or
+that the block's last key ends early, has its 16 values gathered into
+threadgroup memory, with zeros for the keys it lacks; a product reads the
+same bits from there as from the buffer. The output of a query then depends
+on its position and not on the chunks: the same 2,048 tokens whole, in
+chunks of 512 and 128, and as the start of the 2,100-token prompt in chunks
+of 300 give the same logits bit for bit, with FP16 activations and with
+W4A8, and `make test_muse_flash_tensor` cuts a prompt at arbitrary places in
+flat caches and in rings of 2,048, 96 and 50 positions. The SIMD-group
+kernel counted its steps from a window's first key, which moves with the
+chunk once a local layer's window is full; the tensor kernel's do not move.
+The long global dispatch takes 1 to 2% longer than before the change (46.9
+against 46.3 ms and 47.1 against 46.4 in alternating order) and the other
+long ones the same; a short turn over a long history, whose last block is
+all edges, takes 4 to 8% longer.
+
+#### Accuracy
+
+Against a double-precision reference, on the first, middle and last 64
+queries of a 4,096-token chunk after 28,672 tokens, with random keys and
+values and scores of the standard deviation given:
+
+| Layer, score deviation | Output, RMS | Error of the SIMD-group kernel, RMS | Error of the tensor kernel, RMS | Largest error, both | Outputs that differ between them | Of those, by one unit in the last place |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Global, 3.9 | 0.180 | 3.9354e-5 | 3.9346e-5 | 0.00096 | 3.2% | 85% |
+| Local, 3.9 | 0.251 | 5.4446e-5 | 5.4438e-5 | 0.00096 | 1.9% | 85% |
+| Global, 1 | 0.0051 | 1.4820e-6 | 1.4826e-6 | 0.000015 | 7.7% | 90% |
+| Global, 8 | 0.381 | 8.0705e-5 | 8.0706e-5 | 0.00097 and 0.00098 | 1.7% | 84% |
+
+The two kernels are equally far from the reference, to four parts in ten
+thousand of the error. Where they differ by more than a unit in the last
+place the output is small (median magnitude 0.001 to 0.002 against 0.07 to
+0.11 over all outputs), so the unit is. The largest difference between
+them was one unit in the last place of an output near 1.4 in the global
+layer and near 2.2 in the local one.
+
+#### Logits and replies
+
+The same builds with `MOIRAE_MUSE_FLASH=simd` and without, on the first
+16,384 tokens of this repository's README as of `1b41779`, at every
+sixteenth position:
+
+| Tensor kernel against SIMD-group kernel, 1,024 positions | FP16 activations | W4A8 |
+| --- | ---: | ---: |
+| Same first choice | 99.90% | 95.4% |
+| Margin where the choice differs, median and largest | 0.016 (one position) | 0.16 and 0.91 |
+| Divergence of the distribution, mean | 0.00002 nats | 0.020 nats |
+| Difference of the ten largest logits, RMS | 0.038 | 0.72 |
+| Log-likelihood of the text per token | -1.4616 to -1.4619 | -1.4703 to -1.4677 |
+
+With FP16 activations the change is smaller than what the 8-bit cache does
+(99.80% and 0.061). The W4A8 column is not the kernel's error but W4A8's
+own: rounding to INT8 turns a difference in the last place into code
+steps, so two W4A8 runs that differ anywhere end as far apart as W4A8 is
+from FP16 activations. Measured against FP16 activations, W4A8 is where it
+was: 95.8% and 0.71 with both on the tensor kernel, 95.3% and 0.72 with
+both on the earlier one. The single-token path does not use the kernel, and
+768 tokens taken one at a time give the same logits bit for bit as before.
+
+The greedy oracle, seven cases against the Hugging Face captures:
+
+| Profile | SIMD-group kernel | Tensor kernel |
+| --- | --- | --- |
+| FP16 activations | 6 exact; 1 near-tie after 111 tokens (margin 0.03) | 7 exact |
+| KIVI-8 G128 | 6 exact; 1 near-tie after 111 tokens (0.03): its default | 7 exact: opt-in |
+| W4A8 | 3 exact; 4 part after 23 to 39 tokens (0.08, 0.23, 0.17, 0.11) | 3 exact; 4 part after 23 to 38 tokens (0.08, 0.33, 0.17, 0.11) |
+
+`make test_muse_checkpoint` passes for every row, including the replay
+that must reproduce the uninterrupted reply with FP16 activations. One case
+that stops being a near-tie is not evidence of a better kernel; the errors
+above are equal.
+
+W4A8's arithmetic case leaves the oracle one token sooner with the tensor
+kernel, at a margin of 0.33 where it was 0.23, and the oracle test's 0.25
+limit for a near-tie called that a failure. The limit was set for FP16
+activations, which part from a reference at 0.03. Over the 16,384 tokens,
+W4A8's first choice differed from the FP16 profile's at 48 positions with
+the SIMD-group kernel and 43 with the tensor kernel, and the token it
+passed over led by more than 0.25 at 16 and 13 of them, by more than 0.5 at
+4 and 2, by more than 1 at 2 and 1, and by 1.20 and 1.34 at most. A W4A8
+divergence is above 0.25 one time in three, whatever the attention; that
+all four fell below it before had one chance in five. The oracle test now
+gives the W4A8 profile a near-tie limit of 1.5, which separates its
+rounding from a broken engine and no longer fails by chance.
+
+#### Prefill
+
+`tests/benchmark_muse_w4a8.py --profiles
+fp16:MOIRAE_MUSE_FLASH=simd,fp16,w4a8:MOIRAE_MUSE_FLASH=simd,w4a8` runs the
+two kernels in each of two greedy builds, in rotation; at 8K the KIVI build
+and its opt-in were in the same rotation. Every row is the median of three
+runs at nominal thermal pressure before and after, 120 s apart at 32K and
+60 s at 8K, with no other engine on the GPU. The replies of a variant were
+identical across its runs.
+
+| Prompt | Profile | SIMD-group kernel | Tensor kernel | Ratio | Reference metric, tensor | Decode after it |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 32,768 | FP16 activations | 54.939 s, 596 tok/s | 43.989 s, 745 tok/s | 1.25 | 97.3% | 26.73 and 26.62 tok/s over 64 |
+| 32,768 | W4A8 | 37.470 s, 875 tok/s | 26.409 s, **1,241 tok/s** | 1.42 | 162.1% | 27.02 and 26.73 tok/s |
+| 8,192 | FP16 activations | 10.540 s, 777 tok/s | 9.423 s, 869 tok/s | 1.12 | 113.6% | 28.49 and 28.39 tok/s over 128 |
+| 8,192 | W4A8 | 6.867 s, 1,193 tok/s | 5.714 s, **1,434 tok/s** | 1.20 | 187.3% | 29.89 and 29.90 tok/s |
+| 8,192 | KIVI-8 G128, local layers only | 10.577 s, 775 tok/s | 9.913 s, 826 tok/s | 1.07 | 108.0% | 29.98 and 29.94 tok/s |
+
+The 32K prompt gives up 11.0 s with either kind of activations (10.95 and
+11.06 s). The kernel times above put its attention at 14.5 s before, 10.7
+in the global layers and 3.9 in the local ones, and at 3.7 s after. Decode
+does not use the kernel and is unchanged.
+
+The desktop was in use during these runs, which it was not for the W4A8
+table above: the GPU time accounted to the window server and an editor came
+to 70 to 80% of a 32K run's duration and 40 to 60% of an 8K run's
+(`desktop_gpu_share` in the benchmark's output). The SIMD-group rows are 3
+to 5% slower here than there (54.9 against 52.1 s and 37.5 against 36.0 s
+at 32K, 10.5 against 10.1 s and 6.9 against 6.7 s at 8K). Both kernels of a
+pair ran under the same load, so the ratios hold, and the rates are low if
+anything.
+
+Follow-up turns on a backend that has already answered (`--followups
+128,512,2048`: a 300-token prompt, then each size twice; medians of six
+turns from three sessions of each variant, 45 s apart):
+
+| Follow-up turn | FP16 activations, SIMD-group | FP16 activations, tensor | W4A8, SIMD-group | W4A8, tensor |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 tokens | 0.446 s, 287 tok/s | 0.439 s, 292 tok/s | 0.171 s, 749 tok/s | 0.165 s, 778 tok/s |
+| 512 tokens | 0.699 s, 732 tok/s | 0.661 s, 774 tok/s | 0.438 s, 1,170 tok/s | 0.401 s, **1,277 tok/s** |
+| 2,048 tokens | 2.615 s, 783 tok/s | 2.326 s, 880 tok/s | 1.707 s, 1,200 tok/s | 1.406 s, **1,457 tok/s** |
+
+And over a long history (`--first 28672 --followups 40,300`; medians of
+four turns from two sessions, 60 s apart), where a short turn's attention is
+nearly all in the 13 global layers:
+
+| Follow-up turn after 28,672 tokens | FP16 activations, SIMD-group | FP16 activations, tensor | W4A8, SIMD-group | W4A8, tensor |
+| ---: | ---: | ---: | ---: | ---: |
+| 40 tokens | 0.901 s | 0.845 s | 0.258 s | 0.194 s |
+| 300 tokens | 0.811 s | 0.640 s | 0.560 s | 0.390 s |
+
+The 300-token turn gives up 0.17 s and the 40-token turn 0.06 s with either
+activations, which is 13 global dispatches at the kernel times above. (With
+FP16 activations 40 tokens cost more than 300 because a prompt under 64
+tokens takes the legacy matrix product.)
+
+Meta's chart shows 1.4K, 1.5K, 1.4K, 1.3K and 1.2K tok/s at 128, 512, 2K,
+8K and 32K tokens. W4A8 with the tensor attention reaches 0.78K, 1.28K and
+1.46K on the warm follow-ups and 1.43K and 1.24K on the 8K and 32K prompts:
+past the chart from 2K tokens up, with the desktop in use, and short of it
+at 512 and 128 tokens, where what a turn pays whatever its length counts
+(repacking every matrix is about 50 ms of the 128-token turn's 165). It is
+still not the same experiment: Meta's engine was not run here, and its
+chart names neither the checkpoint nor the machine's memory. Of the 26.4 s
+the 32K W4A8 prompt now takes, the linear layers are about 19 s by their
+kernel rates and attention 3.7 s.
+
+#### KIVI-8 G128
+
+The KIVI profile's 13 global layers are packed and have no tensor kernel.
+Its 39 local layers are FP16 and can take it, but the profile's output
+would change, so they keep the SIMD-group kernel unless
+`MOIRAE_MUSE_FLASH=tensor` is set. By default the profile's logits are the
+same bit for bit as before the kernel existed, on six dumps.
+
+With the switch set, the 8K prompt above takes 9.913 s where it took 10.577
+(the local layers are 0.87 s of that prompt's 1.53 s of attention), the
+seven oracle cases are exact where one was a near-tie, and the checkpoint
+tests pass. Its logits stay as close to the FP16 cache's as they were
+(0.057 over the ten largest with both on the tensor kernel, 0.061 with both
+on the earlier one). Against its own default they move by 0.060, with the
+same first choice at 99.80% of positions and a log-likelihood of the text
+that is the same within its error (-1.4612 and -1.4618, ±0.0004). At 32K
+the local layers are 3.9 s of attention, of which the tensor kernel would
+take 2.8. The global layers, which are the rest, need a dense FP16 copy of
+the packed keys to take it too, as Qwen's tensor attention has; that is not
+built. The default stays as it is until that is decided, because it changes
+the profile's output.
 
 ### RWKV-7 1.5B recurrent Metal decoder
 
@@ -1812,9 +2067,19 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   TFLOP/s of the FP16 products.
 - **Narrower operands buy speed with fidelity, not for free.** INT8
   activations on INT4 weights multiply at 100 TFLOP/s and prefill Muse 1.5
-  times as fast, but move the logits twelve to sixteen times as far as the
+  to 1.7 times as fast, but move the logits twelve to sixteen times as far as the
   8-bit K/V cache does and make the output depend on whether a history was
   decoded or replayed.
+- **Keep the steps of a sum where the positions are, not where the memory
+  is.** A tensor product in two runs equals one only if the runs end at
+  multiples of 16 terms. Muse's first tensor attention cut its steps at a
+  chunk's first row and gave a prompt different bits when turns cut it
+  differently, which INT8 activations turned into different choices at one
+  position in sixteen. Steps on a fixed grid of positions, with the one cut
+  step gathered, cost nothing measurable on a long prompt.
+- **Hold a lossy profile to its own noise.** One W4A8 divergence in three
+  exceeds a near-tie limit set for FP16 activations, for no reason but its
+  rounding; a test that fails by chance teaches nothing.
 - **Time standalone kernels back to back.** A GPU left idle for a fraction
   of a second slows down, and a kernel timed after a pause reads 15 to 80%
   long, the short ones most.
@@ -1852,10 +2117,12 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   for, fuses projections and keeps a BF16 K/V cache; Moirae serves the same
   weights with FP16 activations and an 8-bit cache. Meta's engine was not run
   here. Moirae's W4A8 build, which takes the same arithmetic into the Muse
-  backend, reaches 1.23K and 0.91K tok/s, and 1.19K on a warm 512-token
-  turn against Meta's 1.5K. See
-  [Prefill ceiling](#prefill-ceiling-multiply-adds-not-the-memory-bus) and
-  [W4A8](#muse-glimmer-15-w4a8-int8-activations-on-the-int4-weights).
+  backend, reaches 1.43K and 1.24K tok/s with the tensor prompt attention
+  (1.23K and 0.91K before it), and 1.28K on a warm 512-token turn against
+  Meta's 1.5K. See
+  [Prefill ceiling](#prefill-ceiling-multiply-adds-not-the-memory-bus),
+  [W4A8](#muse-glimmer-15-w4a8-int8-activations-on-the-int4-weights) and
+  [the prompt attention](#muse-glimmer-15-prompt-attention-on-the-metal-4-tensor-products).
 
 ## Optimization priorities
 
@@ -1887,6 +2154,11 @@ The wider dispatch was removed; the 32×32 path remains the legacy fallback.
   SIMD-group GEMM.
 - Muse prefill uses 4,096-token chunks by default; set
   `MOIRAE_MUSE_PREFILL_CHUNK=2048` to restore the former boundary.
+- Muse prompts of nine tokens or more attend on the Metal 4 tensor products
+  in the layers whose cache is FP16. `MOIRAE_MUSE_FLASH=simd` selects the
+  SIMD-group kernel, which also serves where Metal 4 is missing. The KIVI
+  profile's FP16 layers keep the SIMD-group kernel unless
+  `MOIRAE_MUSE_FLASH=tensor` is set.
 - The Muse W4A8 build takes every prompt of two tokens or more through the
   INT8 × INT4 tensor product, in 128×32 tiles, and has no legacy path: it
   stops where Metal 4 is missing or `MOIRAE_QWEN_DISABLE_METAL4=1` is set.

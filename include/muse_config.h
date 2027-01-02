@@ -35,6 +35,18 @@
 #define MUSE_SLIDING_LAYERS (MUSE_LAYERS - MUSE_GLOBAL_LAYERS)
 #define MUSE_MAX_TOKENS 4096
 
+/* muse_attention_flash_tensor (Metal 4): a threadgroup of MUSE_FLASH_TENSOR_SIMDS SIMD groups takes
+ * MUSE_FLASH_TENSOR_QUERIES queries of a head, and each of its threads owns MUSE_FLASH_TENSOR_OWNED
+ * elements of their output. */
+#ifndef MUSE_FLASH_TENSOR_QUERIES
+#define MUSE_FLASH_TENSOR_QUERIES 32u
+#endif
+#ifndef MUSE_FLASH_TENSOR_SIMDS
+#define MUSE_FLASH_TENSOR_SIMDS 4u
+#endif
+#define MUSE_FLASH_TENSOR_THREADS (32u * MUSE_FLASH_TENSOR_SIMDS)
+#define MUSE_FLASH_TENSOR_OWNED (MUSE_FLASH_TENSOR_QUERIES * MUSE_HEAD_DIM / MUSE_FLASH_TENSOR_THREADS)
+
 #ifdef MUSE_KIVI
 #include "kivi_g128.h"
 #if MUSE_HEAD_DIM != KIVI_GROUP

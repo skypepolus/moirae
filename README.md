@@ -189,6 +189,24 @@ restores split halves before the shared vision RoPE and packs each 2x2 merge
 in channel-major order. Update the backend, both Metal libraries and the
 [Ananke projector](../ananke/README.md) together.
 
+A prompt of nine tokens or more attends on the Metal 4 tensor products where
+the cache is FP16 (`muse_attention_flash_tensor`): 32 queries of a head take
+S = Q Kᵀ 64 keys at a time and P V into one cooperative accumulator, with the
+online softmax in the 16-key steps of the kernel it replaces. Keys and values
+are read in place, from the cache and from the chunk's own rows. Against a
+double-precision reference its error is that of the SIMD-group kernel
+(`muse_attention_flash`), but a product adds its terms in another order, so
+the two differ in the last place of a few outputs in a hundred and a reply
+can part at a close call. Its softmax steps start at multiples of 16
+positions whatever the chunk, and a step that a chunk boundary cuts is
+gathered first, so a prompt gives the same bits however turns and chunks cut
+it. `MOIRAE_MUSE_FLASH=simd` selects the SIMD-group kernel, which also runs
+where Metal 4 is missing; the backend's log names the one in use. Shorter
+prompts and decoding take the split kernels, which are unchanged.
+`make test_muse_flash_tensor` compares the kernel with the reference, and a
+prompt taken whole with the same prompt cut anywhere. See
+[the measurements](PERFORMANCE.md#muse-glimmer-15-prompt-attention-on-the-metal-4-tensor-products).
+
 Muse restarts from a persistent checkpoint by default. In the ordinary profile the 13 global K/V
 blocks live in the session's sparse `attention.kv`; `mamba.state` atomically
 names the covered history and holds an immutable snapshot of the 39
@@ -231,7 +249,9 @@ select smaller values with `MOIRAE_MUSE_PREFILL_CHUNK`.
   captured controls and text through the tokenizer, not a gateway.
 - Every prompt ID must match. A first generation difference is a **near-tie**,
   not an exact match, only if the native token is in the HF top five and less
-  than 0.25 logits below the winner. The media cases compare 16 generated
+  than 0.25 logits below the winner (1.5 for the W4A8 profile, whose INT8
+  rounding moves the logits further: see
+  [its fidelity](PERFORMANCE.md#fidelity)). The media cases compare 16 generated
   tokens each and require finite projected features with cosine at least
   0.995 against the full FP32 CPU vectors. The tool case also requires one
   ordered pair of tool boundaries, even on a near-tie.
@@ -260,7 +280,10 @@ newest 128 values stay FP16. Split and flash attention read packed history
 directly, retaining Muse's scaling and sigmoid output gate. Each incoming
 chunk attends to its own FP16 rows before packing, so earlier chunks can be
 quantized without staging the full prompt. The 39 local layers keep their
-FP16 sliding windows and rotary positions.
+FP16 sliding windows and rotary positions. Their prompt attention stays on
+the SIMD-group kernel, so the profile's output is what it was;
+`MOIRAE_MUSE_FLASH=tensor` selects the tensor kernel for them. The packed
+global layers have no tensor kernel.
 
 Each KV head still serves 16 query heads. For single-token decode, this
 profile splits those queries into two groups of eight in local layers.
@@ -346,6 +369,7 @@ would. See [the measurements](PERFORMANCE.md#muse-glimmer-15-w4a8-int8-activatio
 
 ```sh
 make test_muse_w4a8_kernels                 # bit-exact against NumPy, no model assets
+make test_muse_flash_tensor                 # prompt attention against a reference, no model assets
 make MUSE_W4A8=1 test_muse_checkpoint test_muse_oracle
 make muse_w4a8_q4_k                         # restore normal sampling after greedy tests
 python3 tests/benchmark_muse_w4a8.py        # paired prefill and decode against FP16 activations

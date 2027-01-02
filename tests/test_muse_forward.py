@@ -119,15 +119,18 @@ def reference(tokens, weights):
             values = np.asarray(cache[layer]["v"][first:token + 1])
             for head in range(HEADS):
                 kv = head // (HEADS // KV_HEADS)
-                scores = np.matmul(
-                    keys[:, kv, :].astype(np.float32),
-                    q_scale[token, head].astype(np.float32))
+                # Accelerate raises spurious floating-point flags in matmul on longer inputs.
+                with np.errstate(all="ignore"):
+                    scores = np.matmul(
+                        keys[:, kv, :].astype(np.float32),
+                        q_scale[token, head].astype(np.float32))
                 scores *= np.float32(HEAD_DIM ** -0.5)
                 scores -= np.max(scores)
                 probabilities = np.exp(scores)
                 probabilities /= np.sum(probabilities)
-                weighted = np.matmul(
-                    probabilities, values[:, kv, :].astype(np.float32))
+                with np.errstate(all="ignore"):
+                    weighted = np.matmul(
+                        probabilities, values[:, kv, :].astype(np.float32))
                 gate_value = (
                     np.float32(1.0) /
                     (np.float32(1.0) +
@@ -241,17 +244,25 @@ def checkpoint(directory):
 
 
 class MuseForwardTests(unittest.TestCase):
-    def _compare(self, tokens, chunk=None):
+    def _compare(self, tokens, chunk=None, flash=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source, weights = checkpoint(root)
             actual_norm = root / "norm.bin"
             actual_logits = root / "logits.bin"
-            subprocess.run([
+            environment = dict(
+                os.environ, MUSE_TEST_CHUNK=str(chunk or len(tokens)))
+            environment.pop("MOIRAE_MUSE_FLASH", None)
+            if flash:
+                environment["MOIRAE_MUSE_FLASH"] = flash
+            run = subprocess.run([
                 str(DRIVER), str(source), str(actual_norm),
                 str(actual_logits), *map(str, tokens),
-            ], check=True, env=dict(
-                os.environ, MUSE_TEST_CHUNK=str(chunk or len(tokens))))
+            ], check=True, env=environment, capture_output=True, text=True)
+            if flash == "simd":
+                self.assertIn("SIMD-group matrices", run.stdout)
+            elif flash and "Metal 4 tensor products" not in run.stdout:
+                self.skipTest("the Metal 4 tensor kernel is not available")
             expected_norm, expected_logits = reference(tokens, weights)
             norm = np.fromfile(
                 actual_norm, dtype="<f2").astype(np.float32).reshape(
@@ -279,6 +290,14 @@ class MuseForwardTests(unittest.TestCase):
 
     def test_ring_cache_resumes_across_prefill_chunks(self):
         self._compare([index % VOCAB for index in range(1, 13)], chunk=2)
+
+    def test_both_prompt_attention_kernels_match_reference(self):
+        # Longer than a tile of 64 keys, whole and in chunks that cut the tiles and the ring.
+        tokens = [(index * 7 + 3) % VOCAB for index in range(150)]
+        for flash in ("simd", "tensor"):
+            for chunk in (None, 45):
+                with self.subTest(flash=flash, chunk=chunk):
+                    self._compare(tokens, chunk=chunk, flash=flash)
 
 
 if __name__ == "__main__":
